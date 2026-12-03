@@ -1,0 +1,231 @@
+use crate::error::{AppError, AppResult};
+use crate::models::{M3uCredentials, SourceCredentials, XtreamCredentials};
+
+#[cfg(windows)]
+mod win_impl {
+    use super::*;
+    use std::ffi::c_void;
+    use std::ptr::null_mut;
+    use windows::core::{PCWSTR, PWSTR};
+    use windows::Win32::Foundation::{GetLastError, LocalFree, ERROR_NOT_FOUND, FILETIME, HLOCAL};
+    use windows::Win32::Security::Credentials::{
+        CredDeleteW, CredFree, CredReadW, CredWriteW, CREDENTIALW, CRED_PERSIST_LOCAL_MACHINE,
+        CRED_TYPE_GENERIC,
+    };
+    use windows::Win32::Security::Cryptography::{
+        CryptProtectData, CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
+    };
+
+    const TARGET_PREFIX: &str = "EchoStreamTV/";
+
+    fn to_wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    pub fn dpapi_encrypt(plaintext: &[u8]) -> AppResult<Vec<u8>> {
+        if plaintext.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut input = CRYPT_INTEGER_BLOB {
+            cbData: plaintext.len() as u32,
+            pbData: plaintext.as_ptr() as *mut u8,
+        };
+        let mut output = CRYPT_INTEGER_BLOB::default();
+        let res = unsafe {
+            CryptProtectData(
+                &mut input,
+                PCWSTR::null(),
+                None,
+                None,
+                None,
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut output,
+            )
+        };
+        if res.is_err() {
+            return Err(AppError::Security(format!(
+                "DPAPI CryptProtectData failed: {:?}",
+                unsafe { GetLastError() }
+            )));
+        }
+        let slice = unsafe { std::slice::from_raw_parts(output.pbData, output.cbData as usize) };
+        let vec = slice.to_vec();
+        unsafe {
+            let _ = LocalFree(HLOCAL(output.pbData as *mut c_void));
+        }
+        Ok(vec)
+    }
+
+    pub fn dpapi_decrypt(blob: &[u8]) -> AppResult<Vec<u8>> {
+        if blob.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut input = CRYPT_INTEGER_BLOB {
+            cbData: blob.len() as u32,
+            pbData: blob.as_ptr() as *mut u8,
+        };
+        let mut output = CRYPT_INTEGER_BLOB::default();
+        let res = unsafe {
+            CryptUnprotectData(
+                &mut input,
+                None,
+                None,
+                None,
+                None,
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut output,
+            )
+        };
+        if res.is_err() {
+            return Err(AppError::Security(format!(
+                "DPAPI CryptUnprotectData failed: {:?}",
+                unsafe { GetLastError() }
+            )));
+        }
+        let slice = unsafe { std::slice::from_raw_parts(output.pbData, output.cbData as usize) };
+        let vec = slice.to_vec();
+        unsafe {
+            let _ = LocalFree(HLOCAL(output.pbData as *mut c_void));
+        }
+        Ok(vec)
+    }
+
+    pub fn store_secret(key: &str, plaintext: &[u8]) -> AppResult<()> {
+        let encrypted = dpapi_encrypt(plaintext)?;
+        let target_name = format!("{TARGET_PREFIX}{key}");
+        let mut target_w = to_wide(&target_name);
+        let mut user_w = to_wide("EchoStreamTV");
+
+        // Windows Credential Manager has a 2560-byte CredentialBlob limit.
+        // If larger, store the DPAPI-encrypted blob in %LOCALAPPDATA%\EchoStreamTV\vault\<key>
+        // and store a tiny DPAPI-sealed marker in Credential Manager.
+        if encrypted.len() > 2400 {
+            let vault_dir = crate::db::app_data_dir()?.join("vault");
+            std::fs::create_dir_all(&vault_dir)?;
+            let safe_name = key.replace(['/', '\\', ':'], "_");
+            let file_path = vault_dir.join(format!("{safe_name}.dpapi"));
+            std::fs::write(&file_path, &encrypted)?;
+            let marker = format!("FILE:{}", file_path.to_string_lossy());
+            let marker_enc = dpapi_encrypt(marker.as_bytes())?;
+            return write_cred_blob(&mut target_w, &mut user_w, &marker_enc);
+        }
+
+        write_cred_blob(&mut target_w, &mut user_w, &encrypted)
+    }
+
+    fn write_cred_blob(target_w: &mut [u16], user_w: &mut [u16], blob: &[u8]) -> AppResult<()> {
+        let mut buf = blob.to_vec();
+        let cred = CREDENTIALW {
+            Flags: Default::default(),
+            Type: CRED_TYPE_GENERIC,
+            TargetName: PWSTR(target_w.as_mut_ptr()),
+            Comment: PWSTR::null(),
+            LastWritten: FILETIME::default(),
+            CredentialBlobSize: buf.len() as u32,
+            CredentialBlob: buf.as_mut_ptr(),
+            Persist: CRED_PERSIST_LOCAL_MACHINE,
+            AttributeCount: 0,
+            Attributes: null_mut(),
+            TargetAlias: PWSTR::null(),
+            UserName: PWSTR(user_w.as_mut_ptr()),
+        };
+        unsafe {
+            CredWriteW(&cred, 0)
+                .map_err(|e| AppError::Security(format!("CredWriteW failed: {e}")))?;
+        }
+        Ok(())
+    }
+
+    pub fn load_secret(key: &str) -> AppResult<Option<Vec<u8>>> {
+        let target_name = format!("{TARGET_PREFIX}{key}");
+        let target_w = to_wide(&target_name);
+        let mut cred_ptr: *mut CREDENTIALW = null_mut();
+        let res = unsafe { CredReadW(PCWSTR(target_w.as_ptr()), CRED_TYPE_GENERIC, 0, &mut cred_ptr) };
+        if let Err(err) = res {
+            if err.code() == ERROR_NOT_FOUND.to_hresult() {
+                return Ok(None);
+            }
+            return Err(AppError::Security(format!("CredReadW failed: {err}")));
+        }
+
+        let blob_vec = unsafe {
+            let cred = &*cred_ptr;
+            let slice = std::slice::from_raw_parts(
+                cred.CredentialBlob,
+                cred.CredentialBlobSize as usize,
+            );
+            let v = slice.to_vec();
+            CredFree(cred_ptr as *const c_void);
+            v
+        };
+
+        let plain = dpapi_decrypt(&blob_vec)?;
+        if let Ok(s) = std::str::from_utf8(&plain) {
+            if let Some(path) = s.strip_prefix("FILE:") {
+                let file_blob = std::fs::read(path)?;
+                return Ok(Some(dpapi_decrypt(&file_blob)?));
+            }
+        }
+        Ok(Some(plain))
+    }
+
+    pub fn delete_secret(key: &str) -> AppResult<()> {
+        // Also remove any overflow vault file if present
+        if let Ok(dir) = crate::db::app_data_dir() {
+            let safe_name = key.replace(['/', '\\', ':'], "_");
+            let file_path = dir.join("vault").join(format!("{safe_name}.dpapi"));
+            let _ = std::fs::remove_file(file_path);
+        }
+        let target_name = format!("{TARGET_PREFIX}{key}");
+        let target_w = to_wide(&target_name);
+        let res = unsafe { CredDeleteW(PCWSTR(target_w.as_ptr()), CRED_TYPE_GENERIC, 0) };
+        if let Err(err) = res {
+            if err.code() != ERROR_NOT_FOUND.to_hresult() {
+                return Err(AppError::Security(format!("CredDeleteW failed: {err}")));
+            }
+        }
+        Ok(())
+    }
+}
+
+pub use win_impl::{delete_secret, dpapi_decrypt, dpapi_encrypt, load_secret, store_secret};
+
+pub fn store_source_credentials(source_id: &str, creds: &SourceCredentials) -> AppResult<()> {
+    let json = serde_json::to_vec(creds)?;
+    store_secret(&format!("source/{source_id}"), &json)
+}
+
+pub fn load_source_credentials(source_id: &str) -> AppResult<Option<SourceCredentials>> {
+    match load_secret(&format!("source/{source_id}"))? {
+        Some(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
+        None => Ok(None),
+    }
+}
+
+pub fn delete_source_credentials(source_id: &str) -> AppResult<()> {
+    delete_secret(&format!("source/{source_id}"))
+}
+
+pub fn store_xtream_credentials(source_id: &str, creds: &XtreamCredentials) -> AppResult<()> {
+    store_source_credentials(source_id, &SourceCredentials::Xtream(creds.clone()))
+}
+
+pub fn store_m3u_credentials(source_id: &str, creds: &M3uCredentials) -> AppResult<()> {
+    store_source_credentials(source_id, &SourceCredentials::M3u(creds.clone()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dpapi_and_credential_manager_roundtrip() {
+        let key = "__test_echostream_unit_secret";
+        let payload = b"super-secret-xtream-password-!@#";
+        store_secret(key, payload).expect("store_secret");
+        let loaded = load_secret(key).expect("load_secret").expect("should exist");
+        assert_eq!(loaded, payload);
+        delete_secret(key).expect("delete_secret");
+        assert!(load_secret(key).expect("load after delete").is_none());
+    }
+}

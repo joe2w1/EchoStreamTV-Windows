@@ -1,0 +1,204 @@
+import { api } from "../api/tauri";
+import { store } from "../state/store";
+import type { PairingSessionInfo } from "../types";
+import { appendTrustedSvg, clear, el, showToast } from "../utils/dom";
+
+export function createSetupWizard(
+  isInstallerMode: boolean,
+  onComplete: () => void
+): HTMLElement {
+  const wrap = el("div", "setup-wizard");
+  const card = el("div", "setup-card glass-panel");
+
+  let tab: "xtream" | "m3u" | "qr" = "xtream";
+  let pollTimer: number | null = null;
+  let session: PairingSessionInfo | null = null;
+
+  const title = el("h2", "panel-title", "Welcome to EchoStreamTV");
+  const subtitle = el(
+    "p",
+    "panel-subtitle",
+    isInstallerMode
+      ? "Optional: link your initial streaming account now. Credentials are encrypted directly into Windows Credential Manager (DPAPI)."
+      : "Link your first streaming source to load your live channels, TV guide, and on-demand library."
+  );
+
+  const tabs = el("div", "chip-row");
+  const body = el("div");
+  body.style.display = "flex";
+  body.style.flexDirection = "column";
+  body.style.gap = "10px";
+
+  const finish = async () => {
+    if (pollTimer !== null) window.clearInterval(pollTimer);
+    if (isInstallerMode) {
+      await api.finishInstallerSetup();
+    } else {
+      wrap.remove();
+      await store.reloadCatalogData();
+      onComplete();
+    }
+  };
+
+  const renderBody = () => {
+    if (pollTimer !== null) {
+      window.clearInterval(pollTimer);
+      pollTimer = null;
+    }
+    clear(tabs);
+    clear(body);
+
+    const defs: ["xtream" | "m3u" | "qr", string][] = [
+      ["xtream", "Xtream Codes"],
+      ["m3u", "M3U + XMLTV EPG"],
+      ["qr", "Cloudflare Phone QR"],
+    ];
+
+    for (const [id, label] of defs) {
+      const b = el("button", tab === id ? "chip active" : "chip", label);
+      b.onclick = () => {
+        tab = id;
+        renderBody();
+      };
+      tabs.appendChild(b);
+    }
+
+    if (tab === "xtream") {
+      const nameIn = el("input", "input-field") as HTMLInputElement;
+      nameIn.placeholder = "Account Label (e.g. Home IPTV)";
+      const srvIn = el("input", "input-field") as HTMLInputElement;
+      srvIn.placeholder = "Server URL (http://provider.example:8080)";
+      const usrIn = el("input", "input-field") as HTMLInputElement;
+      usrIn.placeholder = "Username";
+      const pwdIn = el("input", "input-field") as HTMLInputElement;
+      pwdIn.type = "password";
+      pwdIn.placeholder = "Password";
+      const status = el("p", "panel-subtitle");
+
+      const row = el("div", "transport-controls");
+      const testBtn = el("button", "btn-glass", "Test Connection");
+      const saveBtn = el("button", "btn-primary", isInstallerMode ? "Save & Finish Install" : "Connect & Load Guide");
+      const skipBtn = el("button", "btn-glass", "Skip for Now");
+
+      testBtn.onclick = async () => {
+        status.textContent = "Checking server...";
+        const res = await api.testXtreamConnection(srvIn.value, usrIn.value, pwdIn.value);
+        status.textContent = res.summary;
+      };
+
+      saveBtn.onclick = async () => {
+        saveBtn.disabled = true;
+        status.textContent = "Encrypting credentials into Windows Credential Manager...";
+        try {
+          await api.addXtreamSource(nameIn.value, srvIn.value, usrIn.value, pwdIn.value, true);
+          showToast("Account saved securely", "ok");
+          await finish();
+        } catch (err) {
+          status.textContent = String(err);
+          saveBtn.disabled = false;
+        }
+      };
+
+      skipBtn.onclick = finish;
+      row.append(testBtn, saveBtn, skipBtn);
+      body.append(nameIn, srvIn, usrIn, pwdIn, status, row);
+    } else if (tab === "m3u") {
+      const nameIn = el("input", "input-field") as HTMLInputElement;
+      nameIn.placeholder = "Playlist Label (optional)";
+      const m3uIn = el("input", "input-field") as HTMLInputElement;
+      m3uIn.placeholder = "M3U Playlist URL (http://... or https://...)";
+      const epgIn = el("input", "input-field") as HTMLInputElement;
+      epgIn.placeholder = "XMLTV Guide URL (optional)";
+      const status = el("p", "panel-subtitle");
+
+      const row = el("div", "transport-controls");
+      const saveBtn = el("button", "btn-primary", isInstallerMode ? "Save & Finish Install" : "Load Playlist");
+      const skipBtn = el("button", "btn-glass", "Skip for Now");
+
+      saveBtn.onclick = async () => {
+        saveBtn.disabled = true;
+        status.textContent = "Saving securely...";
+        try {
+          await api.addM3uSource(nameIn.value, m3uIn.value, epgIn.value, true);
+          await finish();
+        } catch (err) {
+          status.textContent = String(err);
+          saveBtn.disabled = false;
+        }
+      };
+      skipBtn.onclick = finish;
+      row.append(saveBtn, skipBtn);
+      body.append(nameIn, m3uIn, epgIn, status, row);
+    } else {
+      const status = el("p", "panel-subtitle", "Connecting to Cloudflare Worker E2EE relay...");
+      const qrBox = el("div");
+      qrBox.style.width = "200px";
+      qrBox.style.height = "200px";
+      qrBox.style.margin = "4px auto";
+      qrBox.style.background = "#f8fafc";
+      qrBox.style.borderRadius = "12px";
+      qrBox.style.padding = "6px";
+
+      const row = el("div", "transport-controls");
+      const newBtn = el("button", "btn-glass", "↻ New Code");
+      const skipBtn = el("button", "btn-glass", "Skip for Now");
+
+      const startQr = async () => {
+        if (pollTimer !== null) window.clearInterval(pollTimer);
+        try {
+          session = await api.startRelayPairing();
+          appendTrustedSvg(qrBox, session.qrSvg);
+          status.textContent = "Scan with your phone to send credentials end-to-end encrypted.";
+          pollTimer = window.setInterval(async () => {
+            if (!session) return;
+            try {
+              const res = await api.pollRelayPairing(session.baseUrl, session.pairingId, session.key);
+              if (res.status === "received" && res.account) {
+                if (pollTimer !== null) window.clearInterval(pollTimer);
+                const acc = res.account;
+                clear(body);
+                body.appendChild(
+                  el(
+                    "p",
+                    "panel-subtitle",
+                    `Received ${acc.kind === "xtream" ? acc.server : "M3U playlist"} from phone. Confirm saving it?`
+                  )
+                );
+                const cRow = el("div", "transport-controls");
+                const discardBtn = el("button", "btn-danger", "Discard");
+                const acceptBtn = el("button", "btn-primary", "Save & Continue");
+                discardBtn.onclick = () => renderBody();
+                acceptBtn.onclick = async () => {
+                  if (acc.kind === "xtream") {
+                    await api.addXtreamSource("", acc.server, acc.username, acc.password, true);
+                  } else {
+                    await api.addM3uSource("", acc.playlistUrl, "", true);
+                  }
+                  await finish();
+                };
+                cRow.append(discardBtn, acceptBtn);
+                body.appendChild(cRow);
+                discardBtn.focus();
+              }
+            } catch {
+              // ignore transient
+            }
+          }, 3000);
+        } catch (err) {
+          status.textContent = `Could not reach relay: ${err}`;
+        }
+      };
+
+      newBtn.onclick = startQr;
+      skipBtn.onclick = finish;
+      row.append(newBtn, skipBtn);
+      body.append(qrBox, status, row);
+      void startQr();
+    }
+  };
+
+  renderBody();
+  card.append(title, subtitle, tabs, body);
+  wrap.appendChild(card);
+  return wrap;
+}
