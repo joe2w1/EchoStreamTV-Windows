@@ -1,4 +1,5 @@
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, RwLock};
 
 use chrono::Utc;
 use reqwest::Client;
@@ -11,28 +12,107 @@ use uuid::Uuid;
 use crate::db::sqlite::{make_source_key, ChannelInsert, Database, GroupInsert};
 use crate::error::{AppError, AppResult};
 use crate::models::{
-    ChannelEditInput, ChannelGroup, ChannelItem, ConnectionTestResult, DisplaySettings, EpgProgram,
-    M3uCredentials, NameCleanupConfig, PlaybackSettings, ReminderItem, SourceCredentials,
-    SourceSummary, SourceType, VodCategory, VodMovieDetail, VodResumeEntry, VodSeriesDetail,
-    VodTitle, VodWatchlistEntry, XtreamCredentials,
+    CatalogStats, ChannelEditInput, ChannelGroup, ChannelItem, ConnectionTestResult,
+    DisplaySettings, EpgProgram, M3uCredentials, MultiViewPersistedState, MultiViewSlotStatusInfo,
+    NameCleanupConfig, PlaybackSettings, ReminderItem, ScheduleRecordingInput, SourceCredentials,
+    SourceSummary, SourceType, UnifiedSearchResults, VodCategory, VodLanguageCount, VodMovieDetail,
+    VodResumeEntry, VodSeriesDetail, VodTitle, VodTitlePage, VodWatchlistEntry, XtreamCredentials,
 };
 use crate::parsers::{backup, catchup, cleanup, m3u, xmltv, xtream};
-use crate::player::manager::{PlayTarget, PlayerManager, PlayerTelemetry};
+use crate::player::manager::{CatchupContext, PlayTarget, PlayerManager, PlayerTelemetry};
 use crate::player::win32_host::VideoRect;
+use crate::recording::{live_share::LiveShare, DvrManager, RecordingItem};
 use crate::relay::{
     pairing::{self, PairingPollResponse, PairingSessionInfo},
     remote_edit::{self, EditSessionInfo, ParsedEditBatch},
 };
 use crate::security::{
     parental::{self, ParentalStatus, PinVerifyResult},
-    vault,
+    vault::{self, ZeroizingSourceCredentials},
 };
+
+const VOD_CACHE_TTL_MS: i64 = 86_400_000;
+const VOD_DETAILS_CACHE_TTL_MS: i64 = 7 * 86_400_000;
+const EPG_FALLBACK_CACHE_TTL_MS: i64 = 15 * 60_000;
+const MULTIVIEW_STATE_SETTINGS_KEY: &str = "multiview_state_v1";
 
 pub struct AppState {
     pub db: Arc<Database>,
     pub http: Client,
     pub player: Arc<PlayerManager>,
+    pub live_share: Arc<LiveShare>,
+    pub dvr: Arc<DvrManager>,
+    pub epg_fallback_cache: Arc<RwLock<HashMap<String, (i64, Vec<EpgProgram>)>>>,
     pub installer_setup_mode: bool,
+    pub playback_settings: Arc<RwLock<PlaybackSettings>>,
+    pub creds_cache: Arc<RwLock<HashMap<String, ZeroizingSourceCredentials>>>,
+}
+
+impl AppState {
+    pub fn get_credentials(&self, source_id: &str) -> AppResult<SourceCredentials> {
+        if let Some(cached) = self.creds_cache.read().unwrap().get(source_id) {
+            return Ok(cached.clone_inner());
+        }
+        let creds = vault::load_source_credentials(source_id)?
+            .ok_or_else(|| AppError::Security("Missing credentials in Windows Credential Manager".into()))?;
+        self.creds_cache
+            .write()
+            .unwrap()
+            .insert(source_id.to_string(), ZeroizingSourceCredentials::new(creds.clone()));
+        Ok(creds)
+    }
+
+    pub async fn get_credentials_async(&self, source_id: &str) -> AppResult<SourceCredentials> {
+        if let Some(cached) = self.creds_cache.read().unwrap().get(source_id) {
+            return Ok(cached.clone_inner());
+        }
+        let sid = source_id.to_string();
+        let creds = run_blocking(move || {
+            vault::load_source_credentials(&sid)?
+                .ok_or_else(|| AppError::Security("Missing credentials in Windows Credential Manager".into()))
+        })
+        .await?;
+        self.creds_cache
+            .write()
+            .unwrap()
+            .insert(source_id.to_string(), ZeroizingSourceCredentials::new(creds.clone()));
+        Ok(creds)
+    }
+
+    pub fn cache_credentials(&self, source_id: &str, creds: &SourceCredentials) {
+        self.creds_cache
+            .write()
+            .unwrap()
+            .insert(source_id.to_string(), ZeroizingSourceCredentials::new(creds.clone()));
+    }
+
+    pub fn invalidate_credentials(&self, source_id: &str) {
+        self.creds_cache.write().unwrap().remove(source_id);
+    }
+
+    pub fn get_playback_settings_cached(&self) -> PlaybackSettings {
+        self.playback_settings.read().unwrap().clone()
+    }
+}
+
+async fn run_blocking<F, T>(f: F) -> AppResult<T>
+where
+    F: FnOnce() -> AppResult<T> + Send + 'static,
+    T: Send + 'static,
+{
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|e| AppError::Invalid(format!("Background task failed: {e}")))?
+}
+
+async fn run_blocking_infallible<F, T>(f: F) -> AppResult<T>
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|e| AppError::Invalid(format!("Background task failed: {e}")))
 }
 
 #[derive(Debug, Serialize)]
@@ -44,6 +124,8 @@ pub struct SettingsBundle {
     pub keybindings: Value,
     pub last_channel_id: Option<String>,
     pub prev_channel_id: Option<String>,
+    pub active_group_preset: Option<String>,
+    pub ui_prefs: Value,
 }
 
 fn host_from_url(raw: &str) -> String {
@@ -72,8 +154,9 @@ pub fn finish_installer_setup(app: tauri::AppHandle) {
 }
 
 #[tauri::command]
-pub fn list_sources(state: State<'_, AppState>) -> AppResult<Vec<SourceSummary>> {
-    state.db.list_sources()
+pub async fn list_sources(state: State<'_, AppState>) -> AppResult<Vec<SourceSummary>> {
+    let db = Arc::clone(&state.db);
+    run_blocking(move || db.list_sources()).await
 }
 
 #[tauri::command]
@@ -87,6 +170,7 @@ pub async fn test_xtream_connection_cmd(
         server,
         username,
         password,
+        epg_url: String::new(),
     };
     Ok(xtream::test_xtream_connection(&state.http, &creds).await)
 }
@@ -100,12 +184,111 @@ pub async fn add_xtream_source(
     password: String,
     make_primary: bool,
 ) -> AppResult<SourceSummary> {
+    add_xtream_source_inner(&state, name, server, username, password, make_primary).await
+}
+
+async fn find_matching_existing_source(
+    state: &AppState,
+    xtream_match: Option<(&str, &str)>,
+    m3u_playlist_url: Option<&str>,
+) -> AppResult<Option<(SourceSummary, Option<SourceCredentials>)>> {
+    let db = Arc::clone(&state.db);
+    let existing_sources = run_blocking(move || db.list_sources()).await?;
+    let mut orphaned_host_match: Option<SourceSummary> = None;
+    for src in existing_sources {
+        let creds_opt = state.get_credentials_async(&src.id).await.ok();
+        if let Some((target_host, target_user)) = xtream_match {
+            match creds_opt {
+                Some(SourceCredentials::Xtream(ref xc)) => {
+                    if host_from_url(&xc.server).eq_ignore_ascii_case(target_host)
+                        && xc.username.trim().eq_ignore_ascii_case(target_user.trim())
+                    {
+                        return Ok(Some((src, creds_opt)));
+                    }
+                }
+                Some(SourceCredentials::M3u(ref mc)) => {
+                    if let Some(parsed_xc) = xtream::parse_xtream_from_url(&mc.playlist_url) {
+                        if host_from_url(&parsed_xc.server).eq_ignore_ascii_case(target_host)
+                            && parsed_xc
+                                .username
+                                .trim()
+                                .eq_ignore_ascii_case(target_user.trim())
+                        {
+                            return Ok(Some((src, creds_opt)));
+                        }
+                    }
+                }
+                None => {
+                    if orphaned_host_match.is_none()
+                        && src.display_host.eq_ignore_ascii_case(target_host)
+                    {
+                        orphaned_host_match = Some(src);
+                    }
+                }
+            }
+        } else if let Some(target_url) = m3u_playlist_url {
+            match creds_opt {
+                Some(SourceCredentials::M3u(ref mc)) => {
+                    if mc.playlist_url.trim() == target_url.trim() {
+                        return Ok(Some((src, creds_opt)));
+                    }
+                }
+                None => {
+                    let target_host = host_from_url(target_url);
+                    if orphaned_host_match.is_none()
+                        && src.source_type == SourceType::M3u
+                        && src.display_host.eq_ignore_ascii_case(&target_host)
+                    {
+                        orphaned_host_match = Some(src);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if let Some(orphan) = orphaned_host_match {
+        return Ok(Some((orphan, None)));
+    }
+    Ok(None)
+}
+
+async fn add_xtream_source_inner(
+    state: &AppState,
+    name: String,
+    server: String,
+    username: String,
+    password: String,
+    make_primary: bool,
+) -> AppResult<SourceSummary> {
+    add_xtream_source_with_epg(
+        state,
+        name,
+        server,
+        username,
+        password,
+        String::new(),
+        make_primary,
+    )
+    .await
+}
+
+async fn add_xtream_source_with_epg(
+    state: &AppState,
+    name: String,
+    server: String,
+    username: String,
+    password: String,
+    epg_url: String,
+    make_primary: bool,
+) -> AppResult<SourceSummary> {
     let mut creds = XtreamCredentials {
         server: server.trim().trim_end_matches('/').to_string(),
         username: username.trim().to_string(),
         password,
+        epg_url: epg_url.trim().to_string(),
     };
-    if let Some(parsed) = xtream::parse_xtream_from_url(&creds.server) {
+    if let Some(mut parsed) = xtream::parse_xtream_from_url(&creds.server) {
+        parsed.epg_url = creds.epg_url.clone();
         creds = parsed;
     }
 
@@ -114,45 +297,103 @@ pub async fn add_xtream_source(
         creds.server = resolved;
     }
 
-    let existing = state.db.list_sources()?;
-    let is_primary = make_primary || existing.is_empty();
-    let slot = state.db.next_source_slot()?;
-    let id = format!("src_{}", Uuid::new_v4().simple());
     let display_host = host_from_url(&creds.server);
-    let source_name = if name.trim().is_empty() {
-        display_host.clone()
-    } else {
-        name.trim().to_string()
+    let matched = find_matching_existing_source(
+        state,
+        Some((&display_host, &creds.username)),
+        None,
+    )
+    .await?;
+
+    let (id, existing_opt, existing_epg) = match matched {
+        Some((existing_src, existing_creds)) => {
+            let prev_epg = match existing_creds {
+                Some(SourceCredentials::Xtream(xc)) => xc.epg_url,
+                Some(SourceCredentials::M3u(mc)) => mc.epg_url,
+                None => String::new(),
+            };
+            (existing_src.id.clone(), Some(existing_src), prev_epg)
+        }
+        None => (format!("src_{}", Uuid::new_v4().simple()), None, String::new()),
     };
 
-    vault::store_xtream_credentials(&id, &creds)?;
-
-    let summary = SourceSummary {
-        id: id.clone(),
-        name: source_name,
-        source_type: SourceType::Xtream,
-        display_host,
-        slot,
-        is_active: true,
-        is_primary,
-        epg_offset_minutes: 0,
-        user_agent: String::new(),
-        referrer: String::new(),
-        last_sync_ms: 0,
-        expiry_epoch: test_res.expiry_epoch,
-        max_connections: test_res.max_connections,
-        server_offset_sec: test_res.server_offset_sec,
-        has_epg_url: true,
-        channel_count: 0,
-    };
-    state.db.upsert_source(&summary)?;
-
-    // Auto-sync catalog immediately if not in headless setup mode
-    if !state.installer_setup_mode {
-        let _ = refresh_source_catalog_inner(&state, &id).await;
+    if creds.epg_url.is_empty() && !existing_epg.is_empty() {
+        creds.epg_url = existing_epg;
     }
 
-    Ok(state.db.get_source(&id)?.unwrap_or(summary))
+    let source_name = if !name.trim().is_empty() {
+        name.trim().to_string()
+    } else if let Some(ref existing_src) = existing_opt {
+        existing_src.name.clone()
+    } else {
+        display_host.clone()
+    };
+
+    let db = Arc::clone(&state.db);
+    let id_for_db = id.clone();
+    let creds_for_vault = creds.clone();
+    let summary = run_blocking(move || {
+        let existing = db.list_sources()?;
+        let (slot, is_primary, epg_offset_minutes, user_agent, referrer, last_sync_ms) =
+            if let Some(ref ex) = existing_opt {
+                if ex.source_type == SourceType::M3u {
+                    let _ = db.clear_m3u_vod_items(&id_for_db);
+                }
+                (
+                    ex.slot,
+                    make_primary || ex.is_primary,
+                    ex.epg_offset_minutes,
+                    ex.user_agent.clone(),
+                    ex.referrer.clone(),
+                    ex.last_sync_ms,
+                )
+            } else {
+                (
+                    db.next_source_slot()?,
+                    make_primary || existing.is_empty(),
+                    0,
+                    String::new(),
+                    String::new(),
+                    0,
+                )
+            };
+        vault::store_xtream_credentials(&id_for_db, &creds_for_vault)?;
+
+        let summary = SourceSummary {
+            id: id_for_db.clone(),
+            name: source_name,
+            source_type: SourceType::Xtream,
+            display_host,
+            slot,
+            is_active: true,
+            is_primary,
+            epg_offset_minutes,
+            user_agent,
+            referrer,
+            last_sync_ms,
+            expiry_epoch: test_res.expiry_epoch,
+            max_connections: test_res.max_connections,
+            server_offset_sec: test_res.server_offset_sec,
+            has_epg_url: true,
+            channel_count: 0,
+            vod_count: 0,
+        };
+        db.upsert_source(&summary)?;
+        Ok(summary)
+    })
+    .await?;
+
+    state.cache_credentials(&id, &SourceCredentials::Xtream(creds));
+
+    if !state.installer_setup_mode {
+        let _ = refresh_source_catalog_inner(state, &id).await;
+    }
+
+    let db = Arc::clone(&state.db);
+    let id_lookup = id.clone();
+    Ok(run_blocking(move || db.get_source_by_id(&id_lookup))
+        .await?
+        .unwrap_or(summary))
 }
 
 #[tauri::command]
@@ -163,60 +404,131 @@ pub async fn add_m3u_source(
     epg_url: String,
     make_primary: bool,
 ) -> AppResult<SourceSummary> {
+    add_m3u_source_inner(&state, name, playlist_url, epg_url, make_primary).await
+}
+
+async fn add_m3u_source_inner(
+    state: &AppState,
+    name: String,
+    playlist_url: String,
+    epg_url: String,
+    make_primary: bool,
+) -> AppResult<SourceSummary> {
     let url = playlist_url.trim().to_string();
     if !url.starts_with("http://") && !url.starts_with("https://") {
         return Err(AppError::Invalid("Playlist URL must start with http:// or https://".into()));
     }
-    let epg = epg_url.trim().to_string();
 
-    let existing = state.db.list_sources()?;
-    let is_primary = make_primary || existing.is_empty();
-    let slot = state.db.next_source_slot()?;
-    let id = format!("src_{}", Uuid::new_v4().simple());
-    let display_host = host_from_url(&url);
-    let source_name = if name.trim().is_empty() {
-        display_host.clone()
-    } else {
-        name.trim().to_string()
-    };
-
-    vault::store_m3u_credentials(
-        &id,
-        &M3uCredentials {
-            playlist_url: url,
-            epg_url: epg.clone(),
-        },
-    )?;
-
-    let summary = SourceSummary {
-        id: id.clone(),
-        name: source_name,
-        source_type: SourceType::M3u,
-        display_host,
-        slot,
-        is_active: true,
-        is_primary,
-        epg_offset_minutes: 0,
-        user_agent: String::new(),
-        referrer: String::new(),
-        last_sync_ms: 0,
-        expiry_epoch: None,
-        max_connections: None,
-        server_offset_sec: 0,
-        has_epg_url: !epg.is_empty(),
-        channel_count: 0,
-    };
-    state.db.upsert_source(&summary)?;
-
-    if !state.installer_setup_mode {
-        let _ = refresh_source_catalog_inner(&state, &id).await;
+    if let Some(xc) = xtream::parse_xtream_from_url(&url) {
+        return add_xtream_source_with_epg(
+            state,
+            name,
+            xc.server,
+            xc.username,
+            xc.password,
+            epg_url,
+            make_primary,
+        )
+        .await;
     }
 
-    Ok(state.db.get_source(&id)?.unwrap_or(summary))
+    let mut epg = epg_url.trim().to_string();
+    let matched = find_matching_existing_source(state, None, Some(&url)).await?;
+    let (id, existing_opt, existing_epg) = match matched {
+        Some((existing_src, existing_creds)) => {
+            let prev_epg = match existing_creds {
+                Some(SourceCredentials::M3u(mc)) => mc.epg_url,
+                Some(SourceCredentials::Xtream(xc)) => xc.epg_url,
+                None => String::new(),
+            };
+            (existing_src.id.clone(), Some(existing_src), prev_epg)
+        }
+        None => (format!("src_{}", Uuid::new_v4().simple()), None, String::new()),
+    };
+    if epg.is_empty() && !existing_epg.is_empty() {
+        epg = existing_epg;
+    }
+
+    let display_host = host_from_url(&url);
+    let source_name = if !name.trim().is_empty() {
+        name.trim().to_string()
+    } else if let Some(ref existing_src) = existing_opt {
+        existing_src.name.clone()
+    } else {
+        display_host.clone()
+    };
+
+    let m3u_creds = M3uCredentials {
+        playlist_url: url,
+        epg_url: epg.clone(),
+    };
+    let creds_for_vault = m3u_creds.clone();
+    let db = Arc::clone(&state.db);
+    let id_for_db = id.clone();
+
+    let summary = run_blocking(move || {
+        let existing = db.list_sources()?;
+        let (slot, is_primary, epg_offset_minutes, user_agent, referrer, last_sync_ms) =
+            if let Some(ref ex) = existing_opt {
+                (
+                    ex.slot,
+                    make_primary || ex.is_primary,
+                    ex.epg_offset_minutes,
+                    ex.user_agent.clone(),
+                    ex.referrer.clone(),
+                    ex.last_sync_ms,
+                )
+            } else {
+                (
+                    db.next_source_slot()?,
+                    make_primary || existing.is_empty(),
+                    0,
+                    String::new(),
+                    String::new(),
+                    0,
+                )
+            };
+        vault::store_m3u_credentials(&id_for_db, &creds_for_vault)?;
+
+        let summary = SourceSummary {
+            id: id_for_db.clone(),
+            name: source_name,
+            source_type: SourceType::M3u,
+            display_host,
+            slot,
+            is_active: true,
+            is_primary,
+            epg_offset_minutes,
+            user_agent,
+            referrer,
+            last_sync_ms,
+            expiry_epoch: None,
+            max_connections: None,
+            server_offset_sec: 0,
+            has_epg_url: !epg.is_empty(),
+            channel_count: 0,
+            vod_count: 0,
+        };
+        db.upsert_source(&summary)?;
+        Ok(summary)
+    })
+    .await?;
+
+    state.cache_credentials(&id, &SourceCredentials::M3u(m3u_creds));
+
+    if !state.installer_setup_mode {
+        let _ = refresh_source_catalog_inner(state, &id).await;
+    }
+
+    let db = Arc::clone(&state.db);
+    let id_lookup = id.clone();
+    Ok(run_blocking(move || db.get_source_by_id(&id_lookup))
+        .await?
+        .unwrap_or(summary))
 }
 
 #[tauri::command]
-pub fn update_source(
+pub async fn update_source(
     state: State<'_, AppState>,
     source_id: String,
     name: String,
@@ -224,39 +536,49 @@ pub fn update_source(
     user_agent: String,
     referrer: String,
 ) -> AppResult<SourceSummary> {
-    let mut src = state
-        .db
-        .get_source(&source_id)?
-        .ok_or_else(|| AppError::Invalid("Source not found".into()))?;
-    if !name.trim().is_empty() {
-        src.name = name.trim().to_string();
-    }
-    src.epg_offset_minutes = epg_offset_minutes.clamp(-720, 720);
-    src.user_agent = user_agent.trim().to_string();
-    src.referrer = referrer.trim().to_string();
-    state.db.upsert_source(&src)?;
-    Ok(src)
+    let db = Arc::clone(&state.db);
+    run_blocking(move || {
+        let mut src = db
+            .get_source_by_id(&source_id)?
+            .ok_or_else(|| AppError::Invalid("Source not found".into()))?;
+        if !name.trim().is_empty() {
+            src.name = name.trim().to_string();
+        }
+        src.epg_offset_minutes = epg_offset_minutes.clamp(-720, 720);
+        src.user_agent = user_agent.trim().to_string();
+        src.referrer = referrer.trim().to_string();
+        db.upsert_source(&src)?;
+        Ok(src)
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn toggle_source_active(
+pub async fn toggle_source_active(
     state: State<'_, AppState>,
     source_id: String,
     active: bool,
 ) -> AppResult<()> {
-    state.db.set_source_active(&source_id, active)
+    let db = Arc::clone(&state.db);
+    run_blocking(move || db.set_source_active(&source_id, active)).await
 }
 
 #[tauri::command]
-pub fn set_source_primary(state: State<'_, AppState>, source_id: String) -> AppResult<()> {
-    state.db.set_source_primary(&source_id)
+pub async fn set_source_primary(state: State<'_, AppState>, source_id: String) -> AppResult<()> {
+    let db = Arc::clone(&state.db);
+    run_blocking(move || db.set_source_primary(&source_id)).await
 }
 
 #[tauri::command]
-pub fn delete_source(state: State<'_, AppState>, source_id: String) -> AppResult<()> {
-    state.db.delete_source(&source_id)?;
-    vault::delete_source_credentials(&source_id)?;
-    Ok(())
+pub async fn delete_source(state: State<'_, AppState>, source_id: String) -> AppResult<()> {
+    state.invalidate_credentials(&source_id);
+    let db = Arc::clone(&state.db);
+    run_blocking(move || {
+        db.delete_source(&source_id)?;
+        vault::delete_source_credentials(&source_id)?;
+        Ok(())
+    })
+    .await
 }
 
 #[tauri::command]
@@ -267,29 +589,325 @@ pub async fn refresh_source_catalog(
     refresh_source_catalog_inner(&state, &source_id).await
 }
 
+async fn run_epg_sync_for_source(
+    http: Client,
+    db: Arc<Database>,
+    player: Arc<PlayerManager>,
+    source_id: String,
+    source_name: String,
+    xmltv_url: String,
+    user_agent: String,
+    referrer: String,
+    now_ms: i64,
+) {
+    if xmltv_url.trim().is_empty() {
+        player.push_log(&format!("EPG sync skipped for '{}': empty XMLTV URL", source_name));
+        return;
+    }
+
+    let allowed = match run_blocking({
+        let db = Arc::clone(&db);
+        let sid = source_id.clone();
+        move || db.loaded_tvg_ids_for_source(&sid)
+    })
+    .await
+    {
+        Ok(ids) => ids,
+        Err(e) => {
+            player.push_log(&format!(
+                "EPG allowed-ids query failed for '{}': {}",
+                source_name, e
+            ));
+            return;
+        }
+    };
+
+    player.push_log(&format!(
+        "EPG sync starting for '{}': {} (allowed_ids={})",
+        source_name,
+        xmltv_url.trim(),
+        allowed.len()
+    ));
+
+    let mut req = http.get(xmltv_url.trim());
+    if !user_agent.trim().is_empty() {
+        req = req.header("User-Agent", user_agent.trim());
+    }
+    if !referrer.trim().is_empty() {
+        req = req.header("Referer", referrer.trim());
+    }
+
+    let resp = match req.send().await {
+        Ok(r) if r.status().is_success() => r,
+        Ok(r) => {
+            player.push_log(&format!(
+                "EPG fetch for '{}' returned HTTP {}",
+                source_name,
+                r.status()
+            ));
+            return;
+        }
+        Err(e) => {
+            player.push_log(&format!("EPG fetch failed for '{}': {}", source_name, e));
+            return;
+        }
+    };
+
+    let (reader, pump_handle) = xtream::spawn_response_reader(resp);
+    let win_start = now_ms - 7 * 86_400_000;
+    let win_end = now_ms + 48 * 3_600_000;
+    let sid = source_id.clone();
+    let db_for_epg = Arc::clone(&db);
+
+    let parse_res = run_blocking(move || {
+        let mut replaced = false;
+        xmltv::parse_xmltv_stream(
+            &sid,
+            reader,
+            &allowed,
+            win_start,
+            win_end,
+            5000,
+            |batch| {
+                if batch.is_empty() {
+                    return Ok(());
+                }
+                if !replaced {
+                    db_for_epg.begin_epg_replace(&sid)?;
+                    replaced = true;
+                }
+                db_for_epg.insert_epg_batch(batch)
+            },
+        )
+    })
+    .await;
+
+    let pump_res = pump_handle.await;
+    match parse_res {
+        Ok(count) => {
+            if let Ok(Err(pe)) = pump_res {
+                player.push_log(&format!(
+                    "EPG stream interrupted for '{}': {} (saved {} programs)",
+                    source_name, pe, count
+                ));
+            } else {
+                player.push_log(&format!(
+                    "EPG synced for '{}': {} programs",
+                    source_name, count
+                ));
+            }
+        }
+        Err(e) => {
+            player.push_log(&format!(
+                "EPG parse/save failed for '{}': {}",
+                source_name, e
+            ));
+        }
+    }
+}
+
+fn spawn_background_epg_sync(
+    http: Client,
+    db: Arc<Database>,
+    player: Arc<PlayerManager>,
+    source_id: String,
+    source_name: String,
+    xmltv_url: String,
+    user_agent: String,
+    referrer: String,
+    now_ms: i64,
+) {
+    if xmltv_url.trim().is_empty() {
+        return;
+    }
+    tauri::async_runtime::spawn(async move {
+        run_epg_sync_for_source(
+            http,
+            db,
+            player,
+            source_id,
+            source_name,
+            xmltv_url,
+            user_agent,
+            referrer,
+            now_ms,
+        )
+        .await;
+    });
+}
+
+fn spawn_background_xtream_post_sync(
+    http: Client,
+    db: Arc<Database>,
+    player: Arc<PlayerManager>,
+    source_id: String,
+    source_name: String,
+    xmltv_url: String,
+    creds: XtreamCredentials,
+    user_agent: String,
+    referrer: String,
+    now_ms: i64,
+) {
+    tauri::async_runtime::spawn(async move {
+        run_epg_sync_for_source(
+            http.clone(),
+            Arc::clone(&db),
+            Arc::clone(&player),
+            source_id.clone(),
+            source_name.clone(),
+            xmltv_url,
+            user_agent.clone(),
+            referrer.clone(),
+            now_ms,
+        )
+        .await;
+
+        for is_series in [false, true] {
+            let label = if is_series { "Series" } else { "Movies" };
+            match xtream::sync_xtream_vod_cache(
+                &http,
+                Arc::clone(&db),
+                &source_id,
+                &creds,
+                &user_agent,
+                &referrer,
+                is_series,
+                now_ms,
+            )
+            .await
+            {
+                Ok((cats, titles)) => {
+                    player.push_log(&format!(
+                        "VOD {} cache synced for '{}': {} categories, {} titles",
+                        label, source_name, cats, titles
+                    ));
+                }
+                Err(e) => {
+                    player.push_log(&format!(
+                        "VOD {} cache sync failed for '{}': {}",
+                        label, source_name, e
+                    ));
+                }
+            }
+        }
+    });
+}
+
 async fn refresh_source_catalog_inner(
     state: &AppState,
     source_id: &str,
 ) -> AppResult<SourceSummary> {
-    let mut src = state
-        .db
-        .get_source(source_id)?
-        .ok_or_else(|| AppError::Invalid("Source not found".into()))?;
-    let creds = vault::load_source_credentials(source_id)?
-        .ok_or_else(|| AppError::Security("Missing credentials in Windows Credential Manager".into()))?;
-
+    let db = Arc::clone(&state.db);
+    let sid = source_id.to_string();
+    let src = match run_blocking(move || {
+        db.get_source_by_id(&sid)?
+            .ok_or_else(|| AppError::Invalid("Source not found".into()))
+    })
+    .await
+    {
+        Ok(s) => s,
+        Err(e) => {
+            state
+                .player
+                .push_log(&format!("Source refresh failed ({}): {}", source_id, e));
+            return Err(e);
+        }
+    };
+    let creds = match state.get_credentials_async(source_id).await {
+        Ok(c) => c,
+        Err(e) => {
+            state
+                .player
+                .push_log(&format!("Source refresh credentials failed for '{}': {}", src.name, e));
+            return Err(e);
+        }
+    };
     let now_ms = Utc::now().timestamp_millis();
 
-    let xmltv_url = match creds {
+    match creds {
         SourceCredentials::Xtream(xc) => {
-            let (groups, channels) =
-                xtream::fetch_live_catalog(&state.http, source_id, &xc, &src.user_agent, &src.referrer)
-                    .await?;
-            state.db.replace_catalog(source_id, &groups, &channels, now_ms)?;
-            src.has_epg_url = true;
-            xtream::build_xmltv_url(&xc)
+            let cat_res = xtream::fetch_live_catalog(
+                &state.http,
+                source_id,
+                &xc,
+                &src.user_agent,
+                &src.referrer,
+            )
+            .await;
+            match cat_res {
+                Ok((groups, channels)) => {
+                    let test_res = xtream::test_xtream_connection_with_headers(
+                        &state.http,
+                        &xc,
+                        &src.user_agent,
+                        &src.referrer,
+                    )
+                    .await;
+                    let g_cnt = groups.len();
+                    let c_cnt = channels.len();
+                    let db = Arc::clone(&state.db);
+                    let sid = source_id.to_string();
+                    let should_update_account = matches!(
+                        test_res.status.as_str(),
+                        "ok" | "connectionLimit" | "inactive"
+                    );
+                    let expiry_epoch = test_res.expiry_epoch;
+                    let max_connections = test_res.max_connections;
+                    let server_offset_sec = test_res.server_offset_sec;
+                    if let Err(e) = run_blocking(move || {
+                        db.replace_catalog(&sid, &groups, &channels, now_ms)?;
+                        db.update_source_epg_flag(&sid, true)?;
+                        if should_update_account {
+                            db.update_source_account_info(
+                                &sid,
+                                expiry_epoch,
+                                max_connections,
+                                server_offset_sec,
+                            )?;
+                        }
+                        Ok(())
+                    })
+                    .await
+                    {
+                        state
+                            .player
+                            .push_log(&format!("Xtream DB save failed for '{}': {}", src.name, e));
+                        return Err(e);
+                    }
+
+                    state.player.push_log(&format!(
+                        "Synced Xtream '{}': {} groups, {} channels",
+                        src.name, g_cnt, c_cnt
+                    ));
+
+                    let xmltv_url = if !xc.epg_url.trim().is_empty() {
+                        xc.epg_url.trim().to_string()
+                    } else {
+                        xtream::build_xmltv_url(&xc)
+                    };
+                    spawn_background_xtream_post_sync(
+                        state.http.clone(),
+                        Arc::clone(&state.db),
+                        Arc::clone(&state.player),
+                        source_id.to_string(),
+                        src.name.clone(),
+                        xmltv_url,
+                        xc,
+                        src.user_agent.clone(),
+                        src.referrer.clone(),
+                        now_ms,
+                    );
+                }
+                Err(e) => {
+                    state
+                        .player
+                        .push_log(&format!("Xtream sync failed for '{}': {}", src.name, e));
+                    return Err(e);
+                }
+            }
         }
         SourceCredentials::M3u(mc) => {
+            let derived_xc = xtream::parse_xtream_from_url(&mc.playlist_url);
             let mut req = state.http.get(&mc.playlist_url);
             if !src.user_agent.is_empty() {
                 req = req.header("User-Agent", &src.user_agent);
@@ -297,297 +915,804 @@ async fn refresh_source_catalog_inner(
             if !src.referrer.is_empty() {
                 req = req.header("Referer", &src.referrer);
             }
-            let body = req.send().await?.text().await?;
-            let parsed = m3u::parse_m3u(&body);
-            let group_names = m3u::build_group_order(&parsed.channels);
-            let groups: Vec<GroupInsert> = group_names
-                .iter()
-                .enumerate()
-                .map(|(idx, gname)| GroupInsert {
-                    id: m3u::m3u_group_id(source_id, gname),
-                    source_id: source_id.to_string(),
-                    raw_id: String::new(),
-                    name: gname.clone(),
-                    order_index: idx as i32,
-                })
-                .collect();
+            let resp = req.send().await.map_err(|e| {
+                state
+                    .player
+                    .push_log(&format!("M3U fetch failed for '{}': {}", src.name, e));
+                e
+            })?;
+            if !resp.status().is_success() {
+                let msg = format!("M3U playlist returned HTTP {}", resp.status());
+                state
+                    .player
+                    .push_log(&format!("M3U sync failed for '{}': {}", src.name, msg));
+                return Err(AppError::Invalid(msg));
+            }
 
-            let channels: Vec<ChannelInsert> = parsed
-                .channels
-                .iter()
-                .enumerate()
-                .map(|(idx, ch)| ChannelInsert {
-                    id: format!("{source_id}:{}:{}", ch.stream_id, idx),
-                    source_id: source_id.to_string(),
-                    group_id: m3u::m3u_group_id(source_id, &ch.group),
-                    group_title: ch.group.clone(),
-                    provider_name: ch.name.clone(),
-                    stream_id: ch.stream_id.clone(),
-                    raw_m3u_url: Some(ch.url.clone()),
-                    logo_url: ch.logo.clone(),
-                    tvg_id: ch.tvg_id.clone(),
-                    tvg_name: ch.tvg_name.clone(),
-                    channel_number: ch.channel_number,
-                    user_agent: if ch.user_agent.is_empty() {
-                        src.user_agent.clone()
-                    } else {
-                        ch.user_agent.clone()
-                    },
-                    http_referrer: if ch.referrer.is_empty() {
-                        src.referrer.clone()
-                    } else {
-                        ch.referrer.clone()
-                    },
-                    catchup_type: ch.catchup_type.clone(),
-                    catchup_days: ch.catchup_days,
-                    catchup_source: ch.catchup_source.clone(),
-                    tvg_shift_minutes: ch.tvg_shift_minutes,
-                })
-                .collect();
+            let (reader, pump_handle) = xtream::spawn_response_reader(resp);
+            let db = Arc::clone(&state.db);
+            let sid = source_id.to_string();
+            let src_ua = src.user_agent.clone();
+            let src_ref = src.referrer.clone();
+            let mc_epg = mc.epg_url.clone();
+            let derived_epg = derived_xc
+                .as_ref()
+                .map(xtream::build_xmltv_url)
+                .unwrap_or_default();
 
-            state.db.replace_catalog(source_id, &groups, &channels, now_ms)?;
-            let found_epg = if !mc.epg_url.is_empty() {
-                mc.epg_url
-            } else {
-                parsed.guide_url
+            let parse_res = run_blocking(move || {
+                let parsed = m3u::parse_m3u_reader(reader)?;
+                let group_names = m3u::build_group_order(&parsed.channels);
+                let groups: Vec<GroupInsert> = group_names
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, gname)| GroupInsert {
+                        id: m3u::m3u_group_id(&sid, gname),
+                        source_id: sid.clone(),
+                        raw_id: String::new(),
+                        name: gname.clone(),
+                        order_index: idx as i32,
+                    })
+                    .collect();
+
+                let channels: Vec<ChannelInsert> = parsed
+                    .channels
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, ch)| ChannelInsert {
+                        id: format!("{sid}:{}:{}", ch.stream_id, idx),
+                        source_id: sid.clone(),
+                        group_id: m3u::m3u_group_id(&sid, &ch.group),
+                        group_title: ch.group.clone(),
+                        provider_name: ch.name.clone(),
+                        stream_id: ch.stream_id.clone(),
+                        raw_m3u_url: Some(ch.url.clone()),
+                        logo_url: ch.logo.clone(),
+                        tvg_id: ch.tvg_id.clone(),
+                        tvg_name: ch.tvg_name.clone(),
+                        channel_number: ch.channel_number,
+                        user_agent: if ch.user_agent.is_empty() {
+                            src_ua.clone()
+                        } else {
+                            ch.user_agent.clone()
+                        },
+                        http_referrer: if ch.referrer.is_empty() {
+                            src_ref.clone()
+                        } else {
+                            ch.referrer.clone()
+                        },
+                        catchup_type: ch.catchup_type.clone(),
+                        catchup_days: ch.catchup_days,
+                        catchup_source: ch.catchup_source.clone(),
+                        tvg_shift_minutes: ch.tvg_shift_minutes,
+                    })
+                    .collect();
+
+                let found_epg = if !mc_epg.is_empty() {
+                    mc_epg
+                } else if !parsed.guide_url.is_empty() {
+                    parsed.guide_url
+                } else {
+                    derived_epg
+                };
+                let has_epg = !found_epg.is_empty();
+                let ch_cnt = channels.len();
+                let grp_cnt = groups.len();
+                let vod_cnt = parsed.vod_items.len();
+
+                db.replace_m3u_catalog_and_vod(
+                    &sid,
+                    &groups,
+                    &channels,
+                    &parsed.vod_items,
+                    now_ms,
+                    has_epg,
+                )?;
+
+                Ok((grp_cnt, ch_cnt, vod_cnt, found_epg))
+            })
+            .await;
+
+            if let Ok(Err(pump_err)) = pump_handle.await {
+                let msg = format!("M3U stream download failed: {pump_err}");
+                state
+                    .player
+                    .push_log(&format!("M3U sync failed for '{}': {}", src.name, msg));
+                return Err(AppError::Invalid(msg));
+            }
+
+            let (grp_cnt, ch_cnt, vod_cnt, found_epg) = match parse_res {
+                Ok(v) => v,
+                Err(e) => {
+                    state
+                        .player
+                        .push_log(&format!("M3U parse/save failed for '{}': {}", src.name, e));
+                    return Err(e);
+                }
             };
-            src.has_epg_url = !found_epg.is_empty();
-            state.db.upsert_source(&src)?;
-            found_epg
-        }
-    };
 
-    if !xmltv_url.is_empty() {
-        let allowed = state.db.loaded_tvg_ids_for_source(source_id)?;
-        if let Ok(resp) = state.http.get(&xmltv_url).send().await {
-            if resp.status().is_success() {
-                if let Ok(bytes) = resp.bytes().await {
-                    let win_start = now_ms - 7 * 86_400_000;
-                    let win_end = now_ms + 48 * 3_600_000;
-                    if let Ok(progs) =
-                        xmltv::parse_xmltv_bytes(source_id, &bytes, &allowed, win_start, win_end)
-                    {
-                        let _ = state.db.replace_epg_for_source(source_id, &progs);
-                    }
+            if let Some(ref xc) = derived_xc {
+                let test_res = xtream::test_xtream_connection_with_headers(
+                    &state.http,
+                    xc,
+                    &src.user_agent,
+                    &src.referrer,
+                )
+                .await;
+                let should_update_account = matches!(
+                    test_res.status.as_str(),
+                    "ok" | "connectionLimit" | "inactive"
+                ) || test_res.expiry_epoch.is_some()
+                    || test_res.max_connections.is_some();
+                if should_update_account {
+                    let db = Arc::clone(&state.db);
+                    let sid = source_id.to_string();
+                    let _ = run_blocking(move || {
+                        db.update_source_account_info(
+                            &sid,
+                            test_res.expiry_epoch,
+                            test_res.max_connections,
+                            test_res.server_offset_sec,
+                        )
+                    })
+                    .await;
                 }
             }
+
+            state.player.push_log(&format!(
+                "Synced M3U '{}': {} groups, {} live channels, {} VOD items",
+                src.name, grp_cnt, ch_cnt, vod_cnt
+            ));
+
+            spawn_background_epg_sync(
+                state.http.clone(),
+                Arc::clone(&state.db),
+                Arc::clone(&state.player),
+                source_id.to_string(),
+                src.name.clone(),
+                found_epg,
+                src.user_agent.clone(),
+                src.referrer.clone(),
+                now_ms,
+            );
         }
     }
 
-    Ok(state.db.get_source(source_id)?.unwrap_or(src))
+    let db = Arc::clone(&state.db);
+    let sid = source_id.to_string();
+    Ok(run_blocking(move || db.get_source_by_id(&sid))
+        .await?
+        .unwrap_or(src))
 }
 
 #[tauri::command]
-pub fn list_groups(state: State<'_, AppState>, source_id: Option<String>) -> AppResult<Vec<ChannelGroup>> {
-    state.db.list_groups(source_id.as_deref())
+pub async fn list_groups(
+    state: State<'_, AppState>,
+    source_id: Option<String>,
+) -> AppResult<Vec<ChannelGroup>> {
+    let db = Arc::clone(&state.db);
+    run_blocking(move || db.list_groups(source_id.as_deref())).await
 }
 
 #[tauri::command]
-pub fn set_group_hidden(state: State<'_, AppState>, group_id: String, hidden: bool) -> AppResult<()> {
-    state.db.set_group_hidden(&group_id, hidden)
+pub async fn set_group_hidden(
+    state: State<'_, AppState>,
+    group_id: String,
+    hidden: bool,
+) -> AppResult<()> {
+    let db = Arc::clone(&state.db);
+    run_blocking(move || {
+        db.set_group_hidden(&group_id, hidden)?;
+        let _ = db.set_setting("active_group_preset", &Option::<String>::None);
+        Ok(())
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn apply_group_preset(
+pub async fn apply_group_preset(
     state: State<'_, AppState>,
     preset: String,
     source_id: Option<String>,
 ) -> AppResult<()> {
-    let groups = state.db.list_groups(source_id.as_deref())?;
-    let updates: Vec<(String, bool)> = groups
-        .into_iter()
-        .map(|g| {
-            let show = cleanup::group_preset_includes(&preset, &g.name);
-            (g.id, !show)
-        })
-        .collect();
-    state.db.bulk_set_groups_hidden(&updates)
+    let db = Arc::clone(&state.db);
+    run_blocking(move || {
+        let groups = db.list_groups(source_id.as_deref())?;
+        let updates: Vec<(String, bool)> = groups
+            .into_iter()
+            .map(|g| {
+                let show = cleanup::group_preset_includes(&preset, &g.name);
+                (g.id, !show)
+            })
+            .collect();
+        db.bulk_set_groups_hidden(&updates)?;
+        db.set_setting("active_group_preset", &preset)?;
+        Ok(())
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn list_channels(state: State<'_, AppState>, include_hidden_groups: bool) -> AppResult<Vec<ChannelItem>> {
-    state.db.list_channels(include_hidden_groups)
+pub async fn list_channels(
+    state: State<'_, AppState>,
+    include_hidden_groups: bool,
+) -> AppResult<Vec<ChannelItem>> {
+    let db = Arc::clone(&state.db);
+    run_blocking(move || db.list_channels(include_hidden_groups)).await
 }
 
 #[tauri::command]
-pub fn save_channel_edit(state: State<'_, AppState>, edit: ChannelEditInput) -> AppResult<()> {
-    state.db.upsert_channel_edit(&edit)
+pub async fn save_channel_edit(
+    state: State<'_, AppState>,
+    edit: ChannelEditInput,
+) -> AppResult<()> {
+    let db = Arc::clone(&state.db);
+    let player = Arc::clone(&state.player);
+    run_blocking(move || {
+        if edit.is_locked.is_some() && parental::is_pin_set()? {
+            parental::require_scope_access("lock_toggle")
+                .or_else(|_| parental::require_scope_access("settings"))?;
+        }
+        db.upsert_channel_edit(&edit)?;
+        if edit.is_locked == Some(true) {
+            if let Some(cur_id) = player.current_channel_id() {
+                if let Ok(Some(cur_ch)) = db.get_channel_by_id(&cur_id) {
+                    if cur_ch.channel_ref == edit.channel_ref {
+                        parental::set_watching_grace(Some(&cur_id));
+                    }
+                }
+            }
+        }
+        Ok(())
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn list_recent_channel_ids(state: State<'_, AppState>, limit: usize) -> AppResult<Vec<String>> {
-    state.db.list_recent_channel_ids(limit)
+pub async fn list_recent_channel_ids(
+    state: State<'_, AppState>,
+    limit: usize,
+) -> AppResult<Vec<String>> {
+    let db = Arc::clone(&state.db);
+    run_blocking(move || db.list_recent_channel_ids(limit)).await
 }
 
 #[tauri::command]
-pub fn query_epg_window(
+pub async fn query_epg_window(
     state: State<'_, AppState>,
     tvg_ids: Vec<String>,
     from_ms: i64,
     to_ms: i64,
+    margin_ms: Option<i64>,
 ) -> AppResult<Vec<EpgProgram>> {
-    state.db.query_epg_window(&tvg_ids, from_ms, to_ms)
+    let db = Arc::clone(&state.db);
+    run_blocking(move || {
+        let margin = match margin_ms {
+            Some(m) => m,
+            None => db.max_guide_shift_margin_ms().unwrap_or(0),
+        };
+        db.query_epg_window_shifted(&tvg_ids, from_ms, to_ms, margin)
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn search_epg(state: State<'_, AppState>, query: String, limit: usize) -> AppResult<Vec<EpgProgram>> {
-    state.db.search_epg(&query, limit)
+pub async fn fetch_channel_epg_fallback(
+    state: State<'_, AppState>,
+    channel_id: String,
+    mode: String,
+    from_ms: Option<i64>,
+    to_ms: Option<i64>,
+) -> AppResult<Vec<EpgProgram>> {
+    let now_ms = Utc::now().timestamp_millis();
+    let cache_key = if mode == "table" {
+        format!("{channel_id}:table:{}:{}", from_ms.unwrap_or(0), to_ms.unwrap_or(0))
+    } else {
+        format!("{channel_id}:short")
+    };
+    if let Some((cached_at, items)) = state.epg_fallback_cache.read().unwrap().get(&cache_key) {
+        if now_ms - *cached_at < EPG_FALLBACK_CACHE_TTL_MS {
+            return Ok(items.clone());
+        }
+    }
+
+    let db = Arc::clone(&state.db);
+    let cid = channel_id.clone();
+    let ch = run_blocking(move || {
+        db.get_channel_by_id(&cid)?
+            .ok_or_else(|| AppError::Invalid("Channel not found".into()))
+    })
+    .await?;
+
+    let creds = state.get_credentials_async(&ch.source_id).await?;
+    let SourceCredentials::Xtream(xc) = creds else {
+        return Ok(Vec::new());
+    };
+
+    let db = Arc::clone(&state.db);
+    let sid = ch.source_id.clone();
+    let cid = ch.id.clone();
+    let (src_ua, src_rf, ch_ua, ch_rf) = run_blocking(move || {
+        let src = db.get_source_by_id(&sid)?;
+        let (c_ua, c_rf) = db.get_channel_headers(&cid).unwrap_or_default();
+        Ok((
+            src.as_ref().map(|s| s.user_agent.clone()).unwrap_or_default(),
+            src.as_ref().map(|s| s.referrer.clone()).unwrap_or_default(),
+            c_ua,
+            c_rf,
+        ))
+    })
+    .await?;
+    let (ua, rf) = merge_headers("", "", &ch_ua, &ch_rf, &src_ua, &src_rf);
+    let guide_key = if !ch.tvg_id.trim().is_empty() {
+        ch.tvg_id.clone()
+    } else {
+        ch.provider_name.clone()
+    };
+
+    let programs = if mode == "table" {
+        let lo = from_ms.unwrap_or(now_ms - 7 * 86_400_000);
+        let hi = to_ms.unwrap_or(now_ms + 2 * 86_400_000);
+        xtream::fetch_simple_data_table(
+            &state.http,
+            &xc,
+            &ua,
+            &rf,
+            &ch.source_id,
+            &ch.stream_id,
+            &guide_key,
+            lo,
+            hi,
+        )
+        .await?
+    } else {
+        xtream::fetch_short_epg(
+            &state.http,
+            &xc,
+            &ua,
+            &rf,
+            &ch.source_id,
+            &ch.stream_id,
+            &guide_key,
+            6,
+        )
+        .await?
+    };
+
+    state
+        .epg_fallback_cache
+        .write()
+        .unwrap()
+        .insert(cache_key, (now_ms, programs.clone()));
+    Ok(programs)
 }
 
 #[tauri::command]
-pub fn list_reminders(state: State<'_, AppState>) -> AppResult<Vec<ReminderItem>> {
-    state.db.list_reminders()
+pub async fn search_epg(
+    state: State<'_, AppState>,
+    query: String,
+    limit: usize,
+) -> AppResult<Vec<EpgProgram>> {
+    let db = Arc::clone(&state.db);
+    run_blocking(move || db.search_epg(&query, limit)).await
 }
 
 #[tauri::command]
-pub fn add_reminder(state: State<'_, AppState>, reminder: ReminderItem) -> AppResult<()> {
-    state.db.add_reminder(&reminder)
+pub async fn list_reminders(state: State<'_, AppState>) -> AppResult<Vec<ReminderItem>> {
+    let db = Arc::clone(&state.db);
+    run_blocking(move || db.list_reminders()).await
 }
 
 #[tauri::command]
-pub fn delete_reminder(state: State<'_, AppState>, id: String) -> AppResult<()> {
-    state.db.delete_reminder(&id)
+pub async fn add_reminder(state: State<'_, AppState>, reminder: ReminderItem) -> AppResult<()> {
+    let db = Arc::clone(&state.db);
+    run_blocking(move || db.add_reminder(&reminder)).await
+}
+
+#[tauri::command]
+pub async fn delete_reminder(state: State<'_, AppState>, id: String) -> AppResult<()> {
+    let db = Arc::clone(&state.db);
+    run_blocking(move || db.delete_reminder(&id)).await
+}
+
+#[tauri::command]
+pub async fn mark_reminder_fired(state: State<'_, AppState>, id: String) -> AppResult<()> {
+    let db = Arc::clone(&state.db);
+    run_blocking(move || db.mark_reminder_fired(&id)).await
+}
+
+struct ResolvedStream {
+    url: String,
+    fallback_hls_url: Option<String>,
+    fallback_ts_url: Option<String>,
+    default_format: String,
+    is_single_connection_source: bool,
+    user_agent: String,
+    referrer: String,
+    extra_headers: Vec<(String, String)>,
+}
+
+fn merge_headers(
+    pipe_ua: &str,
+    pipe_ref: &str,
+    ch_ua: &str,
+    ch_ref: &str,
+    src_ua: &str,
+    src_ref: &str,
+) -> (String, String) {
+    let ua = if !pipe_ua.trim().is_empty() {
+        pipe_ua.trim().to_string()
+    } else if !ch_ua.trim().is_empty() {
+        ch_ua.trim().to_string()
+    } else {
+        src_ua.trim().to_string()
+    };
+    let rf = if !pipe_ref.trim().is_empty() {
+        pipe_ref.trim().to_string()
+    } else if !ch_ref.trim().is_empty() {
+        ch_ref.trim().to_string()
+    } else {
+        src_ref.trim().to_string()
+    };
+    (ua, rf)
 }
 
 fn resolve_channel_stream(
     db: &Database,
+    creds_cache: &RwLock<HashMap<String, ZeroizingSourceCredentials>>,
     channel: &ChannelItem,
     default_format: &str,
-) -> AppResult<(String, Option<String>, bool, String, String)> {
+) -> AppResult<ResolvedStream> {
     let src = db
-        .get_source(&channel.source_id)?
+        .get_source_by_id(&channel.source_id)?
         .ok_or_else(|| AppError::Invalid("Channel source missing".into()))?;
-    let creds = vault::load_source_credentials(&channel.source_id)?
-        .ok_or_else(|| AppError::Security("Credentials missing".into()))?;
+    let creds = {
+        if let Some(cached) = creds_cache.read().unwrap().get(&channel.source_id) {
+            cached.clone_inner()
+        } else {
+            let loaded = vault::load_source_credentials(&channel.source_id)?
+                .ok_or_else(|| AppError::Security("Credentials missing".into()))?;
+            creds_cache.write().unwrap().insert(
+                channel.source_id.clone(),
+                ZeroizingSourceCredentials::new(loaded.clone()),
+            );
+            loaded
+        }
+    };
     let single_conn = src.max_connections == Some(1);
+    let (ch_ua, ch_ref) = db.get_channel_headers(&channel.id).unwrap_or_default();
 
     match creds {
         SourceCredentials::Xtream(xc) => {
-            let fmt = if channel.hls_audio_fallback {
+            let is_numeric_id =
+                !channel.stream_id.is_empty() && channel.stream_id.bytes().all(|b| b.is_ascii_digit());
+            if !is_numeric_id {
+                if let Some(raw) = db.get_channel_raw_m3u_url(&channel.id)? {
+                    let parsed = m3u::parse_pipe_headers(&raw);
+                    let (user_agent, referrer) = merge_headers(
+                        &parsed.user_agent,
+                        &parsed.referrer,
+                        &ch_ua,
+                        &ch_ref,
+                        &src.user_agent,
+                        &src.referrer,
+                    );
+                    return Ok(ResolvedStream {
+                        url: parsed.url,
+                        fallback_hls_url: None,
+                        fallback_ts_url: None,
+                        default_format: default_format.to_string(),
+                        is_single_connection_source: single_conn,
+                        user_agent,
+                        referrer,
+                        extra_headers: parsed.extra_headers,
+                    });
+                }
+            }
+            let ts_url = xtream::build_live_stream_url(&xc, &channel.stream_id, "ts");
+            let hls_url = xtream::build_live_stream_url(&xc, &channel.stream_id, "m3u8");
+            let effective_fmt = if channel.hls_audio_fallback {
                 "m3u8"
             } else {
                 default_format
             };
-            let primary = xtream::build_live_stream_url(&xc, &channel.stream_id, fmt);
-            let fallback_hls = Some(xtream::build_live_stream_url(&xc, &channel.stream_id, "m3u8"));
-            Ok((primary, fallback_hls, single_conn, src.user_agent, src.referrer))
+            let primary = crate::player::resilience::resolve_auto_format_url(
+                effective_fmt,
+                channel.hls_audio_fallback,
+                0,
+                &ts_url,
+                &hls_url,
+            );
+            let (user_agent, referrer) =
+                merge_headers("", "", &ch_ua, &ch_ref, &src.user_agent, &src.referrer);
+            Ok(ResolvedStream {
+                url: primary,
+                fallback_hls_url: Some(hls_url),
+                fallback_ts_url: Some(ts_url),
+                default_format: effective_fmt.to_string(),
+                is_single_connection_source: single_conn,
+                user_agent,
+                referrer,
+                extra_headers: Vec::new(),
+            })
         }
-        SourceCredentials::M3u(_) => {
-            let raw = db
-                .get_channel_raw_m3u_url(&channel.id)?
-                .ok_or_else(|| AppError::Invalid("Stream URL unavailable".into()))?;
-            Ok((raw, None, single_conn, src.user_agent, src.referrer))
+        SourceCredentials::M3u(mc) => {
+            if let Some(raw) = db.get_channel_raw_m3u_url(&channel.id)? {
+                let parsed = m3u::parse_pipe_headers(&raw);
+                let (user_agent, referrer) = merge_headers(
+                    &parsed.user_agent,
+                    &parsed.referrer,
+                    &ch_ua,
+                    &ch_ref,
+                    &src.user_agent,
+                    &src.referrer,
+                );
+                Ok(ResolvedStream {
+                    url: parsed.url,
+                    fallback_hls_url: None,
+                    fallback_ts_url: None,
+                    default_format: default_format.to_string(),
+                    is_single_connection_source: single_conn,
+                    user_agent,
+                    referrer,
+                    extra_headers: parsed.extra_headers,
+                })
+            } else if let Some(xc) = xtream::parse_xtream_from_url(&mc.playlist_url) {
+                let ts_url = xtream::build_live_stream_url(&xc, &channel.stream_id, "ts");
+                let hls_url = xtream::build_live_stream_url(&xc, &channel.stream_id, "m3u8");
+                let effective_fmt = if channel.hls_audio_fallback {
+                    "m3u8"
+                } else {
+                    default_format
+                };
+                let primary = crate::player::resilience::resolve_auto_format_url(
+                    effective_fmt,
+                    channel.hls_audio_fallback,
+                    0,
+                    &ts_url,
+                    &hls_url,
+                );
+                let (user_agent, referrer) =
+                    merge_headers("", "", &ch_ua, &ch_ref, &src.user_agent, &src.referrer);
+                Ok(ResolvedStream {
+                    url: primary,
+                    fallback_hls_url: Some(hls_url),
+                    fallback_ts_url: Some(ts_url),
+                    default_format: effective_fmt.to_string(),
+                    is_single_connection_source: single_conn,
+                    user_agent,
+                    referrer,
+                    extra_headers: Vec::new(),
+                })
+            } else {
+                Err(AppError::Invalid("Stream URL unavailable".into()))
+            }
         }
     }
 }
 
 #[tauri::command]
-pub fn play_channel(state: State<'_, AppState>, channel_id: String) -> AppResult<()> {
-    let channels = state.db.list_channels(true)?;
-    let ch = channels
-        .into_iter()
-        .find(|c| c.id == channel_id)
-        .ok_or_else(|| AppError::Invalid("Channel not found".into()))?;
-    let settings = state.db.get_playback_settings()?;
-    let (url, fallback_hls, single_conn, src_ua, src_ref) =
-        resolve_channel_stream(&state.db, &ch, &settings.default_format)?;
+pub async fn play_channel(state: State<'_, AppState>, channel_id: String) -> AppResult<()> {
+    let settings = state.get_playback_settings_cached();
+    let db = Arc::clone(&state.db);
+    let player = Arc::clone(&state.player);
+    let player_log = Arc::clone(&state.player);
+    let creds_cache = Arc::clone(&state.creds_cache);
+    let dvr = Arc::clone(&state.dvr);
 
-    if let Some(prev) = state.db.get_setting::<String>("last_channel_id")? {
-        if prev != ch.id {
-            let _ = state.db.set_setting("prev_channel_id", &prev);
+    let res = run_blocking(move || {
+        player.push_log(&format!("play_channel requested: {}", channel_id));
+        let ch = db
+            .get_channel_by_id(&channel_id)?
+            .ok_or_else(|| AppError::Invalid("Channel not found".into()))?;
+        parental::require_channel_access(&ch.id, ch.is_locked)?;
+        parental::update_active_watching_channel(Some(&ch.id));
+        let resolved = resolve_channel_stream(&db, &creds_cache, &ch, &settings.default_format)?;
+
+        if let Some(prev) = db.get_setting::<String>("last_channel_id")? {
+            if prev != ch.id {
+                let _ = db.set_setting("prev_channel_id", &prev);
+            }
         }
-    }
-    let _ = state.db.set_setting("last_channel_id", &ch.id);
-    let _ = state
-        .db
-        .record_recent_channel(&ch.id, Utc::now().timestamp_millis());
+        let _ = db.set_setting("last_channel_id", &ch.id);
+        let _ = db.record_recent_channel(&ch.id, Utc::now().timestamp_millis());
 
-    state.player.play_primary(PlayTarget {
-        channel_id: Some(ch.id),
-        title: ch.display_name,
-        url,
-        fallback_hls_url: fallback_hls,
-        user_agent: src_ua,
-        referrer: src_ref,
-        is_single_connection_source: single_conn,
-        is_live: true,
-        start_position_sec: None,
+        let (url, fallback_hls_url, fallback_ts_url, is_recording_channel) =
+            if let Some(share_url) = dvr.active_share_url_for_channel(&ch.id) {
+                (share_url, None, None, true)
+            } else {
+                (
+                    resolved.url,
+                    resolved.fallback_hls_url,
+                    resolved.fallback_ts_url,
+                    false,
+                )
+            };
+
+        player.play_primary(PlayTarget {
+            channel_id: Some(ch.id),
+            channel_ref: Some(ch.channel_ref),
+            source_id: Some(ch.source_id),
+            title: ch.display_name,
+            url,
+            fallback_hls_url,
+            fallback_ts_url,
+            default_format: resolved.default_format,
+            user_agent: resolved.user_agent,
+            referrer: resolved.referrer,
+            extra_headers: resolved.extra_headers,
+            is_single_connection_source: resolved.is_single_connection_source,
+            is_live: true,
+            start_position_sec: None,
+            catchup: None,
+            is_recording_channel,
+        })
     })
+    .await;
+    if let Err(ref e) = res {
+        player_log.push_log(&format!("play_channel failed: {e}"));
+    }
+    res
 }
 
 #[tauri::command]
-pub fn play_catchup(
+pub async fn play_catchup(
     state: State<'_, AppState>,
     channel_id: String,
     program_title: String,
     start_utc_ms: i64,
     stop_utc_ms: i64,
 ) -> AppResult<()> {
-    let channels = state.db.list_channels(true)?;
-    let ch = channels
-        .into_iter()
-        .find(|c| c.id == channel_id)
-        .ok_or_else(|| AppError::Invalid("Channel not found".into()))?;
-    let src = state
-        .db
-        .get_source(&ch.source_id)?
-        .ok_or_else(|| AppError::Invalid("Source missing".into()))?;
-    let creds = vault::load_source_credentials(&ch.source_id)?
-        .ok_or_else(|| AppError::Security("Credentials missing".into()))?;
+    let db = Arc::clone(&state.db);
+    let player = Arc::clone(&state.player);
+    let player_log = Arc::clone(&state.player);
+    let creds_cache = Arc::clone(&state.creds_cache);
 
-    let start_sec = start_utc_ms / 1000;
-    let stop_sec = stop_utc_ms / 1000;
-    let now_sec = Utc::now().timestamp();
+    let res = run_blocking(move || {
+        let ch = db
+            .get_channel_by_id(&channel_id)?
+            .ok_or_else(|| AppError::Invalid("Channel not found".into()))?;
+        parental::require_channel_access(&ch.id, ch.is_locked)?;
+        let src = db
+            .get_source_by_id(&ch.source_id)?
+            .ok_or_else(|| AppError::Invalid("Source missing".into()))?;
+        let creds = {
+            if let Some(cached) = creds_cache.read().unwrap().get(&ch.source_id) {
+                cached.clone_inner()
+            } else {
+                let loaded = vault::load_source_credentials(&ch.source_id)?
+                    .ok_or_else(|| AppError::Security("Credentials missing".into()))?;
+                creds_cache.write().unwrap().insert(
+                    ch.source_id.clone(),
+                    ZeroizingSourceCredentials::new(loaded.clone()),
+                );
+                loaded
+            }
+        };
 
-    let url = match creds {
-        SourceCredentials::Xtream(xc) => {
-            let live = xtream::build_live_stream_url(&xc, &ch.stream_id, "ts");
-            catchup::build_xtream_catchup_url(
-                &xc.server,
-                &xc.username,
-                &xc.password,
-                &live,
-                &ch.stream_id,
-                start_sec,
-                stop_sec,
-                src.server_offset_sec,
-            )
+        let global_min = db
+            .get_display_settings()
+            .map(|d| d.global_epg_offset_minutes)
+            .unwrap_or(0);
+        let shift_ms =
+            ((global_min as i64) + (src.epg_offset_minutes as i64) + (ch.tvg_shift_minutes as i64))
+                * 60_000;
+        let start_sec = (start_utc_ms - shift_ms) / 1000;
+        let stop_sec = (stop_utc_ms - shift_ms) / 1000;
+        let now_sec = Utc::now().timestamp();
+
+        let (url, cu_ctx) = match creds {
+            SourceCredentials::Xtream(xc) => {
+                let live = xtream::build_live_stream_url(&xc, &ch.stream_id, "ts");
+                let built = catchup::build_xtream_catchup_url(
+                    &xc.server,
+                    &xc.username,
+                    &xc.password,
+                    &live,
+                    &ch.stream_id,
+                    start_sec,
+                    stop_sec,
+                    src.server_offset_sec,
+                );
+                let ctx = CatchupContext {
+                    channel_id: ch.id.clone(),
+                    catchup_type: "xc".into(),
+                    live_url: live,
+                    catchup_source: String::new(),
+                    xtream_server: xc.server,
+                    xtream_user: xc.username,
+                    xtream_pass: xc.password,
+                    stream_id: ch.stream_id.clone(),
+                    server_offset_sec: src.server_offset_sec,
+                    prog_start_sec: start_sec,
+                    prog_stop_sec: stop_sec,
+                    current_base_sec: start_sec,
+                };
+                (built, ctx)
+            }
+            SourceCredentials::M3u(_) => {
+                let raw_live = db.get_channel_raw_m3u_url(&ch.id)?.unwrap_or_default();
+                let parsed_live = m3u::parse_pipe_headers(&raw_live);
+                let live = parsed_live.url;
+                let cu_type = if ch.catchup_type.trim().is_empty()
+                    && catchup::parse_xtream_live_url(&live).is_some()
+                {
+                    "xc".to_string()
+                } else {
+                    ch.catchup_type.clone()
+                };
+                let built = catchup::build_m3u_catchup_url_with_offset(
+                    &cu_type,
+                    &live,
+                    &ch.catchup_source,
+                    start_sec,
+                    stop_sec,
+                    now_sec,
+                    src.server_offset_sec,
+                );
+                let ctx = CatchupContext {
+                    channel_id: ch.id.clone(),
+                    catchup_type: cu_type,
+                    live_url: live,
+                    catchup_source: ch.catchup_source.clone(),
+                    xtream_server: String::new(),
+                    xtream_user: String::new(),
+                    xtream_pass: String::new(),
+                    stream_id: ch.stream_id.clone(),
+                    server_offset_sec: src.server_offset_sec,
+                    prog_start_sec: start_sec,
+                    prog_stop_sec: stop_sec,
+                    current_base_sec: start_sec,
+                };
+                (built, ctx)
+            }
+        };
+
+        if url.is_empty() {
+            return Err(AppError::Invalid(
+                "Catch-up URL could not be built for this channel.".into(),
+            ));
         }
-        SourceCredentials::M3u(_) => {
-            let live = state
-                .db
-                .get_channel_raw_m3u_url(&ch.id)?
-                .unwrap_or_default();
-            catchup::build_m3u_catchup_url(
-                &ch.catchup_type,
-                &live,
-                &ch.catchup_source,
-                start_sec,
-                stop_sec,
-                now_sec,
-            )
-        }
-    };
 
-    if url.is_empty() {
-        return Err(AppError::Invalid("Catch-up URL could not be built for this channel.".into()));
-    }
+        let (ch_ua, ch_ref) = db.get_channel_headers(&ch.id).unwrap_or_default();
+        let parsed = m3u::parse_pipe_headers(&url);
+        let (user_agent, referrer) = merge_headers(
+            &parsed.user_agent,
+            &parsed.referrer,
+            &ch_ua,
+            &ch_ref,
+            &src.user_agent,
+            &src.referrer,
+        );
 
-    state.player.play_primary(PlayTarget {
-        channel_id: Some(ch.id),
-        title: format!("{} · {}", ch.display_name, program_title),
-        url,
-        fallback_hls_url: None,
-        user_agent: src.user_agent,
-        referrer: src.referrer,
-        is_single_connection_source: src.max_connections == Some(1),
-        is_live: false,
-        start_position_sec: None,
+        player.play_primary(PlayTarget {
+            channel_id: Some(ch.id),
+            channel_ref: Some(ch.channel_ref),
+            source_id: Some(ch.source_id),
+            title: format!("{} · {}", ch.display_name, program_title),
+            url: parsed.url,
+            fallback_hls_url: None,
+            fallback_ts_url: None,
+            default_format: "ts".into(),
+            user_agent,
+            referrer,
+            extra_headers: parsed.extra_headers,
+            is_single_connection_source: src.max_connections == Some(1),
+            is_live: false,
+            start_position_sec: None,
+            catchup: Some(cu_ctx),
+            is_recording_channel: false,
+        })
     })
+    .await;
+    if let Err(ref e) = res {
+        player_log.push_log(&format!("play_catchup failed: {e}"));
+    }
+    res
 }
 
 #[tauri::command]
-pub fn play_vod_movie(
+pub async fn play_vod_movie(
     state: State<'_, AppState>,
     source_id: String,
     vod_id: String,
@@ -595,141 +1720,493 @@ pub fn play_vod_movie(
     ext: String,
     resume_sec: Option<f64>,
 ) -> AppResult<()> {
-    let src = state
-        .db
-        .get_source(&source_id)?
-        .ok_or_else(|| AppError::Invalid("Source missing".into()))?;
-    let SourceCredentials::Xtream(xc) = vault::load_source_credentials(&source_id)?
-        .ok_or_else(|| AppError::Security("Credentials missing".into()))?
-    else {
-        return Err(AppError::Invalid("VOD requires an Xtream source".into()));
+    let player_log = Arc::clone(&state.player);
+    let creds = match state.get_credentials_async(&source_id).await {
+        Ok(c) => c,
+        Err(e) => {
+            player_log.push_log(&format!("play_vod_movie failed loading credentials: {e}"));
+            return Err(e);
+        }
     };
-    let url = xtream::build_movie_url(&xc, &vod_id, &ext);
-    state.player.play_primary(PlayTarget {
-        channel_id: None,
-        title,
-        url,
-        fallback_hls_url: None,
-        user_agent: src.user_agent,
-        referrer: src.referrer,
-        is_single_connection_source: src.max_connections == Some(1),
-        is_live: false,
-        start_position_sec: resume_sec,
+    let db = Arc::clone(&state.db);
+    let player = Arc::clone(&state.player);
+
+    let res = run_blocking(move || {
+        player.push_log(&format!("play_vod_movie requested: {} ({})", title, vod_id));
+        if db.get_display_settings()?.parental_lock_vod {
+            parental::require_scope_access("vod")?;
+        }
+        let item_key = format!("movie:{source_id}:{vod_id}");
+        let is_locked = db.is_vod_locked(&item_key)?;
+        parental::require_vod_access(&item_key, is_locked)?;
+        let src = db
+            .get_source_by_id(&source_id)?
+            .ok_or_else(|| AppError::Invalid("Source missing".into()))?;
+        let (raw_url, item_ua, item_rf) = match creds {
+            SourceCredentials::Xtream(xc) => {
+                if vod_id.contains(":vod:") {
+                    if let Some(m3u_row) = db.get_m3u_vod_stream_url(&vod_id)? {
+                        m3u_row
+                    } else {
+                        (
+                            xtream::build_movie_url(&xc, &vod_id, &ext),
+                            String::new(),
+                            String::new(),
+                        )
+                    }
+                } else {
+                    (
+                        xtream::build_movie_url(&xc, &vod_id, &ext),
+                        String::new(),
+                        String::new(),
+                    )
+                }
+            }
+            SourceCredentials::M3u(_) => db
+                .get_m3u_vod_stream_url(&vod_id)?
+                .ok_or_else(|| AppError::Invalid("Movie stream URL unavailable".into()))?,
+        };
+        let parsed = m3u::parse_pipe_headers(&raw_url);
+        let (user_agent, referrer) = merge_headers(
+            &parsed.user_agent,
+            &parsed.referrer,
+            &item_ua,
+            &item_rf,
+            &src.user_agent,
+            &src.referrer,
+        );
+        player.play_primary(PlayTarget {
+            channel_id: None,
+            channel_ref: None,
+            source_id: Some(source_id),
+            title,
+            url: parsed.url,
+            fallback_hls_url: None,
+            fallback_ts_url: None,
+            default_format: ext,
+            user_agent,
+            referrer,
+            extra_headers: parsed.extra_headers,
+            is_single_connection_source: src.max_connections == Some(1),
+            is_live: false,
+            start_position_sec: resume_sec,
+            catchup: None,
+            is_recording_channel: false,
+        })
     })
+    .await;
+    if let Err(ref e) = res {
+        player_log.push_log(&format!("play_vod_movie failed: {e}"));
+    }
+    res
 }
 
 #[tauri::command]
-pub fn play_vod_episode(
+pub async fn play_vod_episode(
     state: State<'_, AppState>,
     source_id: String,
     episode_id: String,
     title: String,
     ext: String,
     resume_sec: Option<f64>,
+    series_id: Option<String>,
 ) -> AppResult<()> {
-    let src = state
-        .db
-        .get_source(&source_id)?
-        .ok_or_else(|| AppError::Invalid("Source missing".into()))?;
-    let SourceCredentials::Xtream(xc) = vault::load_source_credentials(&source_id)?
-        .ok_or_else(|| AppError::Security("Credentials missing".into()))?
-    else {
-        return Err(AppError::Invalid("VOD requires an Xtream source".into()));
+    let player_log = Arc::clone(&state.player);
+    let creds = match state.get_credentials_async(&source_id).await {
+        Ok(c) => c,
+        Err(e) => {
+            player_log.push_log(&format!("play_vod_episode failed loading credentials: {e}"));
+            return Err(e);
+        }
     };
-    let url = xtream::build_episode_url(&xc, &episode_id, &ext);
-    state.player.play_primary(PlayTarget {
-        channel_id: None,
-        title,
-        url,
-        fallback_hls_url: None,
-        user_agent: src.user_agent,
-        referrer: src.referrer,
-        is_single_connection_source: src.max_connections == Some(1),
-        is_live: false,
-        start_position_sec: resume_sec,
+    let db = Arc::clone(&state.db);
+    let player = Arc::clone(&state.player);
+
+    let res = run_blocking(move || {
+        player.push_log(&format!("play_vod_episode requested: {} ({})", title, episode_id));
+        if db.get_display_settings()?.parental_lock_vod {
+            parental::require_scope_access("vod")?;
+        }
+        let ep_key = format!("episode:{source_id}:{episode_id}");
+        if db.is_vod_locked(&ep_key)? {
+            parental::require_vod_access(&ep_key, true)?;
+        }
+        if let Some(ref sid) = series_id {
+            let ser_key = format!("series:{source_id}:{sid}");
+            if db.is_vod_locked(&ser_key)? {
+                parental::require_vod_access(&ser_key, true)?;
+            }
+        }
+        let src = db
+            .get_source_by_id(&source_id)?
+            .ok_or_else(|| AppError::Invalid("Source missing".into()))?;
+        let (raw_url, item_ua, item_rf) = match creds {
+            SourceCredentials::Xtream(xc) => {
+                if episode_id.contains(":vod:") {
+                    if let Some(m3u_row) = db.get_m3u_vod_stream_url(&episode_id)? {
+                        m3u_row
+                    } else {
+                        (
+                            xtream::build_episode_url(&xc, &episode_id, &ext),
+                            String::new(),
+                            String::new(),
+                        )
+                    }
+                } else {
+                    (
+                        xtream::build_episode_url(&xc, &episode_id, &ext),
+                        String::new(),
+                        String::new(),
+                    )
+                }
+            }
+            SourceCredentials::M3u(_) => db
+                .get_m3u_vod_stream_url(&episode_id)?
+                .ok_or_else(|| AppError::Invalid("Episode stream URL unavailable".into()))?,
+        };
+        let parsed = m3u::parse_pipe_headers(&raw_url);
+        let (user_agent, referrer) = merge_headers(
+            &parsed.user_agent,
+            &parsed.referrer,
+            &item_ua,
+            &item_rf,
+            &src.user_agent,
+            &src.referrer,
+        );
+        player.play_primary(PlayTarget {
+            channel_id: None,
+            channel_ref: None,
+            source_id: Some(source_id),
+            title,
+            url: parsed.url,
+            fallback_hls_url: None,
+            fallback_ts_url: None,
+            default_format: ext,
+            user_agent,
+            referrer,
+            extra_headers: parsed.extra_headers,
+            is_single_connection_source: src.max_connections == Some(1),
+            is_live: false,
+            start_position_sec: resume_sec,
+            catchup: None,
+            is_recording_channel: false,
+        })
     })
+    .await;
+    if let Err(ref e) = res {
+        player_log.push_log(&format!("play_vod_episode failed: {e}"));
+    }
+    res
 }
 
 #[tauri::command]
-pub fn stop_playback(state: State<'_, AppState>) {
-    state.player.stop_primary();
+pub async fn start_live_timeshift(
+    state: State<'_, AppState>,
+    pause_immediately: Option<bool>,
+) -> AppResult<()> {
+    let player = Arc::clone(&state.player);
+    let pause = pause_immediately.unwrap_or(false);
+    run_blocking(move || player.start_live_timeshift(pause)).await
 }
 
 #[tauri::command]
-pub fn toggle_pause(state: State<'_, AppState>) -> AppResult<bool> {
-    state.player.toggle_pause()
+pub async fn timeshift_back_to_live(state: State<'_, AppState>) -> AppResult<()> {
+    let player = Arc::clone(&state.player);
+    run_blocking(move || player.timeshift_back_to_live()).await
 }
 
 #[tauri::command]
-pub fn toggle_mute(state: State<'_, AppState>) -> AppResult<bool> {
-    state.player.toggle_mute()
+pub async fn list_recordings(state: State<'_, AppState>) -> AppResult<Vec<RecordingItem>> {
+    let db = Arc::clone(&state.db);
+    run_blocking(move || db.list_recordings()).await
 }
 
 #[tauri::command]
-pub fn set_volume(state: State<'_, AppState>, volume: i32) -> AppResult<()> {
-    state.player.set_volume(volume)
+pub async fn schedule_recording(
+    state: State<'_, AppState>,
+    input: ScheduleRecordingInput,
+) -> AppResult<RecordingItem> {
+    let db = Arc::clone(&state.db);
+    let creds_cache = Arc::clone(&state.creds_cache);
+    let dvr = Arc::clone(&state.dvr);
+
+    run_blocking(move || {
+        let ch = db
+            .get_channel_by_id(&input.channel_id)?
+            .ok_or_else(|| AppError::Invalid("Channel not found".into()))?;
+        parental::require_channel_access(&ch.id, ch.is_locked)?;
+        let resolved = resolve_channel_stream(&db, &creds_cache, &ch, "ts")?;
+
+        let pre_pad_ms = input.pre_pad_sec.unwrap_or(60).max(0) * 1000;
+        let post_pad_ms = input.post_pad_sec.unwrap_or(120).max(0) * 1000;
+        let start_ms = input.start_utc_ms.saturating_sub(pre_pad_ms);
+        let stop_ms = input.stop_utc_ms.saturating_add(post_pad_ms);
+        if stop_ms <= start_ms {
+            return Err(AppError::Invalid("Recording stop time must be after start time".into()));
+        }
+
+        let item = RecordingItem {
+            id: format!("rec_{}", Uuid::new_v4().simple()),
+            channel_id: ch.id,
+            source_id: ch.source_id,
+            channel_name: ch.display_name,
+            title: input.title,
+            start_utc_ms: start_ms,
+            stop_utc_ms: stop_ms,
+            state: "scheduled".into(),
+            file_path: String::new(),
+            bytes_written: 0,
+            note: String::new(),
+            position_ms: 0,
+            stream_url: resolved.url,
+            user_agent: resolved.user_agent,
+            referrer: resolved.referrer,
+        };
+        db.upsert_recording(&item)?;
+
+        let now_ms = Utc::now().timestamp_millis();
+        if item.start_utc_ms <= now_ms && now_ms < item.stop_utc_ms {
+            dvr.start_recording_job(item.clone());
+        }
+        Ok(item)
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn seek_relative(state: State<'_, AppState>, delta_sec: f64) -> AppResult<()> {
-    state.player.seek_relative(delta_sec)
+pub async fn stop_recording(state: State<'_, AppState>, id: String) -> AppResult<()> {
+    state.dvr.stop_recording(&id).await
 }
 
 #[tauri::command]
-pub fn seek_absolute(state: State<'_, AppState>, position_sec: f64) -> AppResult<()> {
-    state.player.seek_absolute(position_sec)
+pub async fn delete_recording(state: State<'_, AppState>, id: String) -> AppResult<()> {
+    state.dvr.delete_recording(&id).await
 }
 
 #[tauri::command]
-pub fn select_track(state: State<'_, AppState>, kind: String, id: i64) -> AppResult<()> {
-    state.player.select_track(&kind, id)
+pub async fn play_recording(state: State<'_, AppState>, id: String) -> AppResult<()> {
+    let db = Arc::clone(&state.db);
+    let player = Arc::clone(&state.player);
+    let live_share = Arc::clone(&state.live_share);
+
+    run_blocking(move || {
+        let rec = db
+            .get_recording(&id)?
+            .ok_or_else(|| AppError::Invalid("Recording not found".into()))?;
+        if let Some(ch) = db.get_channel_by_id(&rec.channel_id)? {
+            parental::require_channel_access(&ch.id, ch.is_locked)?;
+        }
+        let is_live_rec = live_share.is_open(&rec.id);
+        let url = if is_live_rec {
+            live_share.url(&rec.id)
+        } else {
+            if rec.file_path.trim().is_empty() {
+                return Err(AppError::Invalid("Recording file not available".into()));
+            }
+            rec.file_path.clone()
+        };
+        let pos_sec = if !is_live_rec && rec.position_ms > 0 {
+            Some((rec.position_ms as f64) / 1000.0)
+        } else {
+            None
+        };
+        player.play_primary(PlayTarget {
+            channel_id: Some(rec.channel_id),
+            channel_ref: None,
+            source_id: Some(rec.source_id),
+            title: format!("{} · {}", rec.channel_name, rec.title),
+            url,
+            fallback_hls_url: None,
+            fallback_ts_url: None,
+            default_format: "ts".into(),
+            user_agent: String::new(),
+            referrer: String::new(),
+            extra_headers: Vec::new(),
+            is_single_connection_source: false,
+            is_live: is_live_rec,
+            start_position_sec: pos_sec,
+            catchup: None,
+            is_recording_channel: is_live_rec,
+        })
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn get_telemetry(state: State<'_, AppState>) -> PlayerTelemetry {
-    state.player.get_telemetry()
+pub async fn stop_playback(state: State<'_, AppState>) -> AppResult<()> {
+    let player = Arc::clone(&state.player);
+    run_blocking_infallible(move || player.stop_primary()).await
 }
 
 #[tauri::command]
-pub fn get_player_logs(state: State<'_, AppState>) -> Vec<String> {
-    state.player.get_logs()
+pub async fn toggle_pause(state: State<'_, AppState>) -> AppResult<bool> {
+    let player = Arc::clone(&state.player);
+    run_blocking(move || player.toggle_pause()).await
 }
 
 #[tauri::command]
-pub fn sync_video_bounds(state: State<'_, AppState>) {
-    state.player.sync_video_bounds();
+pub async fn toggle_mute(state: State<'_, AppState>) -> AppResult<bool> {
+    let player = Arc::clone(&state.player);
+    run_blocking(move || player.toggle_mute()).await
 }
 
 #[tauri::command]
-pub fn set_multiview_tile(
+pub async fn set_volume(state: State<'_, AppState>, volume: i32) -> AppResult<()> {
+    let player = Arc::clone(&state.player);
+    run_blocking(move || player.set_volume(volume)).await
+}
+
+#[tauri::command]
+pub async fn seek_relative(state: State<'_, AppState>, delta_sec: f64) -> AppResult<()> {
+    let player = Arc::clone(&state.player);
+    run_blocking(move || player.seek_relative(delta_sec)).await
+}
+
+#[tauri::command]
+pub async fn seek_absolute(state: State<'_, AppState>, position_sec: f64) -> AppResult<()> {
+    let player = Arc::clone(&state.player);
+    run_blocking(move || player.seek_absolute(position_sec)).await
+}
+
+#[tauri::command]
+pub async fn select_track(
+    state: State<'_, AppState>,
+    kind: String,
+    id: i64,
+) -> AppResult<()> {
+    let player = Arc::clone(&state.player);
+    run_blocking(move || player.select_track(&kind, id)).await
+}
+
+#[tauri::command]
+pub async fn get_telemetry(state: State<'_, AppState>) -> AppResult<PlayerTelemetry> {
+    let player = Arc::clone(&state.player);
+    run_blocking_infallible(move || player.get_telemetry()).await
+}
+
+#[tauri::command]
+pub async fn get_player_logs(state: State<'_, AppState>) -> AppResult<Vec<String>> {
+    let player = Arc::clone(&state.player);
+    run_blocking_infallible(move || player.get_logs()).await
+}
+
+#[tauri::command]
+pub async fn sync_video_bounds(state: State<'_, AppState>) -> AppResult<()> {
+    let player = Arc::clone(&state.player);
+    run_blocking_infallible(move || player.sync_video_bounds()).await
+}
+
+#[tauri::command]
+pub async fn set_multiview_tile(
     state: State<'_, AppState>,
     index: usize,
     rect: VideoRect,
     channel_id: String,
+    _pin_unlocked: Option<bool>,
 ) -> AppResult<()> {
-    let channels = state.db.list_channels(true)?;
-    let ch = channels
-        .into_iter()
-        .find(|c| c.id == channel_id)
-        .ok_or_else(|| AppError::Invalid("Channel not found".into()))?;
-    let settings = state.db.get_playback_settings()?;
-    let (url, _, _, ua, rf) = resolve_channel_stream(&state.db, &ch, &settings.default_format)?;
-    state.player.set_multiview_tile(index, rect, &url, &ua, &rf)
+    let db = Arc::clone(&state.db);
+    let player = Arc::clone(&state.player);
+    let creds_cache = Arc::clone(&state.creds_cache);
+
+    run_blocking(move || {
+        let ch = db
+            .get_channel_by_id(&channel_id)?
+            .ok_or_else(|| AppError::Invalid("Channel not found".into()))?;
+        let pin_is_set = parental::is_pin_set().unwrap_or(false);
+        let unlocked = parental::is_channel_unlocked(&ch.id);
+        let locked_blocked = ch.is_locked && pin_is_set && !unlocked;
+        let resolved = resolve_channel_stream(&db, &creds_cache, &ch, "ts")?;
+        player.set_multiview_tile(
+            index,
+            rect,
+            ch.id,
+            resolved.url,
+            resolved.user_agent,
+            resolved.referrer,
+            resolved.extra_headers,
+            locked_blocked,
+        )
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn update_multiview_rects(state: State<'_, AppState>, rects: Vec<VideoRect>) {
-    state.player.update_multiview_rects(&rects);
+pub async fn clear_multiview_tile(state: State<'_, AppState>, index: usize) -> AppResult<()> {
+    let player = Arc::clone(&state.player);
+    run_blocking_infallible(move || player.clear_multiview_tile(index)).await
 }
 
 #[tauri::command]
-pub fn set_multiview_audio_tile(state: State<'_, AppState>, index: usize) {
-    state.player.set_multiview_audio_tile(index);
+pub async fn set_multiview_layout(
+    state: State<'_, AppState>,
+    count: usize,
+    rects: Vec<Option<VideoRect>>,
+) -> AppResult<()> {
+    let player = Arc::clone(&state.player);
+    run_blocking_infallible(move || player.set_multiview_layout(count, &rects)).await
 }
 
 #[tauri::command]
-pub fn stop_multiview(state: State<'_, AppState>) {
-    state.player.stop_multiview();
+pub async fn swap_multiview_tiles(
+    state: State<'_, AppState>,
+    a: usize,
+    b: usize,
+) -> AppResult<()> {
+    let player = Arc::clone(&state.player);
+    run_blocking(move || player.swap_multiview_tiles(a, b)).await
+}
+
+#[tauri::command]
+pub async fn update_multiview_rects(
+    state: State<'_, AppState>,
+    rects: Vec<Option<VideoRect>>,
+) -> AppResult<()> {
+    let player = Arc::clone(&state.player);
+    run_blocking_infallible(move || player.update_multiview_rects(&rects)).await
+}
+
+#[tauri::command]
+pub async fn get_multiview_state(state: State<'_, AppState>) -> AppResult<MultiViewPersistedState> {
+    let db = Arc::clone(&state.db);
+    run_blocking(move || {
+        Ok(db
+            .get_setting::<MultiViewPersistedState>(MULTIVIEW_STATE_SETTINGS_KEY)?
+            .unwrap_or(MultiViewPersistedState {
+                layout: "2x2".into(),
+                channel_ids: vec![None; 9],
+                audio_tile: 0,
+            }))
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn save_multiview_state(
+    state: State<'_, AppState>,
+    mv_state: MultiViewPersistedState,
+) -> AppResult<()> {
+    let db = Arc::clone(&state.db);
+    run_blocking(move || db.set_setting(MULTIVIEW_STATE_SETTINGS_KEY, &mv_state)).await
+}
+
+#[tauri::command]
+pub async fn get_multiview_statuses(
+    state: State<'_, AppState>,
+) -> AppResult<Vec<MultiViewSlotStatusInfo>> {
+    let player = Arc::clone(&state.player);
+    run_blocking_infallible(move || player.get_multiview_statuses()).await
+}
+
+#[tauri::command]
+pub async fn set_multiview_audio_tile(state: State<'_, AppState>, index: usize) -> AppResult<()> {
+    let player = Arc::clone(&state.player);
+    run_blocking_infallible(move || player.set_multiview_audio_tile(index)).await
+}
+
+#[tauri::command]
+pub async fn stop_multiview(state: State<'_, AppState>) -> AppResult<()> {
+    let player = Arc::clone(&state.player);
+    run_blocking_infallible(move || player.stop_multiview()).await
 }
 
 #[tauri::command]
@@ -738,12 +2215,44 @@ pub async fn fetch_vod_categories_cmd(
     source_id: String,
     is_series: bool,
 ) -> AppResult<Vec<VodCategory>> {
-    let SourceCredentials::Xtream(xc) = vault::load_source_credentials(&source_id)?
-        .ok_or_else(|| AppError::Security("Credentials missing".into()))?
-    else {
-        return Ok(Vec::new());
-    };
-    xtream::fetch_vod_categories(&state.http, &xc, is_series).await
+    let creds = state.get_credentials_async(&source_id).await?;
+    match creds {
+        SourceCredentials::Xtream(xc) => {
+            let now_ms = Utc::now().timestamp_millis();
+            let db = Arc::clone(&state.db);
+            let sid = source_id.clone();
+            let synced_at =
+                run_blocking(move || db.get_xtream_vod_cache_synced_at(&sid, is_series)).await?;
+            let is_fresh = synced_at.is_some_and(|ts| now_ms - ts < VOD_CACHE_TTL_MS);
+
+            if !is_fresh {
+                let db = Arc::clone(&state.db);
+                let sid = source_id.clone();
+                let src = run_blocking(move || db.get_source_by_id(&sid)).await?;
+                let (ua, rf) = src
+                    .map(|s| (s.user_agent, s.referrer))
+                    .unwrap_or_default();
+                xtream::sync_xtream_vod_cache(
+                    &state.http,
+                    Arc::clone(&state.db),
+                    &source_id,
+                    &xc,
+                    &ua,
+                    &rf,
+                    is_series,
+                    now_ms,
+                )
+                .await?;
+            }
+
+            let db = Arc::clone(&state.db);
+            run_blocking(move || db.list_xtream_vod_categories(&source_id, is_series)).await
+        }
+        SourceCredentials::M3u(_) => {
+            let db = Arc::clone(&state.db);
+            run_blocking(move || db.list_m3u_vod_categories(&source_id, is_series)).await
+        }
+    }
 }
 
 #[tauri::command]
@@ -753,12 +2262,46 @@ pub async fn fetch_vod_titles_cmd(
     category_id: String,
     is_series: bool,
 ) -> AppResult<Vec<VodTitle>> {
-    let SourceCredentials::Xtream(xc) = vault::load_source_credentials(&source_id)?
-        .ok_or_else(|| AppError::Security("Credentials missing".into()))?
-    else {
-        return Ok(Vec::new());
-    };
-    xtream::fetch_vod_titles(&state.http, &xc, &category_id, is_series).await
+    let creds = state.get_credentials_async(&source_id).await?;
+    match creds {
+        SourceCredentials::Xtream(xc) => {
+            let now_ms = Utc::now().timestamp_millis();
+            let db = Arc::clone(&state.db);
+            let sid = source_id.clone();
+            let synced_at =
+                run_blocking(move || db.get_xtream_vod_cache_synced_at(&sid, is_series)).await?;
+            let is_fresh = synced_at.is_some_and(|ts| now_ms - ts < VOD_CACHE_TTL_MS);
+
+            if !is_fresh {
+                let db = Arc::clone(&state.db);
+                let sid = source_id.clone();
+                let src = run_blocking(move || db.get_source_by_id(&sid)).await?;
+                let (ua, rf) = src
+                    .map(|s| (s.user_agent, s.referrer))
+                    .unwrap_or_default();
+                xtream::sync_xtream_vod_cache(
+                    &state.http,
+                    Arc::clone(&state.db),
+                    &source_id,
+                    &xc,
+                    &ua,
+                    &rf,
+                    is_series,
+                    now_ms,
+                )
+                .await?;
+            }
+
+            let db = Arc::clone(&state.db);
+            run_blocking(move || db.list_xtream_vod_titles(&source_id, &category_id, is_series))
+                .await
+        }
+        SourceCredentials::M3u(_) => {
+            let db = Arc::clone(&state.db);
+            run_blocking(move || db.list_m3u_vod_titles(&source_id, &category_id, is_series))
+                .await
+        }
+    }
 }
 
 #[tauri::command]
@@ -767,12 +2310,59 @@ pub async fn fetch_movie_detail_cmd(
     source_id: String,
     vod_id: String,
 ) -> AppResult<VodMovieDetail> {
-    let SourceCredentials::Xtream(xc) = vault::load_source_credentials(&source_id)?
-        .ok_or_else(|| AppError::Security("Credentials missing".into()))?
-    else {
-        return Err(AppError::Invalid("Not an Xtream source".into()));
-    };
-    xtream::fetch_movie_detail(&state.http, &xc, &vod_id).await
+    let creds = state.get_credentials_async(&source_id).await?;
+    match creds {
+        SourceCredentials::Xtream(xc) => {
+            let now_ms = Utc::now().timestamp_millis();
+            let cache_key = format!("movie:{source_id}:{vod_id}");
+            let db = Arc::clone(&state.db);
+            let key_for_get = cache_key.clone();
+            if let Some(cached) = run_blocking(move || {
+                db.get_cached_vod_detail::<VodMovieDetail>(
+                    &key_for_get,
+                    now_ms,
+                    VOD_DETAILS_CACHE_TTL_MS,
+                )
+            })
+            .await?
+            {
+                return Ok(cached);
+            }
+
+            let db = Arc::clone(&state.db);
+            let sid = source_id.clone();
+            let src = run_blocking(move || db.get_source_by_id(&sid)).await?;
+            let (ua, rf) = src
+                .map(|s| (s.user_agent, s.referrer))
+                .unwrap_or_default();
+            let detail = xtream::fetch_movie_detail(&state.http, &xc, &ua, &rf, &vod_id).await?;
+
+            let db = Arc::clone(&state.db);
+            let detail_for_cache = detail.clone();
+            let put_now_ms = Utc::now().timestamp_millis();
+            run_blocking(move || {
+                db.put_cached_vod_detail(
+                    &cache_key,
+                    &source_id,
+                    "movie",
+                    &vod_id,
+                    &detail_for_cache,
+                    put_now_ms,
+                )
+            })
+            .await?;
+
+            Ok(detail)
+        }
+        SourceCredentials::M3u(_) => {
+            let db = Arc::clone(&state.db);
+            run_blocking(move || {
+                db.get_m3u_movie_detail(&source_id, &vod_id)?
+                    .ok_or_else(|| AppError::Invalid("Movie not found".into()))
+            })
+            .await
+        }
+    }
 }
 
 #[tauri::command]
@@ -781,32 +2371,93 @@ pub async fn fetch_series_detail_cmd(
     source_id: String,
     series_id: String,
 ) -> AppResult<VodSeriesDetail> {
-    let SourceCredentials::Xtream(xc) = vault::load_source_credentials(&source_id)?
-        .ok_or_else(|| AppError::Security("Credentials missing".into()))?
-    else {
-        return Err(AppError::Invalid("Not an Xtream source".into()));
-    };
-    xtream::fetch_series_detail(&state.http, &xc, &series_id).await
+    let creds = state.get_credentials_async(&source_id).await?;
+    match creds {
+        SourceCredentials::Xtream(xc) => {
+            let now_ms = Utc::now().timestamp_millis();
+            let cache_key = format!("series:{source_id}:{series_id}");
+            let db = Arc::clone(&state.db);
+            let key_for_get = cache_key.clone();
+            if let Some(cached) = run_blocking(move || {
+                db.get_cached_vod_detail::<VodSeriesDetail>(
+                    &key_for_get,
+                    now_ms,
+                    VOD_DETAILS_CACHE_TTL_MS,
+                )
+            })
+            .await?
+            {
+                return Ok(cached);
+            }
+
+            let db = Arc::clone(&state.db);
+            let sid = source_id.clone();
+            let src = run_blocking(move || db.get_source_by_id(&sid)).await?;
+            let (ua, rf) = src
+                .map(|s| (s.user_agent, s.referrer))
+                .unwrap_or_default();
+            let detail =
+                xtream::fetch_series_detail(&state.http, &xc, &ua, &rf, &series_id).await?;
+
+            let db = Arc::clone(&state.db);
+            let detail_for_cache = detail.clone();
+            let put_now_ms = Utc::now().timestamp_millis();
+            run_blocking(move || {
+                db.put_cached_vod_detail(
+                    &cache_key,
+                    &source_id,
+                    "series",
+                    &series_id,
+                    &detail_for_cache,
+                    put_now_ms,
+                )
+            })
+            .await?;
+
+            Ok(detail)
+        }
+        SourceCredentials::M3u(_) => {
+            let db = Arc::clone(&state.db);
+            run_blocking(move || {
+                db.get_m3u_series_detail(&source_id, &series_id)?
+                    .ok_or_else(|| AppError::Invalid("Series not found".into()))
+            })
+            .await
+        }
+    }
 }
 
 #[tauri::command]
-pub fn save_vod_resume(state: State<'_, AppState>, entry: VodResumeEntry) -> AppResult<()> {
-    state.db.save_vod_resume(&entry)
+pub async fn save_vod_resume(
+    state: State<'_, AppState>,
+    entry: VodResumeEntry,
+) -> AppResult<()> {
+    let db = Arc::clone(&state.db);
+    run_blocking(move || db.save_vod_resume(&entry)).await
 }
 
 #[tauri::command]
-pub fn get_vod_resume(state: State<'_, AppState>, item_key: String) -> AppResult<Option<VodResumeEntry>> {
-    state.db.get_vod_resume(&item_key)
+pub async fn get_vod_resume(
+    state: State<'_, AppState>,
+    item_key: String,
+) -> AppResult<Option<VodResumeEntry>> {
+    let db = Arc::clone(&state.db);
+    run_blocking(move || db.get_vod_resume(&item_key)).await
 }
 
 #[tauri::command]
-pub fn toggle_watchlist(state: State<'_, AppState>, entry: VodWatchlistEntry) -> AppResult<bool> {
-    state.db.toggle_watchlist(&entry)
+pub async fn toggle_watchlist(
+    state: State<'_, AppState>,
+    entry: VodWatchlistEntry,
+) -> AppResult<bool> {
+    let db = Arc::clone(&state.db);
+    run_blocking(move || db.toggle_watchlist(&entry)).await
 }
 
 #[tauri::command]
-pub fn list_watchlist(state: State<'_, AppState>) -> AppResult<Vec<VodWatchlistEntry>> {
-    state.db.list_watchlist()
+pub async fn list_watchlist(state: State<'_, AppState>) -> AppResult<Vec<VodWatchlistEntry>> {
+    let db = Arc::clone(&state.db);
+    run_blocking(move || db.list_watchlist()).await
 }
 
 #[tauri::command]
@@ -824,11 +2475,43 @@ pub async fn poll_relay_pairing(
     pairing::poll_pairing(&state.http, &base_url, &pairing_id, &key).await
 }
 
+async fn gather_custom_epg_sources(state: &AppState) -> AppResult<HashSet<String>> {
+    let db = Arc::clone(&state.db);
+    let sources = run_blocking(move || db.list_sources()).await?;
+    let mut custom = HashSet::new();
+    for s in sources {
+        if s.source_type == SourceType::Xtream {
+            if let Ok(SourceCredentials::Xtream(xc)) = state.get_credentials_async(&s.id).await {
+                if !xc.epg_url.trim().is_empty() {
+                    custom.insert(s.id);
+                }
+            }
+        }
+    }
+    Ok(custom)
+}
+
 #[tauri::command]
 pub async fn start_remote_edit_session(state: State<'_, AppState>) -> AppResult<EditSessionInfo> {
-    let snap = backup::export_backup_v2(&state.db, Utc::now().timestamp_millis())?;
-    let snap_val = serde_json::to_value(&snap)?;
+    let custom_epg_sources = gather_custom_epg_sources(&state).await?;
+    let db = Arc::clone(&state.db);
+    let snap_val = run_blocking(move || remote_edit::build_edit_snapshot(&db, &custom_epg_sources)).await?;
     remote_edit::start_edit_session(&state.http, &snap_val).await
+}
+
+#[tauri::command]
+pub async fn upload_remote_edit_snapshot(
+    state: State<'_, AppState>,
+    base_url: String,
+    session_id: String,
+    key: String,
+    tv_token: String,
+    rev: u32,
+) -> AppResult<()> {
+    let custom_epg_sources = gather_custom_epg_sources(&state).await?;
+    let db = Arc::clone(&state.db);
+    let snap_val = run_blocking(move || remote_edit::build_edit_snapshot(&db, &custom_epg_sources)).await?;
+    remote_edit::upload_snapshot(&state.http, &base_url, &session_id, &key, &tv_token, rev, &snap_val).await
 }
 
 #[tauri::command]
@@ -870,222 +2553,754 @@ pub async fn apply_remote_edit_batch(
     state: State<'_, AppState>,
     ops: Vec<Value>,
 ) -> AppResult<usize> {
+    let parsed = remote_edit::parse_change_list(0, &serde_json::json!({ "base": 0, "ops": &ops }));
+    let db_pin = Arc::clone(&state.db);
+    let needs_pin = parsed.needs_pin;
+    run_blocking(move || {
+        let display = db_pin.get_display_settings()?;
+        if (needs_pin || display.parental_lock_settings) && parental::is_pin_set()? {
+            parental::require_scope_access("remote_edit")
+                .or_else(|_| parental::require_scope_access("settings"))?;
+        }
+        Ok(())
+    })
+    .await?;
+
     let mut applied = 0usize;
     for op in ops {
         let kind = op.get("op").and_then(|v| v.as_str()).unwrap_or("");
-        match kind {
-            "rename" => {
-                let ch_ref = op.get("ref").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                let name = op.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                state.db.upsert_channel_edit(&ChannelEditInput {
-                    channel_ref: ch_ref,
-                    is_favorite: None,
-                    favorite_order: None,
-                    is_hidden: None,
-                    custom_name: Some(name),
-                    group_order: None,
-                    is_locked: None,
-                })?;
+        if kind == "addSource" {
+            let st = op.get("type").and_then(|v| v.as_str()).unwrap_or("");
+            let name = op.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            if st == "M3U" {
+                let url = op.get("url").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let _ = add_m3u_source_inner(&state, name, url, String::new(), false).await;
+                applied += 1;
+            } else if st == "XTREAM" {
+                let srv = op.get("server").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let usr = op.get("username").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let pwd = op.get("password").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let _ = add_xtream_source_inner(&state, name, srv, usr, pwd, false).await;
                 applied += 1;
             }
-            "favourite" => {
-                let ch_ref = op.get("ref").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                let on = op.get("on").and_then(|v| v.as_bool()).unwrap_or(false);
-                state.db.upsert_channel_edit(&ChannelEditInput {
-                    channel_ref: ch_ref,
-                    is_favorite: Some(on),
-                    favorite_order: None,
-                    is_hidden: None,
-                    custom_name: None,
-                    group_order: None,
-                    is_locked: None,
-                })?;
-                applied += 1;
-            }
-            "hide" => {
-                let ch_ref = op.get("ref").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                let on = op.get("on").and_then(|v| v.as_bool()).unwrap_or(false);
-                state.db.upsert_channel_edit(&ChannelEditInput {
-                    channel_ref: ch_ref,
-                    is_favorite: None,
-                    favorite_order: None,
-                    is_hidden: Some(on),
-                    custom_name: None,
-                    group_order: None,
-                    is_locked: None,
-                })?;
-                applied += 1;
-            }
-            "lock" => {
-                let ch_ref = op.get("ref").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                let on = op.get("on").and_then(|v| v.as_bool()).unwrap_or(false);
-                state.db.upsert_channel_edit(&ChannelEditInput {
-                    channel_ref: ch_ref,
-                    is_favorite: None,
-                    favorite_order: None,
-                    is_hidden: None,
-                    custom_name: None,
-                    group_order: None,
-                    is_locked: Some(on),
-                })?;
-                applied += 1;
-            }
-            "nameCleanup" => {
-                let cp = op.get("countryPrefixes").and_then(|v| v.as_bool()).unwrap_or(true);
-                let prefixes: Vec<String> = op
-                    .get("prefixes")
-                    .and_then(|v| v.as_array())
-                    .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
-                    .unwrap_or_default();
-                state.db.set_setting(
-                    "name_cleanup",
-                    &NameCleanupConfig {
-                        country_prefixes: cp,
-                        prefixes,
-                    },
-                )?;
-                applied += 1;
-            }
-            "groups" => {
-                let src_key = op.get("source").and_then(|v| v.as_str()).unwrap_or("");
-                let shown = op.get("shown").and_then(|v| v.as_array()).cloned().unwrap_or_default();
-                for s in state.db.list_sources()? {
-                    if make_source_key(&s.source_type, &s.display_host) == src_key {
-                        let groups = state.db.list_groups(Some(&s.id))?;
-                        let updates: Vec<(String, bool)> = groups
-                            .into_iter()
-                            .map(|g| {
-                                let is_shown = shown.iter().any(|sh| {
-                                    let sh_id = sh.get("id").and_then(|v| v.as_str()).unwrap_or("");
-                                    let sh_name = sh.get("name").and_then(|v| v.as_str()).unwrap_or("");
-                                    (!sh_id.is_empty() && sh_id == g.raw_id)
-                                        || sh_name.eq_ignore_ascii_case(&g.name)
-                                });
-                                (g.id, !is_shown)
-                            })
-                            .collect();
-                        state.db.bulk_set_groups_hidden(&updates)?;
+            continue;
+        }
+
+        let db = Arc::clone(&state.db);
+        let creds_cache = Arc::clone(&state.creds_cache);
+        let op_clone = op.clone();
+        let did_apply = run_blocking(move || {
+            let kind = op_clone.get("op").and_then(|v| v.as_str()).unwrap_or("");
+            match kind {
+                "rename" => {
+                    let ch_ref = op_clone.get("ref").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                    let name = op_clone.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                    db.upsert_channel_edit(&ChannelEditInput {
+                        channel_ref: ch_ref,
+                        is_favorite: None,
+                        favorite_order: None,
+                        is_hidden: None,
+                        custom_name: Some(name),
+                        group_order: None,
+                        is_locked: None,
+                    })?;
+                    Ok(true)
+                }
+                "favourite" => {
+                    let ch_ref = op_clone.get("ref").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                    let on = op_clone.get("on").and_then(|v| v.as_bool()).unwrap_or(false);
+                    db.upsert_channel_edit(&ChannelEditInput {
+                        channel_ref: ch_ref,
+                        is_favorite: Some(on),
+                        favorite_order: None,
+                        is_hidden: None,
+                        custom_name: None,
+                        group_order: None,
+                        is_locked: None,
+                    })?;
+                    Ok(true)
+                }
+                "favouriteOrder" => {
+                    let refs: Vec<String> = op_clone
+                        .get("refs")
+                        .and_then(|v| v.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|x| x.as_str().map(String::from))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    db.bulk_update_channel_orders("favorite", &refs)?;
+                    Ok(true)
+                }
+                "move" => {
+                    let ch_ref = op_clone.get("ref").and_then(|v| v.as_str()).unwrap_or("");
+                    let to = op_clone.get("to").and_then(|v| v.as_str()).unwrap_or("");
+                    db.move_channel_in_group(ch_ref, to)
+                }
+                "hide" => {
+                    let ch_ref = op_clone.get("ref").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                    let on = op_clone.get("on").and_then(|v| v.as_bool()).unwrap_or(false);
+                    db.upsert_channel_edit(&ChannelEditInput {
+                        channel_ref: ch_ref,
+                        is_favorite: None,
+                        favorite_order: None,
+                        is_hidden: Some(on),
+                        custom_name: None,
+                        group_order: None,
+                        is_locked: None,
+                    })?;
+                    Ok(true)
+                }
+                "lock" => {
+                    let ch_ref = op_clone.get("ref").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                    let on = op_clone.get("on").and_then(|v| v.as_bool()).unwrap_or(false);
+                    db.upsert_channel_edit(&ChannelEditInput {
+                        channel_ref: ch_ref,
+                        is_favorite: None,
+                        favorite_order: None,
+                        is_hidden: None,
+                        custom_name: None,
+                        group_order: None,
+                        is_locked: Some(on),
+                    })?;
+                    Ok(true)
+                }
+                "nameCleanup" => {
+                    let cp = op_clone.get("countryPrefixes").and_then(|v| v.as_bool()).unwrap_or(false);
+                    let prefixes: Vec<String> = op_clone
+                        .get("prefixes")
+                        .and_then(|v| v.as_array())
+                        .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+                        .unwrap_or_default();
+                    db.set_setting(
+                        "name_cleanup",
+                        &NameCleanupConfig {
+                            country_prefixes: cp,
+                            prefixes,
+                        },
+                    )?;
+                    db.rebuild_channels_fts()?;
+                    Ok(true)
+                }
+                "groups" => {
+                    let src_key = op_clone.get("source").and_then(|v| v.as_str()).unwrap_or("");
+                    let shown = op_clone.get("shown").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+                    for s in db.list_sources()? {
+                        if make_source_key(&s.source_type, &s.display_host) == src_key || s.id == src_key {
+                            let groups = db.list_groups(Some(&s.id))?;
+                            let updates: Vec<(String, bool)> = groups
+                                .into_iter()
+                                .map(|g| {
+                                    let is_shown = shown.iter().any(|sh| {
+                                        let sh_id = sh.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                                        let sh_name = sh.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                                        if !sh_id.is_empty() && !g.raw_id.is_empty() {
+                                            sh_id == g.raw_id
+                                        } else {
+                                            sh_name.eq_ignore_ascii_case(&g.name)
+                                        }
+                                    });
+                                    (g.id, !is_shown)
+                                })
+                                .collect();
+                            db.bulk_set_groups_hidden(&updates)?;
+                        }
                     }
+                    Ok(true)
                 }
-                applied += 1;
-            }
-            "addSource" => {
-                let st = op.get("type").and_then(|v| v.as_str()).unwrap_or("");
-                let name = op.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                if st == "M3U" {
-                    let url = op.get("url").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                    let _ = add_m3u_source(state.clone(), name, url, String::new(), false).await;
-                    applied += 1;
-                } else if st == "XTREAM" {
-                    let srv = op.get("server").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                    let usr = op.get("username").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                    let pwd = op.get("password").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                    let _ = add_xtream_source(state.clone(), name, srv, usr, pwd, false).await;
-                    applied += 1;
-                }
-            }
-            "sourceOn" => {
-                let key = op.get("key").and_then(|v| v.as_str()).unwrap_or("");
-                let on = op.get("on").and_then(|v| v.as_bool()).unwrap_or(true);
-                for s in state.db.list_sources()? {
-                    if make_source_key(&s.source_type, &s.display_host) == key {
-                        state.db.set_source_active(&s.id, on)?;
+                "sourceOn" => {
+                    let key = op_clone.get("key").and_then(|v| v.as_str()).unwrap_or("");
+                    let on = op_clone.get("on").and_then(|v| v.as_bool()).unwrap_or(true);
+                    let mut changed = false;
+                    for s in db.list_sources()? {
+                        if make_source_key(&s.source_type, &s.display_host) == key || s.id == key {
+                            match db.set_source_active(&s.id, on) {
+                                Ok(()) => changed = true,
+                                Err(AppError::Invalid(ref msg)) if msg.contains("last active source") => {}
+                                Err(e) => return Err(e),
+                            }
+                        }
                     }
+                    Ok(changed)
                 }
-                applied += 1;
-            }
-            "removeSource" => {
-                let key = op.get("key").and_then(|v| v.as_str()).unwrap_or("");
-                for s in state.db.list_sources()? {
-                    if make_source_key(&s.source_type, &s.display_host) == key {
-                        state.db.delete_source(&s.id)?;
-                        let _ = vault::delete_source_credentials(&s.id);
+                "removeSource" => {
+                    let key = op_clone.get("key").and_then(|v| v.as_str()).unwrap_or("");
+                    let sources = db.list_sources()?;
+                    if sources.len() <= 1 {
+                        return Ok(false);
                     }
+                    let mut removed = false;
+                    for s in sources {
+                        if make_source_key(&s.source_type, &s.display_host) == key || s.id == key {
+                            db.delete_source(&s.id)?;
+                            let _ = vault::delete_source_credentials(&s.id);
+                            creds_cache.write().unwrap().remove(&s.id);
+                            removed = true;
+                            break;
+                        }
+                    }
+                    Ok(removed)
                 }
-                applied += 1;
+                "guideAddress" => {
+                    let key = op_clone.get("key").and_then(|v| v.as_str()).unwrap_or("");
+                    let url_raw = op_clone.get("url").and_then(|v| v.as_str()).unwrap_or("");
+                    let clean_url = validate_epg_url(url_raw)?;
+                    let mut updated = false;
+                    for s in db.list_sources()? {
+                        if make_source_key(&s.source_type, &s.display_host) == key || s.id == key {
+                            update_source_epg_url_blocking(&db, &creds_cache, &s.id, clean_url.clone())?;
+                            updated = true;
+                        }
+                    }
+                    Ok(updated)
+                }
+                "guideTime" => {
+                    let key = op_clone.get("key").and_then(|v| v.as_str()).unwrap_or("");
+                    let mins = op_clone
+                        .get("minutes")
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(0)
+                        .clamp(-1440, 1440) as i32;
+                    let mut updated = false;
+                    for mut s in db.list_sources()? {
+                        if make_source_key(&s.source_type, &s.display_host) == key || s.id == key {
+                            s.epg_offset_minutes = mins;
+                            db.upsert_source(&s)?;
+                            updated = true;
+                        }
+                    }
+                    Ok(updated)
+                }
+                "headers" => {
+                    let key = op_clone.get("key").and_then(|v| v.as_str()).unwrap_or("");
+                    let ua = op_clone
+                        .get("userAgent")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    let rf_opt = op_clone
+                        .get("referrer")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.trim().to_string());
+                    let mut updated = false;
+                    for mut s in db.list_sources()? {
+                        if make_source_key(&s.source_type, &s.display_host) == key || s.id == key {
+                            s.user_agent = ua.clone();
+                            if let Some(ref rf) = rf_opt {
+                                s.referrer = rf.clone();
+                            }
+                            db.upsert_source(&s)?;
+                            updated = true;
+                        }
+                    }
+                    Ok(updated)
+                }
+                _ => Ok(false),
             }
-            _ => {}
+        })
+        .await?;
+        if did_apply {
+            applied += 1;
         }
     }
     Ok(applied)
 }
 
 #[tauri::command]
-pub fn get_settings_bundle(state: State<'_, AppState>) -> AppResult<SettingsBundle> {
-    Ok(SettingsBundle {
-        playback: state.db.get_playback_settings()?,
-        display: state.db.get_display_settings()?,
-        name_cleanup: state
-            .db
-            .get_setting::<NameCleanupConfig>("name_cleanup")?
-            .unwrap_or_default(),
-        keybindings: state
-            .db
-            .get_setting::<Value>("keybindings")?
-            .unwrap_or(Value::Null),
-        last_channel_id: state.db.get_setting::<String>("last_channel_id")?,
-        prev_channel_id: state.db.get_setting::<String>("prev_channel_id")?,
+pub async fn get_settings_bundle(state: State<'_, AppState>) -> AppResult<SettingsBundle> {
+    let db = Arc::clone(&state.db);
+    run_blocking(move || {
+        Ok(SettingsBundle {
+            playback: db.get_playback_settings()?,
+            display: db.get_display_settings()?,
+            name_cleanup: db
+                .get_setting::<NameCleanupConfig>("name_cleanup")?
+                .unwrap_or_default(),
+            keybindings: db
+                .get_setting::<Value>("keybindings")?
+                .unwrap_or(Value::Null),
+            last_channel_id: db.get_setting::<String>("last_channel_id")?,
+            prev_channel_id: db.get_setting::<String>("prev_channel_id")?,
+            active_group_preset: db.get_setting::<String>("active_group_preset")?,
+            ui_prefs: db.get_setting::<Value>("ui_prefs")?.unwrap_or(Value::Null),
+        })
     })
+    .await
 }
 
 #[tauri::command]
-pub fn save_playback_settings(
+pub async fn save_playback_settings(
     state: State<'_, AppState>,
     settings: PlaybackSettings,
 ) -> AppResult<()> {
-    state.db.set_setting("playback", &settings)?;
-    state.player.apply_live_settings(&settings);
+    let db = Arc::clone(&state.db);
+    let player = Arc::clone(&state.player);
+    let cache = Arc::clone(&state.playback_settings);
+    run_blocking(move || {
+        db.set_setting("playback", &settings)?;
+        *cache.write().unwrap() = settings.clone();
+        player.apply_live_settings(&settings);
+        Ok(())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn save_display_settings(
+    state: State<'_, AppState>,
+    settings: DisplaySettings,
+) -> AppResult<()> {
+    let db = Arc::clone(&state.db);
+    run_blocking(move || {
+        if parental::is_pin_set()? {
+            let current = db.get_display_settings()?;
+            if (current.parental_lock_settings && !settings.parental_lock_settings)
+                || (current.parental_lock_vod && !settings.parental_lock_vod)
+            {
+                parental::require_scope_access("lock_toggle")
+                    .or_else(|_| parental::require_scope_access("settings"))?;
+            }
+        }
+        db.set_setting("display", &settings)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn save_name_cleanup(
+    state: State<'_, AppState>,
+    config: NameCleanupConfig,
+) -> AppResult<()> {
+    let db = Arc::clone(&state.db);
+    run_blocking(move || {
+        db.set_setting("name_cleanup", &config)?;
+        db.rebuild_channels_fts()?;
+        Ok(())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn save_keybindings(state: State<'_, AppState>, keybindings: Value) -> AppResult<()> {
+    let db = Arc::clone(&state.db);
+    run_blocking(move || db.set_setting("keybindings", &keybindings)).await
+}
+
+#[tauri::command]
+pub async fn save_ui_prefs(state: State<'_, AppState>, prefs: Value) -> AppResult<()> {
+    let db = Arc::clone(&state.db);
+    run_blocking(move || db.set_setting("ui_prefs", &prefs)).await
+}
+
+#[tauri::command]
+pub async fn get_parental_status() -> AppResult<ParentalStatus> {
+    run_blocking(move || parental::get_status(Utc::now().timestamp())).await
+}
+
+#[tauri::command]
+pub async fn set_parental_pin(
+    new_pin: String,
+    confirm_pin: Option<String>,
+    current_pin: Option<String>,
+) -> AppResult<()> {
+    run_blocking(move || {
+        parental::set_pin_confirmed(
+            &new_pin,
+            confirm_pin.as_deref().unwrap_or(""),
+            current_pin.as_deref(),
+            Utc::now().timestamp(),
+        )
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn clear_parental_pin(state: State<'_, AppState>, current_pin: String) -> AppResult<()> {
+    let db = Arc::clone(&state.db);
+    run_blocking(move || {
+        parental::clear_pin(&current_pin, Utc::now().timestamp())?;
+        db.clear_all_channel_locks()?;
+        db.clear_all_vod_locks()?;
+        let mut display = db.get_display_settings()?;
+        display.parental_lock_settings = false;
+        display.parental_lock_vod = false;
+        db.set_setting("display", &display)?;
+        parental::reset_session_unlocks();
+        Ok(())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn verify_parental_pin(
+    pin: String,
+    scope: Option<String>,
+    channel_id: Option<String>,
+) -> AppResult<PinVerifyResult> {
+    run_blocking(move || {
+        let res = parental::verify_pin(&pin, Utc::now().timestamp())?;
+        if res.ok {
+            parental::mark_unlocked(scope.as_deref(), channel_id.as_deref());
+        }
+        Ok(res)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn is_parental_unlocked(
+    scope: Option<String>,
+    channel_id: Option<String>,
+) -> AppResult<bool> {
+    run_blocking(move || {
+        if !parental::is_pin_set()? {
+            return Ok(true);
+        }
+        if let Some(cid) = channel_id.as_deref() {
+            return Ok(parental::is_channel_unlocked(cid));
+        }
+        if let Some(sc) = scope.as_deref() {
+            return Ok(parental::is_scope_unlocked(sc));
+        }
+        Ok(false)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn lock_parental_session() -> AppResult<()> {
+    parental::reset_session_unlocks();
     Ok(())
 }
 
 #[tauri::command]
-pub fn save_display_settings(
+pub async fn is_vod_locked(
     state: State<'_, AppState>,
-    settings: DisplaySettings,
-) -> AppResult<()> {
-    state.db.set_setting("display", &settings)
+    source_id: String,
+    kind: String,
+    item_id: String,
+) -> AppResult<bool> {
+    let db = Arc::clone(&state.db);
+    let item_key = format!("{kind}:{source_id}:{item_id}");
+    run_blocking(move || db.is_vod_locked(&item_key)).await
 }
 
 #[tauri::command]
-pub fn save_name_cleanup(
+pub async fn set_vod_locked(
     state: State<'_, AppState>,
-    config: NameCleanupConfig,
+    source_id: String,
+    kind: String,
+    item_id: String,
+    locked: bool,
+) -> AppResult<bool> {
+    let db = Arc::clone(&state.db);
+    let item_key = format!("{kind}:{source_id}:{item_id}");
+    run_blocking(move || {
+        if parental::is_pin_set()? {
+            parental::require_scope_access("lock_toggle")
+                .or_else(|_| parental::require_scope_access("settings"))?;
+        }
+        db.set_vod_locked(&item_key, locked)?;
+        Ok(locked)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn export_backup_v2_json(state: State<'_, AppState>) -> AppResult<String> {
+    let db_list = Arc::clone(&state.db);
+    let sources = run_blocking(move || db_list.list_sources()).await?;
+    let mut creds = Vec::with_capacity(sources.len());
+    for s in sources {
+        if let Ok(c) = state.get_credentials_async(&s.id).await {
+            creds.push(c);
+        }
+    }
+    let db = Arc::clone(&state.db);
+    run_blocking(move || {
+        let b = backup::export_backup_v2_checked(&db, &creds, Utc::now().timestamp_millis())?;
+        Ok(serde_json::to_string_pretty(&b)?)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn import_backup_v2_json(
+    state: State<'_, AppState>,
+    json_text: String,
+) -> AppResult<usize> {
+    let db = Arc::clone(&state.db);
+    let report = run_blocking(move || {
+        backup::import_backup_v2(&db, &json_text, Utc::now().timestamp_millis())
+    })
+    .await?;
+    if let Some(pb) = report.restored_playback {
+        *state.playback_settings.write().unwrap() = pb.clone();
+        let player = Arc::clone(&state.player);
+        run_blocking_infallible(move || player.apply_live_settings(&pb)).await?;
+    }
+    Ok(report.restored_items)
+}
+
+#[tauri::command]
+pub async fn list_hidden_channels(state: State<'_, AppState>) -> AppResult<Vec<ChannelItem>> {
+    let db = Arc::clone(&state.db);
+    run_blocking(move || db.list_hidden_channels()).await
+}
+
+#[tauri::command]
+pub async fn unhide_all_channels_and_groups(state: State<'_, AppState>) -> AppResult<usize> {
+    let db = Arc::clone(&state.db);
+    run_blocking(move || {
+        let n = db.unhide_all_channels_and_groups()?;
+        let _ = db.set_setting("active_group_preset", &"all");
+        Ok(n)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn get_catalog_stats(state: State<'_, AppState>) -> AppResult<CatalogStats> {
+    let db = Arc::clone(&state.db);
+    run_blocking(move || db.get_catalog_stats()).await
+}
+
+#[tauri::command]
+pub async fn write_export_file(path: String, contents: String) -> AppResult<()> {
+    run_blocking(move || {
+        let trimmed = path.trim();
+        if trimmed.is_empty() {
+            return Err(AppError::Invalid("Export file path cannot be empty".into()));
+        }
+        let p = std::path::Path::new(trimmed);
+        if let Some(parent) = p.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        std::fs::write(p, contents.as_bytes())?;
+        Ok(())
+    })
+    .await
+}
+
+fn validate_epg_url(epg_url: &str) -> AppResult<String> {
+    let trimmed = epg_url.trim().to_string();
+    if !trimmed.is_empty() {
+        let lower = trimmed.to_ascii_lowercase();
+        if !lower.starts_with("http://") && !lower.starts_with("https://") {
+            return Err(AppError::Invalid(
+                "EPG URL must start with http:// or https://".into(),
+            ));
+        }
+    }
+    Ok(trimmed)
+}
+
+fn update_source_epg_url_blocking(
+    db: &Database,
+    creds_cache: &RwLock<HashMap<String, ZeroizingSourceCredentials>>,
+    source_id: &str,
+    epg_url: String,
+) -> AppResult<SourceSummary> {
+    let creds = {
+        if let Some(cached) = creds_cache.read().unwrap().get(source_id) {
+            cached.clone_inner()
+        } else {
+            vault::load_source_credentials(source_id)?.ok_or_else(|| {
+                AppError::Security("Missing credentials in Windows Credential Manager".into())
+            })?
+        }
+    };
+    let (new_creds, has_epg) = match creds {
+        SourceCredentials::M3u(mut mc) => {
+            mc.epg_url = epg_url;
+            let has = !mc.epg_url.is_empty();
+            (SourceCredentials::M3u(mc), has)
+        }
+        SourceCredentials::Xtream(mut xc) => {
+            xc.epg_url = epg_url;
+            (SourceCredentials::Xtream(xc), true)
+        }
+    };
+    vault::store_source_credentials(source_id, &new_creds)?;
+    creds_cache
+        .write()
+        .unwrap()
+        .insert(source_id.to_string(), ZeroizingSourceCredentials::new(new_creds));
+    db.update_source_epg_flag(source_id, has_epg)?;
+    db.get_source_by_id(source_id)?
+        .ok_or_else(|| AppError::Invalid("Source not found".into()))
+}
+
+#[tauri::command]
+pub async fn update_source_epg_url(
+    state: State<'_, AppState>,
+    source_id: String,
+    epg_url: String,
+) -> AppResult<SourceSummary> {
+    let clean_url = validate_epg_url(&epg_url)?;
+    let _ = state.get_credentials_async(&source_id).await?;
+    let db = Arc::clone(&state.db);
+    let creds_cache = Arc::clone(&state.creds_cache);
+    run_blocking(move || update_source_epg_url_blocking(&db, &creds_cache, &source_id, clean_url))
+        .await
+}
+
+#[tauri::command]
+pub async fn unified_search(
+    state: State<'_, AppState>,
+    query: String,
+    vod_languages: Option<Vec<String>>,
+    limit_per_kind: Option<usize>,
+) -> AppResult<UnifiedSearchResults> {
+    let db = Arc::clone(&state.db);
+    let langs = vod_languages.unwrap_or_default();
+    let limit = limit_per_kind.unwrap_or(40);
+    let now_ms = Utc::now().timestamp_millis();
+    run_blocking(move || db.unified_search(&query, &langs, now_ms, limit)).await
+}
+
+#[tauri::command]
+pub async fn reorder_channels(
+    state: State<'_, AppState>,
+    scope: String,
+    ordered_refs: Vec<String>,
 ) -> AppResult<()> {
-    state.db.set_setting("name_cleanup", &config)
+    let db = Arc::clone(&state.db);
+    run_blocking(move || db.bulk_update_channel_orders(&scope, &ordered_refs)).await
 }
 
 #[tauri::command]
-pub fn save_keybindings(state: State<'_, AppState>, keybindings: Value) -> AppResult<()> {
-    state.db.set_setting("keybindings", &keybindings)
+pub async fn list_vod_languages_cmd(
+    state: State<'_, AppState>,
+    source_id: String,
+    is_series: bool,
+) -> AppResult<Vec<VodLanguageCount>> {
+    let db = Arc::clone(&state.db);
+    run_blocking(move || db.list_vod_languages(&source_id, is_series)).await
 }
 
 #[tauri::command]
-pub fn get_parental_status() -> AppResult<ParentalStatus> {
-    parental::get_status(Utc::now().timestamp())
+#[allow(clippy::too_many_arguments)]
+pub async fn fetch_vod_titles_filtered_cmd(
+    state: State<'_, AppState>,
+    source_id: String,
+    category_id: String,
+    is_series: bool,
+    languages: Option<Vec<String>>,
+    sort_by: Option<String>,
+    limit: Option<usize>,
+    offset: Option<usize>,
+) -> AppResult<VodTitlePage> {
+    let langs = languages.unwrap_or_default();
+    let sort = sort_by.unwrap_or_else(|| "default".to_string());
+    let lim = limit.unwrap_or(100);
+    let off = offset.unwrap_or(0);
+
+    let creds = state.get_credentials_async(&source_id).await?;
+    match creds {
+        SourceCredentials::Xtream(xc) => {
+            let now_ms = Utc::now().timestamp_millis();
+            let db = Arc::clone(&state.db);
+            let sid = source_id.clone();
+            let synced_at =
+                run_blocking(move || db.get_xtream_vod_cache_synced_at(&sid, is_series)).await?;
+            let is_fresh = synced_at.is_some_and(|ts| now_ms - ts < VOD_CACHE_TTL_MS);
+
+            if !is_fresh {
+                let db = Arc::clone(&state.db);
+                let sid = source_id.clone();
+                let src = run_blocking(move || db.get_source_by_id(&sid)).await?;
+                let (ua, rf) = src
+                    .map(|s| (s.user_agent, s.referrer))
+                    .unwrap_or_default();
+                xtream::sync_xtream_vod_cache(
+                    &state.http,
+                    Arc::clone(&state.db),
+                    &source_id,
+                    &xc,
+                    &ua,
+                    &rf,
+                    is_series,
+                    now_ms,
+                )
+                .await?;
+            }
+
+            let db = Arc::clone(&state.db);
+            run_blocking(move || {
+                db.list_xtream_vod_titles_filtered(
+                    &source_id,
+                    &category_id,
+                    is_series,
+                    &langs,
+                    &sort,
+                    lim,
+                    off,
+                )
+            })
+            .await
+        }
+        SourceCredentials::M3u(_) => {
+            let db = Arc::clone(&state.db);
+            run_blocking(move || {
+                db.list_m3u_vod_titles_filtered(
+                    &source_id,
+                    &category_id,
+                    is_series,
+                    &langs,
+                    &sort,
+                    lim,
+                    off,
+                )
+            })
+            .await
+        }
+    }
 }
 
 #[tauri::command]
-pub fn set_parental_pin(new_pin: String, current_pin: Option<String>) -> AppResult<()> {
-    parental::set_pin(&new_pin, current_pin.as_deref(), Utc::now().timestamp())
+pub async fn list_watch_progress(
+    state: State<'_, AppState>,
+    unfinished_only: bool,
+    limit: Option<usize>,
+) -> AppResult<Vec<VodResumeEntry>> {
+    let db = Arc::clone(&state.db);
+    let lim = limit.unwrap_or(200);
+    run_blocking(move || db.list_watch_progress(unfinished_only, lim)).await
 }
 
 #[tauri::command]
-pub fn clear_parental_pin(current_pin: String) -> AppResult<()> {
-    parental::clear_pin(&current_pin, Utc::now().timestamp())
+pub async fn list_series_progress(
+    state: State<'_, AppState>,
+    source_id: String,
+    series_id: String,
+) -> AppResult<Vec<VodResumeEntry>> {
+    let db = Arc::clone(&state.db);
+    run_blocking(move || db.list_series_progress(&source_id, &series_id)).await
 }
 
 #[tauri::command]
-pub fn verify_parental_pin(pin: String) -> AppResult<PinVerifyResult> {
-    parental::verify_pin(&pin, Utc::now().timestamp())
+pub async fn delete_watch_progress(
+    state: State<'_, AppState>,
+    item_key: String,
+) -> AppResult<()> {
+    let db = Arc::clone(&state.db);
+    run_blocking(move || db.delete_watch_progress(&item_key)).await
 }
 
 #[tauri::command]
-pub fn export_backup_v2_json(state: State<'_, AppState>) -> AppResult<String> {
-    let b = backup::export_backup_v2(&state.db, Utc::now().timestamp_millis())?;
-    Ok(serde_json::to_string_pretty(&b)?)
+pub async fn list_audio_devices(
+    state: State<'_, AppState>,
+) -> AppResult<Vec<crate::models::AudioDeviceInfo>> {
+    let player = Arc::clone(&state.player);
+    run_blocking_infallible(move || player.list_audio_devices()).await
 }
 
 #[tauri::command]
-pub fn import_backup_v2_json(state: State<'_, AppState>, json_text: String) -> AppResult<usize> {
-    backup::import_backup_v2(&state.db, &json_text)
+pub async fn get_playback_log_path(state: State<'_, AppState>) -> AppResult<String> {
+    Ok(state.player.log_file_path())
 }

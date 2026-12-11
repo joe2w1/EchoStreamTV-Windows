@@ -1,62 +1,145 @@
 param(
-  [string]$OutDir = "$PSScriptRoot\..\src-tauri\resources"
+  [string]$OutDir = "$PSScriptRoot\..\src-tauri\resources",
+  [string]$Url,
+  [string]$ExpectedSha256,
+  [string]$ExpectedDllSha256,
+  [string]$ArchivePath,
+  [switch]$Force
 )
 $ErrorActionPreference = "Stop"
 
+# Enforce TLS 1.2 for Windows 10 PowerShell 5.1
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+
+# Pinned release matching verified libmpv-2.dll (v0.42.0-38-gbcde6b93c)
+$PinnedUrl = "https://github.com/shinchiro/mpv-winbuild-cmake/releases/download/20261111/mpv-dev-x86_64-20261111-git-bcde6b93cc.7z"
+$PinnedArchiveSha256 = "273C079B11EA5575822F972756F4C9A71149A5C10130353ABEB8586738938452"
+$PinnedDllSha256 = "88504EE5560942A955405E99DFB5971368E4CF851321F36565BF2A667271DB1B"
+
+if (-not $Url -and -not $ArchivePath) {
+  $Url = $PinnedUrl
+  if (-not $PSBoundParameters.ContainsKey("ExpectedSha256")) {
+    $ExpectedSha256 = $PinnedArchiveSha256
+  }
+}
+if (-not $PSBoundParameters.ContainsKey("ExpectedDllSha256")) {
+  $ExpectedDllSha256 = $PinnedDllSha256
+}
+
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 $TargetDll = Join-Path $OutDir "libmpv-2.dll"
-if (Test-Path $TargetDll) {
-  Write-Output "libmpv-2.dll already exists at $TargetDll"
+
+if ((Test-Path $TargetDll) -and (-not $Force)) {
+  if ($ExpectedDllSha256) {
+    $actualDllHash = (Get-FileHash -Path $TargetDll -Algorithm SHA256).Hash.ToUpperInvariant()
+    if ($actualDllHash -eq $ExpectedDllSha256.ToUpperInvariant()) {
+      Write-Output "libmpv-2.dll already exists at $TargetDll (SHA-256 verified: $actualDllHash)"
+    } else {
+      Write-Warning "libmpv-2.dll at $TargetDll has SHA-256 $actualDllHash (expected $($ExpectedDllSha256.ToUpperInvariant())). Run with -Force to re-fetch."
+    }
+  } else {
+    Write-Output "libmpv-2.dll already exists at $TargetDll"
+  }
   exit 0
 }
 
-$headers = @{ "User-Agent" = "EchoStreamTV-Build/1.7.0" }
-$repos = @("shinchiro/mpv-winbuild-cmake", "zhongfly/mpv-winbuild-cmake")
-$asset = $null
+function Expand-MpvArchive {
+  param(
+    [Parameter(Mandatory = $true)][string]$Archive,
+    [Parameter(Mandatory = $true)][string]$Destination
+  )
 
-foreach ($repo in $repos) {
-  try {
-    Write-Output "Querying GitHub releases for $repo..."
-    $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/$repo/releases/latest" -Headers $headers
-    # Prefer baseline x86_64 (not v3 AVX2-only) mpv-dev-x86_64-*.7z
-    $asset = $rel.assets | Where-Object { $_.name -match '^mpv-dev-x86_64-\d+.*\.7z$' -and $_.name -notmatch 'v3' } | Select-Object -First 1
-    if (-not $asset) {
-      $asset = $rel.assets | Where-Object { $_.name -match '^mpv-dev-x86_64.*\.7z$' } | Select-Object -First 1
-    }
-    if ($asset) {
-      Write-Output "Found asset: $($asset.name) ($($asset.browser_download_url))"
-      break
-    }
-  } catch {
-    Write-Warning "Failed to query $repo : $_"
+  $ext = [System.IO.Path]::GetExtension($Archive).ToLowerInvariant()
+  if ($ext -eq ".zip") {
+    Expand-Archive -Path $Archive -DestinationPath $Destination -Force
+    return
   }
-}
 
-if (-not $asset) {
-  throw "Could not find mpv-dev-x86_64 .7z asset in GitHub releases."
+  if ($ext -eq ".7z") {
+    $candidates = @()
+    foreach ($cmdName in @("7z", "7za")) {
+      $cmd = Get-Command $cmdName -ErrorAction SilentlyContinue
+      if ($cmd) { $candidates += $cmd.Source }
+    }
+    $candidates += @(
+      "$env:ProgramFiles\7-Zip\7z.exe",
+      "${env:ProgramFiles(x86)}\7-Zip\7z.exe",
+      "C:\ProgramData\chocolatey\bin\7z.exe",
+      "$env:LOCALAPPDATA\Microsoft\WinGet\Links\7z.exe"
+    )
+    $sevenZip = $candidates | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
+    if ($sevenZip) {
+      & $sevenZip x $Archive "-o$Destination" -y | Out-Null
+      if ($LASTEXITCODE -ne 0) {
+        throw "7-Zip extraction failed with exit code $LASTEXITCODE."
+      }
+      return
+    }
+  }
+
+  # Fallback to tar.exe (supported on Windows 10 1803+ / Windows 11 for zip/tar, and some 7z builds)
+  $tarCmd = Get-Command "tar.exe" -ErrorAction SilentlyContinue
+  if ($tarCmd) {
+    & $tarCmd.Source -xf $Archive -C $Destination 2>$null
+    $tarExit = $LASTEXITCODE
+    $extractedDll = Get-ChildItem -Path $Destination -Recurse -Filter "libmpv-2.dll" -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($tarExit -eq 0 -and $extractedDll) {
+      return
+    }
+  }
+
+  throw "Unable to extract '$Archive'. On Windows 10/11, install 7-Zip (`winget install 7zip.7zip`) or supply a .zip archive via -ArchivePath / -Url."
 }
 
 $tmpDir = Join-Path $env:TEMP ("echostream_libmpv_" + [guid]::NewGuid().ToString("N").Substring(0, 8))
 New-Item -ItemType Directory -Force -Path $tmpDir | Out-Null
-$archivePath = Join-Path $tmpDir $asset.name
 
-Write-Output "Downloading $($asset.name)..."
-Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $archivePath -Headers $headers
+try {
+  $localArchive = $null
+  if ($ArchivePath) {
+    if (-not (Test-Path $ArchivePath)) {
+      throw "ArchivePath not found: $ArchivePath"
+    }
+    $localArchive = (Resolve-Path $ArchivePath).Path
+  } else {
+    $archiveName = [System.IO.Path]::GetFileName(([System.Uri]$Url).AbsolutePath)
+    if (-not $archiveName) { $archiveName = "mpv-dev.7z" }
+    $localArchive = Join-Path $tmpDir $archiveName
+    $headers = @{ "User-Agent" = "EchoStreamTV-Build/1.7.0" }
+    Write-Output "Downloading $Url..."
+    Invoke-WebRequest -Uri $Url -OutFile $localArchive -Headers $headers -UseBasicParsing
+  }
 
-$extractDir = Join-Path $tmpDir "extracted"
-New-Item -ItemType Directory -Force -Path $extractDir | Out-Null
+  if ($ExpectedSha256) {
+    $actualArchiveHash = (Get-FileHash -Path $localArchive -Algorithm SHA256).Hash.ToUpperInvariant()
+    $expectedArchiveUpper = $ExpectedSha256.ToUpperInvariant()
+    if ($actualArchiveHash -ne $expectedArchiveUpper) {
+      throw "Archive SHA-256 mismatch! Expected $expectedArchiveUpper, got $actualArchiveHash"
+    }
+    Write-Output "Archive SHA-256 verified: $actualArchiveHash"
+  }
 
-if (Get-Command 7z -ErrorAction SilentlyContinue) {
-  & 7z x $archivePath "-o$extractDir" -y | Out-Null
-} else {
-  & tar -xf $archivePath -C $extractDir
+  $extractDir = Join-Path $tmpDir "extracted"
+  New-Item -ItemType Directory -Force -Path $extractDir | Out-Null
+
+  Expand-MpvArchive -Archive $localArchive -Destination $extractDir
+
+  $found = Get-ChildItem -Path $extractDir -Recurse -Filter "libmpv-2.dll" | Select-Object -First 1
+  if (-not $found) {
+    throw "libmpv-2.dll not found inside $localArchive"
+  }
+
+  if ($ExpectedDllSha256) {
+    $actualDllHash = (Get-FileHash -Path $found.FullName -Algorithm SHA256).Hash.ToUpperInvariant()
+    $expectedDllUpper = $ExpectedDllSha256.ToUpperInvariant()
+    if ($actualDllHash -ne $expectedDllUpper) {
+      throw "Extracted libmpv-2.dll SHA-256 mismatch! Expected $expectedDllUpper, got $actualDllHash"
+    }
+    Write-Output "Extracted libmpv-2.dll SHA-256 verified: $actualDllHash"
+  }
+
+  Copy-Item -Path $found.FullName -Destination $TargetDll -Force
+  Write-Output "Successfully installed libmpv-2.dll to $TargetDll"
+} finally {
+  Remove-Item -Path $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
 }
-
-$found = Get-ChildItem -Path $extractDir -Recurse -Filter "libmpv-2.dll" | Select-Object -First 1
-if (-not $found) {
-  throw "libmpv-2.dll not found inside $($asset.name)"
-}
-
-Copy-Item -Path $found.FullName -Destination $TargetDll -Force
-Remove-Item -Path $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
-Write-Output "Successfully extracted libmpv-2.dll to $TargetDll"

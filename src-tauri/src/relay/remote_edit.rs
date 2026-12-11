@@ -1,16 +1,20 @@
-use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+use std::collections::{HashMap, HashSet};
+
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::db::sqlite::Database;
 use crate::error::{AppError, AppResult};
+use crate::models::{ChannelItem, NameCleanupConfig, SourceType};
 use crate::relay::crypto::{
     decrypt_v1, derive_edit_session, encrypt_v1, format_edit_code, new_edit_code, SealedBlob,
 };
 use crate::relay::pairing::render_qr_svg;
 use crate::relay::RELAY_BASE_URLS;
 
-const EDIT_PIECE_CHARS: usize = 32_768;
+const EDIT_PIECE_CHARS: usize = 60_000;
+const EDIT_MAX_PIECES: usize = 64;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -22,6 +26,7 @@ pub struct EditSessionInfo {
     pub base_url: String,
     pub edit_url: String,
     pub qr_svg: String,
+    pub rev: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -72,6 +77,7 @@ pub async fn start_edit_session(
                     base_url: base.to_string(),
                     edit_url,
                     qr_svg,
+                    rev: 1,
                 });
             }
             Ok(r) => last_err = format!("Relay {base} HTTP {}", r.status()),
@@ -82,7 +88,32 @@ pub async fn start_edit_session(
     Err(AppError::Relay(last_err))
 }
 
-async fn upload_snapshot(
+pub fn split_snapshot_pieces(sealed: &SealedBlob) -> AppResult<Vec<(usize, usize, String, String)>> {
+    let ct_bytes = sealed.ciphertext.as_bytes();
+    let total = if ct_bytes.is_empty() {
+        1
+    } else {
+        (ct_bytes.len() + EDIT_PIECE_CHARS - 1) / EDIT_PIECE_CHARS
+    };
+    if total > EDIT_MAX_PIECES {
+        return Err(AppError::Relay(format!(
+            "Snapshot too large ({total} pieces, max {EDIT_MAX_PIECES})"
+        )));
+    }
+    if ct_bytes.is_empty() {
+        return Ok(vec![(0, 1, sealed.iv.clone(), String::new())]);
+    }
+    let mut pieces = Vec::with_capacity(total);
+    for (idx, chunk) in ct_bytes.chunks(EDIT_PIECE_CHARS).enumerate() {
+        let data_part = std::str::from_utf8(chunk)
+            .map_err(|e| AppError::Relay(format!("Invalid ciphertext UTF-8: {e}")))?
+            .to_string();
+        pieces.push((idx, total, sealed.iv.clone(), data_part));
+    }
+    Ok(pieces)
+}
+
+pub async fn upload_snapshot(
     client: &Client,
     base: &str,
     session_id: &str,
@@ -97,16 +128,7 @@ async fn upload_snapshot(
         "data": snapshot_json
     });
     let sealed = encrypt_v1(key, session_id, &envelope)?;
-    // Piece splitting if ciphertext exceeds EDIT_PIECE_CHARS
-    let ct_bytes = sealed.ciphertext.as_bytes();
-    let total = ((ct_bytes.len().max(1) + EDIT_PIECE_CHARS - 1) / EDIT_PIECE_CHARS).max(1);
-    for (idx, chunk) in ct_bytes.chunks(EDIT_PIECE_CHARS).enumerate() {
-        let data_part = std::str::from_utf8(chunk).unwrap_or("");
-        let iv = if idx == 0 {
-            sealed.iv.clone()
-        } else {
-            URL_SAFE_NO_PAD.encode([0u8; 12])
-        };
+    for (idx, total, iv, data_part) in split_snapshot_pieces(&sealed)? {
         let url = format!("{base}/api/e/{session_id}/snapshot/{rev}/{idx}?of={total}");
         let resp = client
             .put(&url)
@@ -122,6 +144,139 @@ async fn upload_snapshot(
         }
     }
     Ok(())
+}
+
+pub fn build_edit_snapshot(
+    db: &Database,
+    custom_epg_sources: &HashSet<String>,
+) -> AppResult<Value> {
+    let tv_name = std::env::var("COMPUTERNAME")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "EchoStreamTV Windows".to_string());
+
+    let sources = db.list_sources()?;
+    let is_single_source = sources.len() == 1;
+
+    let sources_json: Vec<Value> = sources
+        .iter()
+        .map(|s| {
+            let type_str = match s.source_type {
+                SourceType::Xtream => "XTREAM",
+                SourceType::M3u => "M3U",
+            };
+            let has_guide_address = match s.source_type {
+                SourceType::M3u => s.has_epg_url,
+                SourceType::Xtream => custom_epg_sources.contains(&s.id),
+            };
+            serde_json::json!({
+                "key": s.id,
+                "name": s.name,
+                "type": type_str,
+                "host": s.display_host,
+                "on": s.is_active,
+                "main": is_single_source,
+                "guideTime": s.epg_offset_minutes,
+                "hasGuideAddress": has_guide_address
+            })
+        })
+        .collect();
+
+    let all_channels = db.list_all_channels_for_snapshot()?;
+    let mut channels_by_group: HashMap<&str, Vec<&ChannelItem>> = HashMap::new();
+    for ch in &all_channels {
+        channels_by_group
+            .entry(ch.group_id.as_str())
+            .or_default()
+            .push(ch);
+    }
+
+    let mut groups_json = Vec::new();
+    for s in &sources {
+        let groups = db.list_groups(Some(&s.id))?;
+        for g in groups {
+            let shown = !g.is_hidden;
+            let group_channels: Vec<Value> = channels_by_group
+                .get(g.id.as_str())
+                .map(|chs| {
+                    chs.iter()
+                        .filter(|ch| shown || ch.is_favorite)
+                        .map(|ch| {
+                            serde_json::json!({
+                                "ref": ch.channel_ref,
+                                "name": ch.display_name,
+                                "provider": ch.provider_name,
+                                "fav": ch.is_favorite,
+                                "hidden": ch.is_hidden,
+                                "locked": ch.is_locked
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            let raw_group_id = match s.source_type {
+                SourceType::Xtream => g.raw_id.as_str(),
+                SourceType::M3u => "",
+            };
+
+            groups_json.push(serde_json::json!({
+                "source": s.id,
+                "name": g.name,
+                "id": raw_group_id,
+                "shown": shown,
+                "channels": group_channels
+            }));
+        }
+    }
+
+    let mut fav_channels: Vec<(usize, &ChannelItem)> = all_channels
+        .iter()
+        .enumerate()
+        .filter(|(_, ch)| ch.is_favorite && !ch.is_hidden)
+        .collect();
+    fav_channels.sort_by_key(|(idx, ch)| {
+        (
+            ch.favorite_order.is_none(),
+            ch.favorite_order.unwrap_or(i32::MAX),
+            *idx,
+        )
+    });
+    let favourites_json: Vec<&str> = fav_channels
+        .into_iter()
+        .map(|(_, ch)| ch.channel_ref.as_str())
+        .collect();
+
+    let name_cleanup = db
+        .get_setting::<NameCleanupConfig>("name_cleanup")?
+        .unwrap_or_default();
+
+    Ok(serde_json::json!({
+        "from": "windows",
+        "tvName": tv_name,
+        "can": [
+            "rename",
+            "favourite",
+            "favouriteOrder",
+            "move",
+            "hide",
+            "lock",
+            "groups",
+            "nameCleanup",
+            "sources",
+            "guideTime",
+            "guideAddress",
+            "headers"
+        ],
+        "sources": sources_json,
+        "groups": groups_json,
+        "favourites": favourites_json,
+        "nameCleanup": {
+            "countryPrefixes": name_cleanup.country_prefixes,
+            "prefixes": name_cleanup.prefixes
+        }
+    }))
 }
 
 pub async fn poll_edit_changes(
@@ -192,6 +347,20 @@ pub async fn end_edit_session(
     Ok(())
 }
 
+fn is_valid_http_url(u: &str) -> bool {
+    let rest = if u.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("http://")) {
+        &u[7..]
+    } else if u
+        .get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+    {
+        &u[8..]
+    } else {
+        return false;
+    };
+    matches!(rest.chars().next(), Some(c) if c != '/' && !c.is_whitespace())
+}
+
 /// Validates and filters change ops per specs/remote_edit_ops.json.
 pub fn parse_change_list(n: u32, list: &Value) -> ParsedEditBatch {
     let base = list.get("base").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
@@ -205,15 +374,22 @@ pub fn parse_change_list(n: u32, list: &Value) -> ParsedEditBatch {
             };
             let ok = match kind {
                 "rename" => {
-                    op.get("ref").and_then(|v| v.as_str()).map_or(false, |s| !s.is_empty())
+                    op.get("ref")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|s| !s.is_empty())
                         && op.get("name").and_then(|v| v.as_str()).is_some()
                 }
                 "favourite" | "hide" => {
-                    op.get("ref").and_then(|v| v.as_str()).map_or(false, |s| !s.is_empty())
+                    op.get("ref")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|s| !s.is_empty())
                         && op.get("on").and_then(|v| v.as_bool()).is_some()
                 }
                 "lock" => {
-                    let valid = op.get("ref").and_then(|v| v.as_str()).map_or(false, |s| !s.is_empty())
+                    let valid = op
+                        .get("ref")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|s| !s.is_empty())
                         && op.get("on").and_then(|v| v.as_bool()).is_some();
                     if valid {
                         needs_pin = true;
@@ -222,30 +398,48 @@ pub fn parse_change_list(n: u32, list: &Value) -> ParsedEditBatch {
                 }
                 "move" => {
                     let to = op.get("to").and_then(|v| v.as_str()).unwrap_or("");
-                    op.get("ref").and_then(|v| v.as_str()).map_or(false, |s| !s.is_empty())
-                        && matches!(to, "up" | "down" | "top" | "bottom")
+                    op.get("ref")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|s| !s.is_empty())
+                        && matches!(to, "up" | "down" | "top")
                 }
-                "favouriteOrder" => op.get("refs").and_then(|v| v.as_array()).is_some(),
+                "favouriteOrder" => op
+                    .get("refs")
+                    .and_then(|v| v.as_array())
+                    .is_some_and(|refs| refs.iter().all(|r| r.as_str().is_some())),
                 "groups" => {
-                    op.get("source").and_then(|v| v.as_str()).map_or(false, |s| !s.is_empty())
-                        && op.get("shown").and_then(|v| v.as_array()).is_some()
+                    op.get("source")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|s| !s.is_empty())
+                        && op.get("shown").and_then(|v| v.as_array()).is_some_and(|shown| {
+                            shown.iter().all(|item| {
+                                item.get("name").and_then(|v| v.as_str()).is_some()
+                                    && item
+                                        .get("id")
+                                        .map_or(true, |v| v.as_str().is_some())
+                            })
+                        })
                 }
                 "nameCleanup" => {
-                    op.get("countryPrefixes").and_then(|v| v.as_bool()).is_some()
-                        && op.get("prefixes").and_then(|v| v.as_array()).is_some()
+                    op.get("countryPrefixes")
+                        .and_then(|v| v.as_bool())
+                        .is_some()
+                        && op
+                            .get("prefixes")
+                            .and_then(|v| v.as_array())
+                            .is_some_and(|prefixes| prefixes.iter().all(|p| p.as_str().is_some()))
                 }
                 "addSource" => {
                     let st = op.get("type").and_then(|v| v.as_str()).unwrap_or("");
                     let valid = if st == "M3U" {
-                        let u = op.get("url").and_then(|v| v.as_str()).unwrap_or("");
-                        u.starts_with("http://") || u.starts_with("https://")
+                        op.get("url")
+                            .and_then(|v| v.as_str())
+                            .is_some_and(is_valid_http_url)
                     } else if st == "XTREAM" {
                         let srv = op.get("server").and_then(|v| v.as_str()).unwrap_or("");
                         let usr = op.get("username").and_then(|v| v.as_str()).unwrap_or("");
                         let pwd = op.get("password").and_then(|v| v.as_str()).unwrap_or("");
-                        (srv.starts_with("http://") || srv.starts_with("https://"))
-                            && !usr.is_empty()
-                            && !pwd.is_empty()
+                        is_valid_http_url(srv) && !usr.is_empty() && !pwd.is_empty()
                     } else {
                         false
                     };
@@ -255,7 +449,10 @@ pub fn parse_change_list(n: u32, list: &Value) -> ParsedEditBatch {
                     valid
                 }
                 "sourceOn" => {
-                    let valid = op.get("key").and_then(|v| v.as_str()).map_or(false, |s| !s.is_empty())
+                    let valid = op
+                        .get("key")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|s| !s.is_empty())
                         && op.get("on").and_then(|v| v.as_bool()).is_some();
                     if valid {
                         needs_pin = true;
@@ -263,34 +460,53 @@ pub fn parse_change_list(n: u32, list: &Value) -> ParsedEditBatch {
                     valid
                 }
                 "removeSource" => {
-                    let valid = op.get("key").and_then(|v| v.as_str()).map_or(false, |s| !s.is_empty());
+                    let valid = op
+                        .get("key")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|s| !s.is_empty());
                     if valid {
                         needs_pin = true;
                     }
                     valid
                 }
                 "guideAddress" => {
-                    let u = op.get("url").and_then(|v| v.as_str()).unwrap_or("");
-                    let valid = op.get("key").and_then(|v| v.as_str()).map_or(false, |s| !s.is_empty())
-                        && (u.is_empty() || u.starts_with("http://") || u.starts_with("https://"));
+                    let valid = op
+                        .get("key")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|s| !s.is_empty())
+                        && op
+                            .get("url")
+                            .and_then(|v| v.as_str())
+                            .is_some_and(|u| u.is_empty() || is_valid_http_url(u));
                     if valid {
                         needs_pin = true;
                     }
                     valid
                 }
                 "guideTime" => {
-                    let mins = op.get("minutes").and_then(|v| v.as_i64()).unwrap_or(9999);
-                    let valid = op.get("key").and_then(|v| v.as_str()).map_or(false, |s| !s.is_empty())
-                        && (-720..=720).contains(&mins);
+                    let valid = op
+                        .get("key")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|s| !s.is_empty())
+                        && op
+                            .get("minutes")
+                            .and_then(|v| v.as_i64())
+                            .is_some_and(|mins| (-1440..=1440).contains(&mins));
                     if valid {
                         needs_pin = true;
                     }
                     valid
                 }
                 "headers" => {
-                    let valid = op.get("key").and_then(|v| v.as_str()).map_or(false, |s| !s.is_empty())
+                    let valid = op
+                        .get("key")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|s| !s.is_empty())
                         && op.get("userAgent").and_then(|v| v.as_str()).is_some()
-                        && op.get("referrer").and_then(|v| v.as_str()).is_some();
+                        && matches!(
+                            op.get("referrer"),
+                            Some(Value::String(_)) | Some(Value::Null)
+                        );
                     if valid {
                         needs_pin = true;
                     }
@@ -318,20 +534,20 @@ pub fn summarize_ops(ops: &[Value]) -> String {
     if ops.is_empty() {
         return "No changes".into();
     }
+    let mut rename = 0usize;
     let mut fav_add = 0usize;
     let mut fav_rem = 0usize;
+    let mut fav_order = false;
+    let mut mv = 0usize;
     let mut hide = 0usize;
     let mut show = 0usize;
     let mut lock = 0usize;
     let mut unlock = 0usize;
-    let mut rename = 0usize;
-    let mut mv = 0usize;
-    let mut fav_order = false;
     let mut groups = false;
     let mut cleanup = false;
     let mut add_src = 0usize;
+    let mut src_on = 0usize;
     let mut rem_src = 0usize;
-    let mut src_on = false;
     let mut guide_addr = false;
     let mut guide_time = false;
     let mut headers = false;
@@ -346,6 +562,8 @@ pub fn summarize_ops(ops: &[Value]) -> String {
                     fav_rem += 1;
                 }
             }
+            "favouriteOrder" => fav_order = true,
+            "move" => mv += 1,
             "hide" => {
                 if op.get("on").and_then(|v| v.as_bool()) == Some(true) {
                     hide += 1;
@@ -360,13 +578,11 @@ pub fn summarize_ops(ops: &[Value]) -> String {
                     unlock += 1;
                 }
             }
-            "move" => mv += 1,
-            "favouriteOrder" => fav_order = true,
             "groups" => groups = true,
             "nameCleanup" => cleanup = true,
             "addSource" => add_src += 1,
+            "sourceOn" => src_on += 1,
             "removeSource" => rem_src += 1,
-            "sourceOn" => src_on = true,
             "guideAddress" => guide_addr = true,
             "guideTime" => guide_time = true,
             "headers" => headers = true,
@@ -374,30 +590,81 @@ pub fn summarize_ops(ops: &[Value]) -> String {
         }
     }
 
-    let ch = |n: usize| if n == 1 { "1 channel".into() } else { format!("{n} channels") };
+    let ch = |n: usize| {
+        if n == 1 {
+            "1 channel".to_string()
+        } else {
+            format!("{n} channels")
+        }
+    };
     let mut parts = Vec::new();
-    if fav_order { parts.push("reorder Favourites".into()); }
-    if mv > 0 { parts.push(format!("move {}", ch(mv))); }
-    if rename > 0 { parts.push(format!("rename {}", ch(rename))); }
-    if fav_add > 0 { parts.push(format!("add {} to Favourites", ch(fav_add))); }
-    if fav_rem > 0 { parts.push(format!("remove {} from Favourites", ch(fav_rem))); }
-    if hide > 0 { parts.push(format!("hide {}", ch(hide))); }
-    if show > 0 { parts.push(format!("show {} again", ch(show))); }
-    if lock > 0 { parts.push(format!("lock {}", ch(lock))); }
-    if unlock > 0 { parts.push(format!("unlock {}", ch(unlock))); }
-    if groups { parts.push("change the groups shown".into()); }
-    if cleanup { parts.push("change the name clean-up".into()); }
-    if src_on { parts.push("switch a source on or off".into()); }
+    if rename > 0 {
+        parts.push(format!("rename {}", ch(rename)));
+    }
+    if fav_add > 0 {
+        parts.push(format!("add {} to Favourites", ch(fav_add)));
+    }
+    if fav_rem > 0 {
+        parts.push(format!("remove {} from Favourites", ch(fav_rem)));
+    }
+    if fav_order {
+        parts.push("reorder Favourites".into());
+    }
+    if mv > 0 {
+        parts.push(format!("move {}", ch(mv)));
+    }
+    if hide > 0 {
+        parts.push(format!("hide {}", ch(hide)));
+    }
+    if show > 0 {
+        parts.push(format!("show {} again", ch(show)));
+    }
+    if lock > 0 {
+        parts.push(format!("lock {}", ch(lock)));
+    }
+    if unlock > 0 {
+        parts.push(format!("unlock {}", ch(unlock)));
+    }
+    if groups {
+        parts.push("change the groups shown".into());
+    }
+    if cleanup {
+        parts.push("change the name clean-up".into());
+    }
     if add_src > 0 {
-        parts.push(if add_src == 1 { "add a source".into() } else { format!("add {add_src} sources") });
+        parts.push(if add_src == 1 {
+            "add a source".into()
+        } else {
+            format!("add {add_src} sources")
+        });
+    }
+    if src_on > 0 {
+        parts.push(if src_on == 1 {
+            "switch a source on or off".into()
+        } else {
+            format!("switch {src_on} sources on or off")
+        });
     }
     if rem_src > 0 {
-        parts.push(if rem_src == 1 { "remove 1 source".into() } else { format!("remove {rem_src} sources") });
+        parts.push(if rem_src == 1 {
+            "remove a source".into()
+        } else {
+            format!("remove {rem_src} sources")
+        });
     }
-    if guide_addr { parts.push("change a guide address".into()); }
-    if guide_time { parts.push("change the guide time".into()); }
-    if headers { parts.push("change User-Agent / Referrer".into()); }
+    if guide_addr {
+        parts.push("change a guide address".into());
+    }
+    if guide_time {
+        parts.push("change the guide time".into());
+    }
+    if headers {
+        parts.push("change User-Agent / Referrer".into());
+    }
 
+    if parts.is_empty() {
+        return "No changes".into();
+    }
     let mut joined = parts.join(", ");
     if let Some(first) = joined.get_mut(0..1) {
         first.make_ascii_uppercase();
@@ -408,43 +675,299 @@ pub fn summarize_ops(ops: &[Value]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::db::sqlite::{ChannelInsert, GroupInsert};
+    use crate::models::SourceSummary;
+    use crate::relay::crypto::normalize_edit_code;
+
+    fn specs_dir() -> std::path::PathBuf {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("EchoStreamTV")
+            .join("specs")
+    }
 
     #[test]
     fn remote_edit_ops_spec_cases() {
-        let p1 = parse_change_list(
+        let spec_path = specs_dir().join("remote_edit_ops.json");
+        let spec_raw = std::fs::read_to_string(&spec_path)
+            .unwrap_or_else(|e| panic!("read {}: {e}", spec_path.display()));
+        let spec: Value = serde_json::from_str(&spec_raw).expect("parse remote_edit_ops.json");
+
+        let summary_cases = spec["summaryCases"].as_array().expect("summaryCases");
+        assert!(!summary_cases.is_empty());
+        for (idx, case) in summary_cases.iter().enumerate() {
+            let ops = case["ops"].as_array().expect("ops array");
+            let expected = case["expected"].as_str().expect("expected string");
+            assert_eq!(summarize_ops(ops), expected, "summaryCase #{idx}");
+        }
+
+        let parse_cases = spec["parseCases"].as_array().expect("parseCases");
+        assert!(!parse_cases.is_empty());
+        for (idx, case) in parse_cases.iter().enumerate() {
+            let parsed = parse_change_list((idx + 1) as u32, &case["list"]);
+            let expected_base = case["base"].as_u64().expect("base") as u32;
+            let expected_valid = case["valid"].as_u64().expect("valid") as usize;
+            let expected_pin = case["needsPin"].as_bool().expect("needsPin");
+            assert_eq!(parsed.base, expected_base, "parseCase #{idx} base");
+            assert_eq!(parsed.valid_ops.len(), expected_valid, "parseCase #{idx} valid");
+            assert_eq!(parsed.needs_pin, expected_pin, "parseCase #{idx} needsPin");
+        }
+    }
+
+    #[test]
+    fn remote_edit_edge_validation_cases() {
+        let batch = parse_change_list(
             1,
             &serde_json::json!({
                 "base": 1,
                 "ops": [
-                    { "op": "teleport", "ref": "x:h|s:1" },
-                    { "op": "rename", "name": "no ref" },
-                    { "op": "hide", "ref": "x:h|s:1" }
+                    { "op": "move", "ref": "x:h|s:1", "to": "bottom" },
+                    { "op": "favouriteOrder", "refs": [123] },
+                    { "op": "groups", "source": "x:h", "shown": [{ "id": "1" }] },
+                    { "op": "nameCleanup", "countryPrefixes": true, "prefixes": [42] },
+                    { "op": "addSource", "type": "M3U", "name": "NoHost", "url": "http:///a.m3u" },
+                    { "op": "addSource", "type": "M3U", "name": "Upper", "url": "HTTPS://lists.example/a.m3u" },
+                    { "op": "guideTime", "key": "x:h", "minutes": -1440 },
+                    { "op": "guideTime", "key": "x:h", "minutes": 1440 },
+                    { "op": "headers", "key": "x:h", "userAgent": "VLC", "referrer": null }
                 ]
             }),
         );
-        assert_eq!(p1.valid_ops.len(), 0);
-        assert!(!p1.needs_pin);
+        assert_eq!(batch.valid_ops.len(), 4);
+        assert!(batch.needs_pin);
+    }
 
-        let p2 = parse_change_list(
-            2,
-            &serde_json::json!({
-                "base": 2,
-                "ops": [{ "op": "lock", "ref": "x:h|s:1", "on": true }]
-            }),
-        );
-        assert_eq!(p2.valid_ops.len(), 1);
-        assert!(p2.needs_pin);
+    #[test]
+    fn edit_session_spec_vectors() {
+        let spec_path = specs_dir().join("edit_session.json");
+        let spec_raw = std::fs::read_to_string(&spec_path)
+            .unwrap_or_else(|e| panic!("read {}: {e}", spec_path.display()));
+        let spec: Value = serde_json::from_str(&spec_raw).expect("parse edit_session.json");
 
-        let p3 = parse_change_list(
-            3,
-            &serde_json::json!({
-                "base": 5,
-                "ops": [
-                    { "op": "addSource", "type": "M3U", "name": "Bad", "url": "ftp://lists.example/a.m3u" },
-                    { "op": "guideTime", "key": "x:h", "minutes": 2000 }
-                ]
-            }),
-        );
-        assert_eq!(p3.valid_ops.len(), 0);
+        for case in spec["deriveCases"].as_array().expect("deriveCases") {
+            let code = case["code"].as_str().unwrap();
+            let (sid, key) = derive_edit_session(code);
+            assert_eq!(sid, case["sessionId"].as_str().unwrap());
+            assert_eq!(key, case["key"].as_str().unwrap());
+        }
+
+        for case in spec["typedCases"].as_array().expect("typedCases") {
+            let typed = case["typed"].as_str().unwrap();
+            let expected = case["code"].as_str().unwrap();
+            assert_eq!(normalize_edit_code(typed), expected);
+        }
+
+        for case in spec["sealedCases"].as_array().expect("sealedCases") {
+            let code = case["code"].as_str().unwrap();
+            let (sid, key) = derive_edit_session(code);
+            let blob = SealedBlob {
+                iv: case["blob"]["iv"].as_str().unwrap().to_string(),
+                ciphertext: case["blob"]["ciphertext"].as_str().unwrap().to_string(),
+            };
+            let env: Value = decrypt_v1(&key, &sid, &blob).expect("decrypt sealedCase");
+            assert_eq!(env["kind"], case["kind"]);
+            assert_eq!(env["data"], case["data"]);
+        }
+    }
+
+    #[test]
+    fn split_snapshot_pieces_chunks_and_preserves_iv() {
+        let iv = "AbCdEfGhIjKlMnOp".to_string();
+        let blob = SealedBlob {
+            iv: iv.clone(),
+            ciphertext: "A".repeat(125_000),
+        };
+        let pieces = split_snapshot_pieces(&blob).expect("split 125k");
+        assert_eq!(pieces.len(), 3);
+        assert_eq!(pieces[0].0, 0);
+        assert_eq!(pieces[0].1, 3);
+        assert_eq!(pieces[0].2, iv);
+        assert_eq!(pieces[0].3.len(), 60_000);
+        assert_eq!(pieces[1].0, 1);
+        assert_eq!(pieces[1].1, 3);
+        assert_eq!(pieces[1].2, iv);
+        assert_eq!(pieces[1].3.len(), 60_000);
+        assert_eq!(pieces[2].0, 2);
+        assert_eq!(pieces[2].1, 3);
+        assert_eq!(pieces[2].2, iv);
+        assert_eq!(pieces[2].3.len(), 5_000);
+
+        let too_big = SealedBlob {
+            iv,
+            ciphertext: "A".repeat(EDIT_PIECE_CHARS * EDIT_MAX_PIECES + 1),
+        };
+        assert!(split_snapshot_pieces(&too_big).is_err());
+    }
+
+    #[test]
+    fn build_edit_snapshot_schema_and_zero_credentials() {
+        let db = Database::open_in_memory().expect("in-memory db");
+        let xtream_src = SourceSummary {
+            id: "x:xtream.example.com:8080".into(),
+            name: "Main Xtream".into(),
+            source_type: SourceType::Xtream,
+            display_host: "xtream.example.com:8080".into(),
+            slot: 0,
+            is_active: true,
+            is_primary: true,
+            epg_offset_minutes: -60,
+            user_agent: String::new(),
+            referrer: String::new(),
+            last_sync_ms: 0,
+            expiry_epoch: None,
+            max_connections: None,
+            server_offset_sec: 0,
+            has_epg_url: false,
+            channel_count: 0,
+            vod_count: 0,
+        };
+        let m3u_src = SourceSummary {
+            id: "m:m3u.example.com".into(),
+            name: "Backup M3U".into(),
+            source_type: SourceType::M3u,
+            display_host: "m3u.example.com".into(),
+            slot: 1,
+            is_active: false,
+            is_primary: false,
+            epg_offset_minutes: 0,
+            user_agent: String::new(),
+            referrer: String::new(),
+            last_sync_ms: 0,
+            expiry_epoch: None,
+            max_connections: None,
+            server_offset_sec: 0,
+            has_epg_url: true,
+            channel_count: 0,
+            vod_count: 0,
+        };
+        db.upsert_source(&xtream_src).unwrap();
+        db.upsert_source(&m3u_src).unwrap();
+
+        db.replace_catalog(
+            &xtream_src.id,
+            &[
+                GroupInsert {
+                    id: "g1".into(),
+                    source_id: xtream_src.id.clone(),
+                    raw_id: "10".into(),
+                    name: "News".into(),
+                    order_index: 0,
+                },
+                GroupInsert {
+                    id: "g2".into(),
+                    source_id: xtream_src.id.clone(),
+                    raw_id: "20".into(),
+                    name: "Hidden Group".into(),
+                    order_index: 1,
+                },
+            ],
+            &[
+                ChannelInsert {
+                    id: "c1".into(),
+                    source_id: xtream_src.id.clone(),
+                    group_id: "g1".into(),
+                    group_title: "News".into(),
+                    provider_name: "CNN".into(),
+                    stream_id: "101".into(),
+                    raw_m3u_url: Some("http://secret-user:secret-pass@xtream.example.com:8080/live/101.ts".into()),
+                    logo_url: String::new(),
+                    tvg_id: "cnn".into(),
+                    tvg_name: "CNN".into(),
+                    channel_number: 1,
+                    user_agent: String::new(),
+                    http_referrer: String::new(),
+                    catchup_type: String::new(),
+                    catchup_days: 0,
+                    catchup_source: String::new(),
+                    tvg_shift_minutes: 0,
+                },
+                ChannelInsert {
+                    id: "c2".into(),
+                    source_id: xtream_src.id.clone(),
+                    group_id: "g2".into(),
+                    group_title: "Hidden Group".into(),
+                    provider_name: "Fav In Hidden".into(),
+                    stream_id: "102".into(),
+                    raw_m3u_url: None,
+                    logo_url: String::new(),
+                    tvg_id: String::new(),
+                    tvg_name: String::new(),
+                    channel_number: 2,
+                    user_agent: String::new(),
+                    http_referrer: String::new(),
+                    catchup_type: String::new(),
+                    catchup_days: 0,
+                    catchup_source: String::new(),
+                    tvg_shift_minutes: 0,
+                },
+                ChannelInsert {
+                    id: "c3".into(),
+                    source_id: xtream_src.id.clone(),
+                    group_id: "g2".into(),
+                    group_title: "Hidden Group".into(),
+                    provider_name: "Unfav In Hidden".into(),
+                    stream_id: "103".into(),
+                    raw_m3u_url: None,
+                    logo_url: String::new(),
+                    tvg_id: String::new(),
+                    tvg_name: String::new(),
+                    channel_number: 3,
+                    user_agent: String::new(),
+                    http_referrer: String::new(),
+                    catchup_type: String::new(),
+                    catchup_days: 0,
+                    catchup_source: String::new(),
+                    tvg_shift_minutes: 0,
+                },
+            ],
+            0,
+        )
+        .unwrap();
+
+        db.set_group_hidden("g2", true).unwrap();
+        db.upsert_channel_edit(&crate::models::ChannelEditInput {
+            channel_ref: "x:xtream.example.com:8080|s:102".into(),
+            is_favorite: Some(true),
+            favorite_order: None,
+            is_hidden: None,
+            custom_name: None,
+            group_order: None,
+            is_locked: None,
+        })
+        .unwrap();
+
+        let mut custom_epg = HashSet::new();
+        custom_epg.insert(xtream_src.id.clone());
+
+        let snap = build_edit_snapshot(&db, &custom_epg).expect("build snapshot");
+        assert_eq!(snap["from"], "windows");
+        assert_eq!(snap["can"].as_array().unwrap().len(), 12);
+        assert_eq!(snap["sources"].as_array().unwrap().len(), 2);
+        assert_eq!(snap["sources"][0]["main"], false);
+        assert_eq!(snap["sources"][0]["hasGuideAddress"], true);
+        assert_eq!(snap["sources"][1]["type"], "M3U");
+        assert_eq!(snap["sources"][1]["on"], false);
+        assert_eq!(snap["sources"][1]["hasGuideAddress"], true);
+
+        let groups = snap["groups"].as_array().unwrap();
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0]["shown"], true);
+        assert_eq!(groups[0]["id"], "10");
+        assert_eq!(groups[0]["channels"].as_array().unwrap().len(), 1);
+        assert_eq!(groups[1]["shown"], false);
+        // Hidden group includes ONLY favourited channels
+        let hidden_chs = groups[1]["channels"].as_array().unwrap();
+        assert_eq!(hidden_chs.len(), 1);
+        assert_eq!(hidden_chs[0]["provider"], "Fav In Hidden");
+
+        let favs = snap["favourites"].as_array().unwrap();
+        assert_eq!(favs.len(), 1);
+        assert_eq!(favs[0], "x:xtream.example.com:8080|s:102");
+
+        let serialized = serde_json::to_string(&snap).unwrap();
+        assert!(!serialized.contains("secret-user"));
+        assert!(!serialized.contains("secret-pass"));
+        assert!(!serialized.contains("/live/101.ts"));
     }
 }

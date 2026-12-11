@@ -17,6 +17,7 @@ export interface SourceSummary {
   serverOffsetSec: number;
   hasEpgUrl: boolean;
   channelCount: number;
+  vodCount: number;
 }
 
 export interface ChannelGroup {
@@ -24,6 +25,7 @@ export interface ChannelGroup {
   sourceId: string;
   rawId: string;
   name: string;
+  displayName?: string;
   orderIndex: number;
   isHidden: boolean;
   channelCount: number;
@@ -94,6 +96,17 @@ export interface PlaybackSettings {
   singleConnectionRelease: boolean;
   audioDelayMs: number;
   pauseOnMinimize: boolean;
+  bufferSizeMb: number;
+  bufferPreset: "FAST" | "BALANCED" | "STEADY";
+  networkTimeoutSec: number;
+  autoReconnect: boolean;
+  aspectMode: string;
+  preferredAudioLang: string;
+  preferredSubLang: string;
+  subtitlesDefaultOn: boolean;
+  subFont: string;
+  subFontSize: number;
+  subColor: string;
 }
 
 export interface DisplaySettings {
@@ -102,6 +115,30 @@ export interface DisplaySettings {
   safeZoneOverlay: boolean;
   hudTimeoutSec: number;
   autoRefreshHours: number;
+  globalEpgOffsetMinutes: number;
+  parentalLockSettings: boolean;
+  parentalLockVod: boolean;
+  inactivityTimeoutMin: number;
+}
+
+export interface CatalogStats {
+  sourceCount: number;
+  groupCount: number;
+  channelCount: number;
+  hiddenChannelCount: number;
+  vodMovieCount: number;
+  vodSeriesCount: number;
+  epgProgramCount: number;
+  dataDir: string;
+}
+
+export interface UiPreferences {
+  activeGroupPreset: string | null;
+  liveSortMode: LiveSortMode;
+  vodSortMode: VodSortMode;
+  vodLang: string;
+  vodSourceId: string;
+  selectedGroupId: string;
 }
 
 export interface SettingsBundle {
@@ -111,6 +148,8 @@ export interface SettingsBundle {
   keybindings: Record<string, string> | null;
   lastChannelId: string | null;
   prevChannelId: string | null;
+  activeGroupPreset: string | null;
+  uiPrefs: Partial<UiPreferences> | null;
 }
 
 export interface ConnectionTestResult {
@@ -133,7 +172,7 @@ export interface TrackInfo {
 }
 
 export interface PlayerTelemetry {
-  state: "idle" | "loading" | "slot-wait" | "playing" | "paused" | "reconnecting" | "error";
+  state: "idle" | "loading" | "slot-wait" | "playing" | "paused" | "ended" | "reconnecting" | "error";
   channelId: string | null;
   title: string;
   paused: boolean;
@@ -150,7 +189,25 @@ export interface PlayerTelemetry {
   audioChannels: string;
   formatLabel: string;
   errorMessage: string;
+  problemKind: string;
+  problemHint: string;
+  problemHintShort: string;
+  streamInfoLines: string[];
+  videoBitrate: number;
+  bandwidth: number;
+  droppedFrames: number;
+  voConfigured: boolean;
+  activeVo: string;
   tracks: TrackInfo[];
+  isCatchup: boolean;
+  catchupChannelId: string | null;
+  catchupStartMs: number;
+  catchupStopMs: number;
+  catchupOffsetSec: number;
+  timeshiftActive: boolean;
+  timeshiftBufferedSec: number;
+  timeshiftBehindLiveSec: number;
+  isRecordingChannel: boolean;
 }
 
 export interface VideoRect {
@@ -174,6 +231,8 @@ export interface VodTitle {
   ext: string;
   plot: string;
   isSeries: boolean;
+  categoryId?: string;
+  added?: string;
 }
 
 export interface VodMovieDetail {
@@ -181,6 +240,7 @@ export interface VodMovieDetail {
   name: string;
   plot: string;
   duration: string;
+  durationSecs: number;
   genre: string;
   cast: string;
   director: string;
@@ -190,6 +250,12 @@ export interface VodMovieDetail {
   ext: string;
   picture: string;
   sound: string;
+  audioLanguage: string;
+  audioLanguages: string[];
+  subtitles: string[];
+  country: string;
+  backdrop: string;
+  releaseDate: string;
 }
 
 export interface VodEpisode {
@@ -198,7 +264,9 @@ export interface VodEpisode {
   ext: string;
   plot: string;
   duration: string;
+  durationSecs: number;
   num: number;
+  season: number;
   image: string;
 }
 
@@ -217,14 +285,27 @@ export interface VodSeriesDetail {
   year: string;
   rating: string;
   poster: string;
+  backdrop: string;
+  episodeRunTime: number;
+  releaseDate: string;
   seasons: VodSeason[];
 }
 
 export interface VodResumeEntry {
   itemKey: string;
   sourceId: string;
+  kind: string;
+  streamId: string;
+  ext: string;
+  title: string;
+  subtitle: string;
+  posterUrl: string;
   positionSec: number;
   durationSec: number;
+  finished: boolean;
+  seriesId: string;
+  season: number;
+  episode: number;
   updatedAtMs: number;
 }
 
@@ -268,6 +349,7 @@ export interface EditSessionInfo {
   baseUrl: string;
   editUrl: string;
   qrSvg: string;
+  rev: number;
 }
 
 export interface ParsedEditBatch {
@@ -291,4 +373,121 @@ export interface PinVerifyResult {
   lockedOut: boolean;
   remainingLockoutSec: number;
   remainingTries: number;
+}
+
+export interface VodLanguageCount {
+  code: string;
+  label: string;
+  count: number;
+}
+
+export interface VodTitlePage {
+  items: VodTitle[];
+  total: number;
+}
+
+export interface ChannelSearchHit {
+  channel: ChannelItem;
+  hiddenBadge: string | null;
+  rank: number;
+}
+
+export interface GroupSearchHit {
+  group: ChannelGroup;
+  rank: number;
+}
+
+export interface VodSearchHit {
+  sourceId: string;
+  item: VodTitle;
+  categoryName: string;
+  rank: number;
+}
+
+export interface EpgSearchHit {
+  program: EpgProgram;
+  channelId: string;
+  channelName: string;
+  channelLogo: string;
+  catchupDays: number;
+  whenKind: "now" | "later" | "past";
+  timeLabel: string;
+}
+
+export interface UnifiedSearchResults {
+  query: string;
+  elapsedMs: number;
+  channels: ChannelSearchHit[];
+  groups: GroupSearchHit[];
+  movies: VodSearchHit[];
+  series: VodSearchHit[];
+  programs: EpgSearchHit[];
+}
+
+export type LiveSortMode = "custom" | "az" | "za" | "num";
+
+export type VodSortMode =
+  | "provider"
+  | "az"
+  | "za"
+  | "year_desc"
+  | "year_asc"
+  | "rating_desc"
+  | "recent";
+
+export type MultiViewSlotStatus =
+  | "EMPTY"
+  | "TUNING"
+  | "PLAYING"
+  | "RECONNECTING"
+  | "REFUSED"
+  | "NO_DECODER"
+  | "FAILED"
+  | "LOCKED";
+
+export interface MultiViewSlotStatusInfo {
+  index: number;
+  channelId: string | null;
+  status: MultiViewSlotStatus;
+  label: string;
+  isProblem: boolean;
+}
+
+export interface MultiViewPersistedState {
+  layout: string;
+  channelIds: (string | null)[];
+  audioTile: number;
+}
+
+export interface RecordingItem {
+  id: string;
+  channelId: string;
+  sourceId: string;
+  channelName: string;
+  title: string;
+  startUtcMs: number;
+  stopUtcMs: number;
+  state: string;
+  filePath: string;
+  bytesWritten: number;
+  note: string;
+  positionMs: number;
+  streamUrl: string;
+  userAgent: string;
+  referrer: string;
+}
+
+export interface AudioDeviceInfo {
+  name: string;
+  description: string;
+}
+
+export interface ScheduleRecordingInput {
+  channelId: string;
+  title: string;
+  startUtcMs: number;
+  stopUtcMs: number;
+  prePadSec?: number;
+  postPadSec?: number;
+  repeatRule?: string;
 }

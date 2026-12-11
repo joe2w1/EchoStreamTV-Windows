@@ -4,10 +4,12 @@ pub mod error;
 pub mod models;
 pub mod parsers;
 pub mod player;
+pub mod recording;
 pub mod relay;
 pub mod security;
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use reqwest::Client;
@@ -17,6 +19,7 @@ use crate::commands::AppState;
 use crate::db::app_data_dir;
 use crate::db::sqlite::Database;
 use crate::player::manager::PlayerManager;
+use crate::security::vault::ZeroizingSourceCredentials;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -30,7 +33,8 @@ pub fn run() {
             let db_path = app_data_dir()?.join("echostream.db");
             let db = Arc::new(Database::open(&db_path)?);
             let http = Client::builder()
-                .timeout(Duration::from_secs(20))
+                .connect_timeout(Duration::from_secs(15))
+                .read_timeout(Duration::from_secs(90))
                 .user_agent("EchoStreamTV/1.7.0")
                 .build()?;
 
@@ -52,34 +56,170 @@ pub fn run() {
                 .map(|h| h.0 as isize)
                 .unwrap_or(0);
 
-            let player = PlayerManager::new(app.handle().clone(), Arc::clone(&db), hwnd);
+            let live_share = crate::recording::live_share::LiveShare::new();
+            let dvr = crate::recording::DvrManager::new(
+                Arc::clone(&db),
+                app_data_dir()?.join("recordings"),
+                Arc::clone(&live_share),
+            );
+            dvr.spawn_scheduler();
+
+            let player = PlayerManager::new(
+                app.handle().clone(),
+                Arc::clone(&db),
+                http.clone(),
+                hwnd,
+                Arc::clone(&live_share),
+            );
+
+            let initial_playback = db.get_playback_settings().unwrap_or_default();
+            let playback_settings = Arc::new(RwLock::new(initial_playback));
+            let creds_cache = Arc::new(RwLock::new(HashMap::<String, ZeroizingSourceCredentials>::new()));
+            let epg_fallback_cache = Arc::new(RwLock::new(HashMap::new()));
 
             app.manage(AppState {
-                db,
-                http,
+                db: Arc::clone(&db),
+                http: http.clone(),
                 player: Arc::clone(&player),
+                live_share,
+                dvr,
+                epg_fallback_cache,
                 installer_setup_mode,
+                playback_settings: Arc::clone(&playback_settings),
+                creds_cache: Arc::clone(&creds_cache),
             });
 
             let player_for_events = Arc::clone(&player);
-            let db_for_events = Arc::clone(&app.state::<AppState>().db);
+            let db_for_events = Arc::clone(&db);
+            let playback_for_events = Arc::clone(&playback_settings);
             let win_for_events = window.clone();
             window.on_window_event(move |ev| match ev {
                 WindowEvent::Resized(_) => {
+                    player_for_events.set_fullscreen(win_for_events.is_fullscreen().unwrap_or(false));
                     player_for_events.sync_video_bounds();
                     if win_for_events.is_minimized().unwrap_or(false) {
-                        if let Ok(settings) = db_for_events.get_playback_settings() {
-                            if settings.pause_on_minimize {
-                                player_for_events.stop_primary();
-                            }
+                        player_for_events.stop_multiview();
+                        if playback_for_events.read().unwrap().pause_on_minimize {
+                            player_for_events.stop_primary();
                         }
                     }
                 }
+                WindowEvent::Moved(_) => {
+                    player_for_events.set_fullscreen(win_for_events.is_fullscreen().unwrap_or(false));
+                    player_for_events.sync_video_bounds();
+                }
+                WindowEvent::CloseRequested { .. } => {
+                    player_for_events.shutdown();
+                    let _ = db_for_events.checkpoint_wal();
+                }
                 WindowEvent::Destroyed => {
                     player_for_events.shutdown();
+                    let _ = db_for_events.checkpoint_wal();
                 }
                 _ => {}
             });
+
+            if !installer_setup_mode {
+                let db_for_warm = Arc::clone(&db);
+                let http_for_warm = http;
+                let player_for_warm = Arc::clone(&player);
+                let creds_cache_for_warm = Arc::clone(&creds_cache);
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(Duration::from_secs(20)).await;
+                    let sources = match tokio::task::spawn_blocking({
+                        let db = Arc::clone(&db_for_warm);
+                        move || db.list_sources()
+                    })
+                    .await
+                    {
+                        Ok(Ok(s)) => s,
+                        _ => return,
+                    };
+
+                    let now_ms = chrono::Utc::now().timestamp_millis();
+                    const VOD_CACHE_TTL_MS: i64 = 86_400_000;
+
+                    for src in sources {
+                        if !src.is_active || src.source_type != crate::models::SourceType::Xtream {
+                            continue;
+                        }
+                        let creds = {
+                            let cached = creds_cache_for_warm
+                                .read()
+                                .unwrap()
+                                .get(&src.id)
+                                .map(|z| z.clone_inner());
+                            if let Some(c) = cached {
+                                Some(c)
+                            } else {
+                                let sid = src.id.clone();
+                                let loaded = tokio::task::spawn_blocking(move || {
+                                    crate::security::vault::load_source_credentials(&sid)
+                                })
+                                .await
+                                .ok()
+                                .and_then(|r| r.ok())
+                                .flatten();
+                                if let Some(ref c) = loaded {
+                                    creds_cache_for_warm.write().unwrap().insert(
+                                        src.id.clone(),
+                                        ZeroizingSourceCredentials::new(c.clone()),
+                                    );
+                                }
+                                loaded
+                            }
+                        };
+                        let Some(crate::models::SourceCredentials::Xtream(xc)) = creds else {
+                            continue;
+                        };
+
+                        for is_series in [false, true] {
+                            let synced_at = tokio::task::spawn_blocking({
+                                let db = Arc::clone(&db_for_warm);
+                                let sid = src.id.clone();
+                                move || db.get_xtream_vod_cache_synced_at(&sid, is_series)
+                            })
+                            .await
+                            .ok()
+                            .and_then(|r| r.ok())
+                            .flatten();
+
+                            let is_stale = match synced_at {
+                                Some(ts) => now_ms - ts >= VOD_CACHE_TTL_MS,
+                                None => true,
+                            };
+                            if is_stale {
+                                let label = if is_series { "Series" } else { "Movies" };
+                                match crate::parsers::xtream::sync_xtream_vod_cache(
+                                    &http_for_warm,
+                                    Arc::clone(&db_for_warm),
+                                    &src.id,
+                                    &xc,
+                                    &src.user_agent,
+                                    &src.referrer,
+                                    is_series,
+                                    now_ms,
+                                )
+                                .await
+                                {
+                                    Ok((cats, titles)) => {
+                                        player_for_warm.push_log(&format!(
+                                            "Background VOD {} warm for '{}': {} categories, {} titles",
+                                            label, src.name, cats, titles
+                                        ));
+                                    }
+                                    Err(e) => {
+                                        player_for_warm.push_log(&format!(
+                                            "Background VOD {} warm failed for '{}': {}",
+                                            label, src.name, e
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                });
+            }
 
             Ok(())
         })
@@ -135,6 +275,7 @@ pub fn run() {
             commands::start_relay_pairing,
             commands::poll_relay_pairing,
             commands::start_remote_edit_session,
+            commands::upload_remote_edit_snapshot,
             commands::poll_remote_edit_changes,
             commands::ack_remote_edit_change,
             commands::end_remote_edit_session,
@@ -144,13 +285,55 @@ pub fn run() {
             commands::save_display_settings,
             commands::save_name_cleanup,
             commands::save_keybindings,
+            commands::save_ui_prefs,
             commands::get_parental_status,
             commands::set_parental_pin,
             commands::clear_parental_pin,
             commands::verify_parental_pin,
+            commands::is_parental_unlocked,
+            commands::lock_parental_session,
+            commands::is_vod_locked,
+            commands::set_vod_locked,
             commands::export_backup_v2_json,
             commands::import_backup_v2_json,
+            commands::list_hidden_channels,
+            commands::unhide_all_channels_and_groups,
+            commands::get_catalog_stats,
+            commands::write_export_file,
+            commands::update_source_epg_url,
+            commands::unified_search,
+            commands::reorder_channels,
+            commands::list_vod_languages_cmd,
+            commands::fetch_vod_titles_filtered_cmd,
+            commands::list_watch_progress,
+            commands::list_series_progress,
+            commands::delete_watch_progress,
+            commands::list_audio_devices,
+            commands::get_playback_log_path,
+            commands::fetch_channel_epg_fallback,
+            commands::mark_reminder_fired,
+            commands::start_live_timeshift,
+            commands::timeshift_back_to_live,
+            commands::list_recordings,
+            commands::schedule_recording,
+            commands::stop_recording,
+            commands::delete_recording,
+            commands::play_recording,
+            commands::clear_multiview_tile,
+            commands::set_multiview_layout,
+            commands::swap_multiview_tiles,
+            commands::get_multiview_state,
+            commands::save_multiview_state,
+            commands::get_multiview_statuses,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running EchoStreamTV");
+        .build(tauri::generate_context!())
+        .expect("error while building EchoStreamTV")
+        .run(|app_handle, event| {
+            if let tauri::RunEvent::Exit = event {
+                if let Some(state) = app_handle.try_state::<AppState>() {
+                    state.player.shutdown();
+                    let _ = state.db.checkpoint_wal();
+                }
+            }
+        });
 }

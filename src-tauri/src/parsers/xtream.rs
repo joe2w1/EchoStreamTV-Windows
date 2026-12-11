@@ -1,12 +1,19 @@
+use std::fmt;
+use std::io::{BufReader, Read};
+use std::sync::Arc;
+
+use base64::Engine as _;
+use chrono::{NaiveDateTime, Utc};
 use reqwest::Client;
+use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::Value;
 use url::Url;
 
-use crate::db::sqlite::{ChannelInsert, GroupInsert};
+use crate::db::sqlite::{ChannelInsert, Database, GroupInsert};
 use crate::error::{AppError, AppResult};
 use crate::models::{
-    ConnectionTestResult, VodCategory, VodEpisode, VodMovieDetail, VodSeason, VodSeriesDetail,
-    VodTitle, XtreamCredentials,
+    ConnectionTestResult, EpgProgram, VodCategory, VodEpisode, VodMovieDetail, VodSeason,
+    VodSeriesDetail, VodTitle, XtreamCredentials,
 };
 use crate::parsers::catchup::{
     archive_days, compute_server_offset_sec, urlencoding_component,
@@ -40,6 +47,7 @@ pub fn parse_xtream_from_url(input: &str) -> Option<XtreamCredentials> {
         server,
         username,
         password,
+        epg_url: String::new(),
     })
 }
 
@@ -137,6 +145,40 @@ pub fn summarize_provider_status(http_code: i32, body: &str) -> &'static str {
     ""
 }
 
+/// Checks provider account status via `player_api.php` with an 8s timeout and optional headers.
+pub async fn check_provider_status(
+    client: &Client,
+    creds: &XtreamCredentials,
+    user_agent: &str,
+    referrer: &str,
+) -> (&'static str, String) {
+    let base = creds.server.trim().trim_end_matches('/');
+    if base.is_empty() || creds.username.trim().is_empty() || creds.password.is_empty() {
+        return ("loginRejected", "missing credentials".to_string());
+    }
+    let url = format!(
+        "{base}/player_api.php?username={}&password={}",
+        urlencoding_component(&creds.username),
+        urlencoding_component(&creds.password)
+    );
+    let mut req = client.get(&url).timeout(std::time::Duration::from_secs(8));
+    if !user_agent.trim().is_empty() {
+        req = req.header("User-Agent", user_agent.trim());
+    }
+    if !referrer.trim().is_empty() {
+        req = req.header("Referer", referrer.trim());
+    }
+    match req.send().await {
+        Ok(resp) => {
+            let code = resp.status().as_u16() as i32;
+            let body = resp.text().await.unwrap_or_default();
+            let status = summarize_provider_status(code, &body);
+            (status, format!("HTTP {code}"))
+        }
+        Err(e) => ("unreachable", e.to_string()),
+    }
+}
+
 fn value_as_i64(v: Option<&Value>) -> Option<i64> {
     match v? {
         Value::Number(n) => n.as_i64(),
@@ -156,6 +198,15 @@ fn value_as_str(v: Option<&Value>) -> String {
 pub async fn test_xtream_connection(
     client: &Client,
     creds: &XtreamCredentials,
+) -> ConnectionTestResult {
+    test_xtream_connection_with_headers(client, creds, "", "").await
+}
+
+pub async fn test_xtream_connection_with_headers(
+    client: &Client,
+    creds: &XtreamCredentials,
+    user_agent: &str,
+    referrer: &str,
 ) -> ConnectionTestResult {
     let base = creds.server.trim().trim_end_matches('/').to_string();
     if base.is_empty() || creds.username.trim().is_empty() || creds.password.is_empty() {
@@ -183,7 +234,14 @@ pub async fn test_xtream_connection(
             urlencoding_component(&creds.username),
             urlencoding_component(&creds.password)
         );
-        match client.get(&url).send().await {
+        let mut req = client.get(&url);
+        if !user_agent.trim().is_empty() {
+            req = req.header("User-Agent", user_agent.trim());
+        }
+        if !referrer.trim().is_empty() {
+            req = req.header("Referer", referrer.trim());
+        }
+        match req.send().await {
             Ok(resp) => {
                 let code = resp.status().as_u16() as i32;
                 let body = resp.text().await.unwrap_or_default();
@@ -255,6 +313,150 @@ pub async fn test_xtream_connection(
     })
 }
 
+pub struct ChannelReader {
+    rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
+    buf: Vec<u8>,
+    pos: usize,
+}
+
+impl Read for ChannelReader {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        if out.is_empty() {
+            return Ok(0);
+        }
+        while self.pos >= self.buf.len() {
+            match self.rx.blocking_recv() {
+                Some(chunk) => {
+                    if chunk.is_empty() {
+                        continue;
+                    }
+                    self.buf = chunk;
+                    self.pos = 0;
+                }
+                None => return Ok(0),
+            }
+        }
+        let avail = self.buf.len() - self.pos;
+        let n = avail.min(out.len());
+        out[..n].copy_from_slice(&self.buf[self.pos..self.pos + n]);
+        self.pos += n;
+        Ok(n)
+    }
+}
+
+pub fn spawn_response_reader(
+    mut resp: reqwest::Response,
+) -> (ChannelReader, tokio::task::JoinHandle<Result<(), String>>) {
+    let (tx, rx) = tokio::sync::mpsc::channel::<Vec<u8>>(16);
+    let handle = tokio::spawn(async move {
+        loop {
+            match resp.chunk().await {
+                Ok(Some(chunk)) => {
+                    if chunk.is_empty() {
+                        continue;
+                    }
+                    if tx.send(chunk.to_vec()).await.is_err() {
+                        return Ok(());
+                    }
+                }
+                Ok(None) => return Ok(()),
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+    });
+    (
+        ChannelReader {
+            rx,
+            buf: Vec::new(),
+            pos: 0,
+        },
+        handle,
+    )
+}
+
+pub fn stream_json_array<R: Read, F: FnMut(Value) -> AppResult<()>>(
+    reader: R,
+    mut on_item: F,
+) -> AppResult<usize> {
+    struct ArraySeed<'a, F>(&'a mut F);
+
+    impl<'de, 'a, F> DeserializeSeed<'de> for ArraySeed<'a, F>
+    where
+        F: FnMut(Value) -> AppResult<()>,
+    {
+        type Value = usize;
+
+        fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+        where
+            D: Deserializer<'de>,
+        {
+            struct SeqVisitor<'a, F>(&'a mut F);
+
+            impl<'de, 'a, F> Visitor<'de> for SeqVisitor<'a, F>
+            where
+                F: FnMut(Value) -> AppResult<()>,
+            {
+                type Value = usize;
+
+                fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                    f.write_str("a JSON array")
+                }
+
+                fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+                where
+                    A: SeqAccess<'de>,
+                {
+                    let mut count = 0usize;
+                    while let Some(val) = seq.next_element::<Value>()? {
+                        (self.0)(val).map_err(serde::de::Error::custom)?;
+                        count += 1;
+                    }
+                    Ok(count)
+                }
+
+                fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                    Ok(0)
+                }
+                fn visit_none<E>(self) -> Result<Self::Value, E> {
+                    Ok(0)
+                }
+                fn visit_bool<E>(self, _v: bool) -> Result<Self::Value, E> {
+                    Ok(0)
+                }
+                fn visit_i64<E>(self, _v: i64) -> Result<Self::Value, E> {
+                    Ok(0)
+                }
+                fn visit_u64<E>(self, _v: u64) -> Result<Self::Value, E> {
+                    Ok(0)
+                }
+                fn visit_f64<E>(self, _v: f64) -> Result<Self::Value, E> {
+                    Ok(0)
+                }
+                fn visit_str<E>(self, _v: &str) -> Result<Self::Value, E> {
+                    Ok(0)
+                }
+                fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+                where
+                    A: MapAccess<'de>,
+                {
+                    while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                    Ok(0)
+                }
+            }
+
+            deserializer.deserialize_any(SeqVisitor(self.0))
+        }
+    }
+
+    let buf_reader = BufReader::with_capacity(64 * 1024, reader);
+    let mut de = serde_json::Deserializer::from_reader(buf_reader);
+    match ArraySeed(&mut on_item).deserialize(&mut de) {
+        Ok(count) => Ok(count),
+        Err(e) if e.is_eof() && e.line() <= 1 && e.column() == 0 => Ok(0),
+        Err(e) => Err(AppError::Invalid(format!("JSON stream parse error: {e}"))),
+    }
+}
+
 pub async fn fetch_live_catalog(
     client: &Client,
     source_id: &str,
@@ -269,12 +471,13 @@ pub async fn fetch_live_catalog(
     let cats_url = format!("{base}/player_api.php?username={u}&password={p}&action=get_live_categories");
     let streams_url = format!("{base}/player_api.php?username={u}&password={p}&action=get_live_streams");
 
-    let cats_json: Value = get_json_with_headers(client, &cats_url, user_agent, referrer).await?;
-    let streams_json: Value = get_json_with_headers(client, &streams_url, user_agent, referrer).await?;
+    let cats_json = get_json_with_headers(client, &cats_url, user_agent, referrer).await.ok();
+    let streams_resp = send_with_headers(client, &streams_url, user_agent, referrer).await?;
 
     let mut groups = Vec::new();
+    let mut seen_group_ids = std::collections::HashSet::new();
     let mut group_names = std::collections::HashMap::new();
-    if let Some(arr) = cats_json.as_array() {
+    if let Some(arr) = cats_json.as_ref().and_then(|v| v.as_array()) {
         for (idx, item) in arr.iter().enumerate() {
             let cid = value_as_str(item.get("category_id"));
             let cname = value_as_str(item.get("category_name"));
@@ -282,6 +485,9 @@ pub async fn fetch_live_catalog(
                 continue;
             }
             let gid = format!("{source_id}|{cid}");
+            if !seen_group_ids.insert(gid.clone()) {
+                continue;
+            }
             group_names.insert(cid.clone(), cname.clone());
             groups.push(GroupInsert {
                 id: gid,
@@ -293,31 +499,66 @@ pub async fn fetch_live_catalog(
         }
     }
 
-    let mut channels = Vec::new();
-    if let Some(arr) = streams_json.as_array() {
-        for item in arr {
+    let (reader, pump_handle) = spawn_response_reader(streams_resp);
+    let source_id_owned = source_id.to_string();
+    let ua_owned = user_agent.to_string();
+    let ref_owned = referrer.to_string();
+
+    let parse_handle = tokio::task::spawn_blocking(move || {
+        let mut channels = Vec::new();
+        let mut seen_stream_ids = std::collections::HashSet::new();
+        let mut idx = 0usize;
+
+        stream_json_array(reader, |item| {
+            let cur_idx = idx;
+            idx += 1;
             let sid = value_as_str(item.get("stream_id"));
             let name = value_as_str(item.get("name"));
             if sid.is_empty() || name.is_empty() {
-                continue;
+                return Ok(());
             }
             let cid = value_as_str(item.get("category_id"));
-            let group_id = if cid.is_empty() {
-                format!("{source_id}|general")
+            let (raw_cid, group_id) = if cid.is_empty() {
+                ("general".to_string(), format!("{source_id_owned}|general"))
             } else {
-                format!("{source_id}|{cid}")
+                (cid.clone(), format!("{source_id_owned}|{cid}"))
             };
-            let group_title = group_names
-                .get(&cid)
-                .cloned()
-                .unwrap_or_else(|| "General".to_string());
+            let group_title = if let Some(existing_name) = group_names.get(&raw_cid) {
+                existing_name.clone()
+            } else {
+                let derived = value_as_str(item.get("category_name"));
+                let fallback_name = if !derived.is_empty() {
+                    derived
+                } else if raw_cid == "general" || raw_cid == "0" {
+                    "General".to_string()
+                } else {
+                    format!("Category {raw_cid}")
+                };
+                group_names.insert(raw_cid.clone(), fallback_name.clone());
+                if seen_group_ids.insert(group_id.clone()) {
+                    groups.push(GroupInsert {
+                        id: group_id.clone(),
+                        source_id: source_id_owned.clone(),
+                        raw_id: raw_cid.clone(),
+                        name: fallback_name.clone(),
+                        order_index: groups.len() as i32,
+                    });
+                }
+                fallback_name
+            };
             let tv_archive = value_as_i64(item.get("tv_archive")).unwrap_or(0) as i32;
             let tv_arch_dur = value_as_i64(item.get("tv_archive_duration")).unwrap_or(0) as i32;
             let days = archive_days(tv_archive, tv_arch_dur);
 
+            let ch_id = if seen_stream_ids.insert(sid.clone()) {
+                format!("{source_id_owned}:{sid}")
+            } else {
+                format!("{source_id_owned}:{sid}:{cur_idx}")
+            };
+
             channels.push(ChannelInsert {
-                id: format!("{source_id}:{sid}"),
-                source_id: source_id.to_string(),
+                id: ch_id,
+                source_id: source_id_owned.clone(),
                 group_id,
                 group_title,
                 provider_name: name.clone(),
@@ -327,25 +568,34 @@ pub async fn fetch_live_catalog(
                 tvg_id: value_as_str(item.get("epg_channel_id")),
                 tvg_name: name,
                 channel_number: value_as_i64(item.get("num")).unwrap_or(0) as i32,
-                user_agent: user_agent.to_string(),
-                http_referrer: referrer.to_string(),
+                user_agent: ua_owned.clone(),
+                http_referrer: ref_owned.clone(),
                 catchup_type: if days > 0 { "xc".into() } else { String::new() },
                 catchup_days: days,
                 catchup_source: String::new(),
                 tvg_shift_minutes: 0,
             });
-        }
-    }
+            Ok(())
+        })?;
 
-    Ok((groups, channels))
+        Ok::<(Vec<GroupInsert>, Vec<ChannelInsert>), AppError>((groups, channels))
+    });
+
+    let parse_res = parse_handle
+        .await
+        .map_err(|e| AppError::Invalid(format!("Live catalog task failed: {e}")))?;
+    if let Ok(Err(pump_err)) = pump_handle.await {
+        return Err(AppError::Invalid(format!("Live catalog download failed: {pump_err}")));
+    }
+    parse_res
 }
 
-async fn get_json_with_headers(
+async fn send_with_headers(
     client: &Client,
     url: &str,
     user_agent: &str,
     referrer: &str,
-) -> AppResult<Value> {
+) -> AppResult<reqwest::Response> {
     let mut req = client.get(url);
     if !user_agent.trim().is_empty() {
         req = req.header("User-Agent", user_agent.trim());
@@ -357,12 +607,66 @@ async fn get_json_with_headers(
     if !resp.status().is_success() {
         return Err(AppError::Invalid(format!("Provider returned HTTP {}", resp.status())));
     }
+    Ok(resp)
+}
+
+async fn get_json_with_headers(
+    client: &Client,
+    url: &str,
+    user_agent: &str,
+    referrer: &str,
+) -> AppResult<Value> {
+    let resp = send_with_headers(client, url, user_agent, referrer).await?;
     Ok(resp.json::<Value>().await?)
+}
+
+fn parse_vod_title_from_value(item: &Value, is_series: bool) -> Option<VodTitle> {
+    let id = value_as_str(if is_series {
+        item.get("series_id")
+    } else {
+        item.get("stream_id")
+    });
+    let name = value_as_str(item.get("name"));
+    if id.is_empty() || name.is_empty() {
+        return None;
+    }
+    let year = value_as_str(item.get("year"))
+        .if_empty_then(|| value_as_str(item.get("releasedate")))
+        .if_empty_then(|| value_as_str(item.get("releaseDate")))
+        .if_empty_then(|| value_as_str(item.get("release_date")))
+        .chars()
+        .take(4)
+        .collect::<String>();
+    let raw_ext = value_as_str(item.get("container_extension"));
+    let ext = if !is_series && raw_ext.is_empty() {
+        "mp4".to_string()
+    } else {
+        raw_ext
+    };
+    Some(VodTitle {
+        id,
+        name,
+        poster: value_as_str(if is_series {
+            item.get("cover")
+        } else {
+            item.get("stream_icon")
+        }),
+        rating: value_as_str(item.get("rating")),
+        year,
+        ext,
+        plot: value_as_str(item.get("plot")),
+        is_series,
+        category_id: value_as_str(item.get("category_id")),
+        added: value_as_str(item.get("added"))
+            .if_empty_then(|| value_as_str(item.get("last_modified"))),
+    })
 }
 
 pub async fn fetch_vod_categories(
     client: &Client,
     creds: &XtreamCredentials,
+    user_agent: &str,
+    referrer: &str,
     is_series: bool,
 ) -> AppResult<Vec<VodCategory>> {
     let action = if is_series { "get_series_categories" } else { "get_vod_categories" };
@@ -372,7 +676,7 @@ pub async fn fetch_vod_categories(
         urlencoding_component(&creds.username),
         urlencoding_component(&creds.password),
     );
-    let json = get_json_with_headers(client, &url, "", "").await?;
+    let json = get_json_with_headers(client, &url, user_agent, referrer).await?;
     let mut out = Vec::new();
     if let Some(arr) = json.as_array() {
         for item in arr {
@@ -389,6 +693,8 @@ pub async fn fetch_vod_categories(
 pub async fn fetch_vod_titles(
     client: &Client,
     creds: &XtreamCredentials,
+    user_agent: &str,
+    referrer: &str,
     category_id: &str,
     is_series: bool,
 ) -> AppResult<Vec<VodTitle>> {
@@ -404,53 +710,333 @@ pub async fn fetch_vod_titles(
         urlencoding_component(&creds.username),
         urlencoding_component(&creds.password),
     );
-    let json = get_json_with_headers(client, &url, "", "").await?;
+    let json = get_json_with_headers(client, &url, user_agent, referrer).await?;
     let mut out = Vec::new();
     if let Some(arr) = json.as_array() {
         for item in arr.iter().take(400) {
-            let id = value_as_str(if is_series {
-                item.get("series_id")
-            } else {
-                item.get("stream_id")
-            });
-            let name = value_as_str(item.get("name"));
-            if id.is_empty() || name.is_empty() {
-                continue;
+            if let Some(title) = parse_vod_title_from_value(item, is_series) {
+                out.push(title);
             }
-            let year = value_as_str(item.get("year"))
-                .chars()
-                .take(4)
-                .collect::<String>();
-            let year = if year.is_empty() {
-                value_as_str(item.get("releaseDate"))
-                    .chars()
-                    .take(4)
-                    .collect()
-            } else {
-                year
-            };
-            out.push(VodTitle {
-                id,
-                name,
-                poster: value_as_str(if is_series {
-                    item.get("cover")
-                } else {
-                    item.get("stream_icon")
-                }),
-                rating: value_as_str(item.get("rating")),
-                year,
-                ext: value_as_str(item.get("container_extension")),
-                plot: value_as_str(item.get("plot")),
-                is_series,
-            });
         }
     }
     Ok(out)
 }
 
+pub async fn sync_xtream_vod_cache(
+    client: &Client,
+    db: Arc<Database>,
+    source_id: &str,
+    creds: &XtreamCredentials,
+    user_agent: &str,
+    referrer: &str,
+    is_series: bool,
+    now_ms: i64,
+) -> AppResult<(usize, usize)> {
+    let action = if is_series { "get_series" } else { "get_vod_streams" };
+    let base = creds.server.trim_end_matches('/');
+    let titles_url = format!(
+        "{base}/player_api.php?username={}&password={}&action={action}",
+        urlencoding_component(&creds.username),
+        urlencoding_component(&creds.password),
+    );
+
+    let (categories, titles_resp) = tokio::try_join!(
+        fetch_vod_categories(client, creds, user_agent, referrer, is_series),
+        send_with_headers(client, &titles_url, user_agent, referrer),
+    )?;
+
+    let (reader, pump_handle) = spawn_response_reader(titles_resp);
+    let source_id_owned = source_id.to_string();
+    let cat_count = categories.len();
+
+    let parse_handle = tokio::task::spawn_blocking(move || {
+        db.begin_xtream_vod_replace(&source_id_owned, is_series, &categories)?;
+        let mut batch: Vec<VodTitle> = Vec::with_capacity(5000);
+        let mut start_order = 0usize;
+        let mut total_titles = 0usize;
+
+        stream_json_array(reader, |item| {
+            if let Some(title) = parse_vod_title_from_value(&item, is_series) {
+                batch.push(title);
+                if batch.len() >= 5000 {
+                    db.insert_xtream_vod_title_batch(&source_id_owned, is_series, &batch, start_order)?;
+                    start_order += batch.len();
+                    total_titles += batch.len();
+                    batch.clear();
+                }
+            }
+            Ok(())
+        })?;
+
+        if !batch.is_empty() {
+            db.insert_xtream_vod_title_batch(&source_id_owned, is_series, &batch, start_order)?;
+            total_titles += batch.len();
+            batch.clear();
+        }
+
+        db.finish_xtream_vod_replace(&source_id_owned, is_series, now_ms)?;
+        Ok::<(usize, usize), AppError>((cat_count, total_titles))
+    });
+
+    let parse_res = parse_handle
+        .await
+        .map_err(|e| AppError::Invalid(format!("VOD cache sync task failed: {e}")))?;
+    if let Ok(Err(pump_err)) = pump_handle.await {
+        return Err(AppError::Invalid(format!("VOD cache download failed: {pump_err}")));
+    }
+    parse_res
+}
+
+pub fn clock_to_secs(s: &str) -> i32 {
+    let parts: Vec<&str> = s.trim().split(':').collect();
+    match parts.len() {
+        3 => {
+            let h = parts[0].trim().parse::<i32>().unwrap_or(0);
+            let m = parts[1].trim().parse::<i32>().unwrap_or(0);
+            let sec = parts[2]
+                .trim()
+                .split('.')
+                .next()
+                .and_then(|v| v.parse::<i32>().ok())
+                .unwrap_or(0);
+            if h < 0 || m < 0 || sec < 0 {
+                0
+            } else {
+                h * 3600 + m * 60 + sec
+            }
+        }
+        2 => {
+            let h = parts[0].trim().parse::<i32>().unwrap_or(0);
+            let m = parts[1].trim().parse::<i32>().unwrap_or(0);
+            if h < 0 || m < 0 {
+                0
+            } else {
+                h * 3600 + m * 60
+            }
+        }
+        _ => 0,
+    }
+}
+
+pub fn runtime_text(secs: i32) -> String {
+    if secs <= 0 {
+        return String::new();
+    }
+    let total_mins = (secs + 59) / 60;
+    let h = total_mins / 60;
+    let m = total_mins % 60;
+    if h > 0 && m > 0 {
+        format!("{h} h {m} min")
+    } else if h > 0 {
+        format!("{h} h")
+    } else {
+        format!("{m} min")
+    }
+}
+
+pub fn quality_of(height: i64) -> String {
+    if height >= 2000 {
+        "4K".to_string()
+    } else if height >= 1000 {
+        "1080p HD".to_string()
+    } else if height >= 700 {
+        "720p HD".to_string()
+    } else if height > 0 {
+        "SD".to_string()
+    } else {
+        String::new()
+    }
+}
+
+pub fn is_cover_art_codec(codec: &str) -> bool {
+    matches!(
+        codec.trim().to_ascii_lowercase().as_str(),
+        "png" | "mjpeg" | "bmp" | "gif" | "webp"
+    )
+}
+
+pub fn friendly_codec_name(codec: &str) -> String {
+    let c = codec.trim().to_ascii_lowercase();
+    match c.as_str() {
+        "" => String::new(),
+        "h264" | "avc" | "avc1" => "H.264".to_string(),
+        "hevc" | "h265" | "hev1" | "hvc1" => "HEVC".to_string(),
+        "vp9" => "VP9".to_string(),
+        "av1" => "AV1".to_string(),
+        "mpeg2video" | "mpeg2" => "MPEG-2".to_string(),
+        "ac3" => "Dolby Digital".to_string(),
+        "eac3" => "Dolby Digital Plus".to_string(),
+        "dts" => "DTS".to_string(),
+        "truehd" => "Dolby TrueHD".to_string(),
+        "aac" => "AAC".to_string(),
+        "mp3" => "MP3".to_string(),
+        "opus" => "Opus".to_string(),
+        "flac" => "FLAC".to_string(),
+        "vorbis" => "Vorbis".to_string(),
+        _ => codec.trim().to_uppercase(),
+    }
+}
+
+pub fn layout_name(layout: &str, channels: i64) -> String {
+    let l = layout.trim().to_ascii_lowercase();
+    if l == "mono" {
+        return "Mono".to_string();
+    }
+    if l == "stereo" {
+        return "Stereo".to_string();
+    }
+    if l.starts_with("5.1") {
+        return "5.1".to_string();
+    }
+    if l.starts_with("7.1") {
+        return "7.1".to_string();
+    }
+    match channels {
+        1 => "Mono".to_string(),
+        2 => "Stereo".to_string(),
+        6 => "5.1".to_string(),
+        8 => "7.1".to_string(),
+        _ => String::new(),
+    }
+}
+
+pub fn extract_backdrop(info: &Value) -> String {
+    match info.get("backdrop_path") {
+        Some(Value::Array(arr)) => arr
+            .iter()
+            .filter_map(|v| v.as_str())
+            .map(|s| s.trim())
+            .find(|s| !s.is_empty())
+            .unwrap_or("")
+            .to_string(),
+        Some(Value::String(s)) => s.trim().to_string(),
+        _ => String::new(),
+    }
+}
+
+fn value_as_stream_list(val: Option<&Value>) -> Vec<&Value> {
+    match val {
+        Some(Value::Array(arr)) => arr.iter().collect(),
+        Some(obj @ Value::Object(_)) => vec![obj],
+        _ => Vec::new(),
+    }
+}
+
+fn extract_stream_language(stream: &Value) -> String {
+    let raw = value_as_str(stream.get("tags").and_then(|t| t.get("language")))
+        .if_empty_then(|| value_as_str(stream.get("language")));
+    if raw.is_empty() {
+        String::new()
+    } else {
+        crate::parsers::language_names::name(&raw)
+    }
+}
+
+pub fn parse_movie_detail_json(vod_id: &str, json: &Value) -> VodMovieDetail {
+    let info = json.get("info").unwrap_or(&Value::Null);
+    let movie_data = json.get("movie_data").unwrap_or(&Value::Null);
+
+    let raw_duration = value_as_str(info.get("duration"));
+    let mut duration_secs = value_as_i64(info.get("duration_secs")).unwrap_or(0) as i32;
+    if duration_secs <= 0 {
+        duration_secs = clock_to_secs(&raw_duration);
+    }
+    let duration = runtime_text(duration_secs).if_empty_then(|| raw_duration);
+
+    let video_streams: Vec<&Value> = value_as_stream_list(info.get("video"))
+        .into_iter()
+        .filter(|v| !is_cover_art_codec(&value_as_str(v.get("codec_name"))))
+        .collect();
+    let primary_video = video_streams.first().copied().unwrap_or(&Value::Null);
+    let v_codec = friendly_codec_name(&value_as_str(primary_video.get("codec_name")));
+    let v_height = value_as_i64(primary_video.get("height")).unwrap_or(0);
+    let q = quality_of(v_height);
+    let picture = [q.as_str(), v_codec.as_str()]
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(" • ");
+
+    let audio_streams = value_as_stream_list(info.get("audio"));
+    let mut audio_languages: Vec<String> = Vec::new();
+    let mut primary_sound = String::new();
+    for (idx, a) in audio_streams.iter().enumerate() {
+        let lang = extract_stream_language(a);
+        if !lang.is_empty() && !audio_languages.contains(&lang) {
+            audio_languages.push(lang.clone());
+        }
+        if idx == 0 {
+            let layout = layout_name(
+                &value_as_str(a.get("channel_layout")),
+                value_as_i64(a.get("channels")).unwrap_or(0),
+            );
+            let codec = friendly_codec_name(&value_as_str(a.get("codec_name")));
+            primary_sound = [lang.as_str(), layout.as_str(), codec.as_str()]
+                .into_iter()
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join(" • ");
+        }
+    }
+    let audio_language = audio_languages.first().cloned().unwrap_or_default();
+
+    let mut subtitles: Vec<String> = Vec::new();
+    let sub_val = info.get("subtitles").or_else(|| info.get("subtitle"));
+    if let Some(arr) = sub_val.and_then(|v| v.as_array()) {
+        for item in arr {
+            let lang_name = if let Some(s) = item.as_str() {
+                crate::parsers::language_names::name(s)
+            } else {
+                extract_stream_language(item)
+            };
+            if !lang_name.is_empty() && !subtitles.contains(&lang_name) {
+                subtitles.push(lang_name);
+            }
+        }
+    }
+
+    let release_date = value_as_str(info.get("releasedate"))
+        .if_empty_then(|| value_as_str(info.get("release_date")));
+    let year = release_date
+        .chars()
+        .take(4)
+        .collect::<String>()
+        .if_empty_then(|| value_as_str(info.get("year")).chars().take(4).collect());
+
+    let poster = value_as_str(info.get("movie_image"))
+        .if_empty_then(|| value_as_str(info.get("cover_big")))
+        .if_empty_then(|| value_as_str(movie_data.get("stream_icon")));
+
+    VodMovieDetail {
+        id: vod_id.to_string(),
+        name: value_as_str(movie_data.get("name"))
+            .if_empty_then(|| value_as_str(info.get("name"))),
+        plot: value_as_str(info.get("plot")).if_empty_then(|| value_as_str(info.get("description"))),
+        duration,
+        genre: value_as_str(info.get("genre")),
+        cast: value_as_str(info.get("cast")).if_empty_then(|| value_as_str(info.get("actors"))),
+        director: value_as_str(info.get("director")),
+        year,
+        rating: value_as_str(info.get("rating")),
+        poster,
+        ext: value_as_str(movie_data.get("container_extension")).if_empty_then(|| "mp4".into()),
+        picture,
+        sound: primary_sound,
+        duration_secs,
+        audio_language,
+        audio_languages,
+        subtitles,
+        country: value_as_str(info.get("country")),
+        backdrop: extract_backdrop(info),
+        release_date,
+    }
+}
+
 pub async fn fetch_movie_detail(
     client: &Client,
     creds: &XtreamCredentials,
+    user_agent: &str,
+    referrer: &str,
     vod_id: &str,
 ) -> AppResult<VodMovieDetail> {
     let base = creds.server.trim_end_matches('/');
@@ -460,64 +1046,121 @@ pub async fn fetch_movie_detail(
         urlencoding_component(&creds.password),
         urlencoding_component(vod_id),
     );
-    let json = get_json_with_headers(client, &url, "", "").await?;
-    let info = json.get("info").unwrap_or(&Value::Null);
-    let movie_data = json.get("movie_data").unwrap_or(&Value::Null);
-    let video = info.get("video").unwrap_or(&Value::Null);
-    let audio = info.get("audio").unwrap_or(&Value::Null);
+    let json = get_json_with_headers(client, &url, user_agent, referrer).await?;
+    Ok(parse_movie_detail_json(vod_id, &json))
+}
 
-    let v_codec = value_as_str(video.get("codec_name")).to_uppercase();
-    let v_height = value_as_i64(video.get("height")).unwrap_or(0);
-    let q = if v_height >= 2000 {
-        "4K"
-    } else if v_height >= 1000 {
-        "1080p HD"
-    } else if v_height >= 700 {
-        "720p HD"
-    } else {
-        ""
-    };
-    let picture = [q, v_codec.as_str()]
-        .into_iter()
-        .filter(|s| !s.is_empty())
-        .collect::<Vec<_>>()
-        .join(" • ");
+fn parse_episode_item(ep: &Value, default_season: i32) -> Option<VodEpisode> {
+    let id = value_as_str(ep.get("id"));
+    if id.is_empty() {
+        return None;
+    }
+    let ep_info = ep.get("info").unwrap_or(&Value::Null);
+    let season = value_as_i64(ep.get("season")).unwrap_or(default_season as i64) as i32;
+    let num = value_as_i64(ep.get("episode_num")).unwrap_or(0) as i32;
+    let raw_duration = value_as_str(ep_info.get("duration"));
+    let mut duration_secs = value_as_i64(ep_info.get("duration_secs")).unwrap_or(0) as i32;
+    if duration_secs <= 0 {
+        duration_secs = clock_to_secs(&raw_duration);
+    }
+    let duration = runtime_text(duration_secs).if_empty_then(|| raw_duration);
+    let image = value_as_str(ep_info.get("movie_image"))
+        .if_empty_then(|| value_as_str(ep.get("movie_image")));
 
-    let a_codec = value_as_str(audio.get("codec_name")).to_uppercase();
-    let a_ch = value_as_i64(audio.get("channels")).unwrap_or(0);
-    let a_lay = match a_ch {
-        6 => "5.1",
-        8 => "7.1",
-        2 => "Stereo",
-        _ => "",
-    };
-    let sound = [a_lay, a_codec.as_str()]
-        .into_iter()
-        .filter(|s| !s.is_empty())
-        .collect::<Vec<_>>()
-        .join(" • ");
-
-    Ok(VodMovieDetail {
-        id: vod_id.to_string(),
-        name: value_as_str(movie_data.get("name"))
-            .if_empty_then(|| value_as_str(info.get("name"))),
-        plot: value_as_str(info.get("plot")).if_empty_then(|| value_as_str(info.get("description"))),
-        duration: value_as_str(info.get("duration")),
-        genre: value_as_str(info.get("genre")),
-        cast: value_as_str(info.get("cast")).if_empty_then(|| value_as_str(info.get("actors"))),
-        director: value_as_str(info.get("director")),
-        year: value_as_str(info.get("releasedate")).chars().take(4).collect(),
-        rating: value_as_str(info.get("rating")),
-        poster: value_as_str(info.get("movie_image")),
-        ext: value_as_str(movie_data.get("container_extension")).if_empty_then(|| "mp4".into()),
-        picture,
-        sound,
+    Some(VodEpisode {
+        id,
+        title: value_as_str(ep.get("title")).if_empty_then(|| format!("Episode {num}")),
+        ext: value_as_str(ep.get("container_extension")).if_empty_then(|| "mp4".into()),
+        plot: value_as_str(ep_info.get("plot")),
+        duration,
+        num,
+        image,
+        season,
+        duration_secs,
     })
+}
+
+pub fn parse_series_detail_json(series_id: &str, json: &Value) -> VodSeriesDetail {
+    let info = json.get("info").unwrap_or(&Value::Null);
+    let mut by_season: std::collections::BTreeMap<i32, Vec<VodEpisode>> =
+        std::collections::BTreeMap::new();
+
+    match json.get("episodes") {
+        Some(Value::Object(obj)) => {
+            for (k, v) in obj {
+                let s_num = k.parse::<i32>().unwrap_or(1);
+                if let Some(arr) = v.as_array() {
+                    for ep in arr {
+                        if let Some(parsed) = parse_episode_item(ep, s_num) {
+                            by_season.entry(parsed.season).or_default().push(parsed);
+                        }
+                    }
+                }
+            }
+        }
+        Some(Value::Array(arr)) => {
+            for (idx, elem) in arr.iter().enumerate() {
+                if let Some(sub_arr) = elem.as_array() {
+                    let default_s = (idx + 1) as i32;
+                    for ep in sub_arr {
+                        if let Some(parsed) = parse_episode_item(ep, default_s) {
+                            by_season.entry(parsed.season).or_default().push(parsed);
+                        }
+                    }
+                } else if elem.is_object() {
+                    if let Some(parsed) = parse_episode_item(elem, 1) {
+                        by_season.entry(parsed.season).or_default().push(parsed);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+
+    let seasons: Vec<VodSeason> = by_season
+        .into_iter()
+        .filter_map(|(season, mut episodes)| {
+            if episodes.is_empty() {
+                None
+            } else {
+                episodes.sort_by_key(|e| e.num);
+                Some(VodSeason { season, episodes })
+            }
+        })
+        .collect();
+
+    let release_date = value_as_str(info.get("releaseDate"))
+        .if_empty_then(|| value_as_str(info.get("release_date")));
+    let year = release_date
+        .chars()
+        .take(4)
+        .collect::<String>()
+        .if_empty_then(|| value_as_str(info.get("year")).chars().take(4).collect());
+    let poster = value_as_str(info.get("cover"))
+        .if_empty_then(|| value_as_str(info.get("movie_image")));
+
+    VodSeriesDetail {
+        id: series_id.to_string(),
+        name: value_as_str(info.get("name")),
+        plot: value_as_str(info.get("plot")),
+        genre: value_as_str(info.get("genre")),
+        cast: value_as_str(info.get("cast")),
+        director: value_as_str(info.get("director")),
+        year,
+        rating: value_as_str(info.get("rating")),
+        poster,
+        seasons,
+        backdrop: extract_backdrop(info),
+        episode_run_time: value_as_i64(info.get("episode_run_time")).unwrap_or(0) as i32,
+        release_date,
+    }
 }
 
 pub async fn fetch_series_detail(
     client: &Client,
     creds: &XtreamCredentials,
+    user_agent: &str,
+    referrer: &str,
     series_id: &str,
 ) -> AppResult<VodSeriesDetail> {
     let base = creds.server.trim_end_matches('/');
@@ -527,58 +1170,240 @@ pub async fn fetch_series_detail(
         urlencoding_component(&creds.password),
         urlencoding_component(series_id),
     );
-    let json = get_json_with_headers(client, &url, "", "").await?;
-    let info = json.get("info").unwrap_or(&Value::Null);
+    let json = get_json_with_headers(client, &url, user_agent, referrer).await?;
+    Ok(parse_series_detail_json(series_id, &json))
+}
 
-    let mut seasons: Vec<VodSeason> = Vec::new();
-    if let Some(obj) = json.get("episodes").and_then(|v| v.as_object()) {
-        for (k, v) in obj {
-            let s_num = k.parse::<i32>().unwrap_or(1);
-            let mut eps = Vec::new();
-            if let Some(arr) = v.as_array() {
-                for ep in arr {
-                    let id = value_as_str(ep.get("id"));
-                    if id.is_empty() {
-                        continue;
-                    }
-                    let ep_info = ep.get("info").unwrap_or(&Value::Null);
-                    let num = value_as_i64(ep.get("episode_num")).unwrap_or(0) as i32;
-                    eps.push(VodEpisode {
-                        id,
-                        title: value_as_str(ep.get("title"))
-                            .if_empty_then(|| format!("Episode {num}")),
-                        ext: value_as_str(ep.get("container_extension"))
-                            .if_empty_then(|| "mp4".into()),
-                        plot: value_as_str(ep_info.get("plot")),
-                        duration: value_as_str(ep_info.get("duration")),
-                        num,
-                        image: value_as_str(ep_info.get("movie_image")),
-                    });
-                }
-            }
-            eps.sort_by_key(|e| e.num);
-            if !eps.is_empty() {
-                seasons.push(VodSeason {
-                    season: s_num,
-                    episodes: eps,
-                });
-            }
-        }
+pub fn decode_base64_safe(text: &str) -> String {
+    let s = text.trim();
+    if s.is_empty() || s.len() % 4 != 0 {
+        return s.to_string();
     }
-    seasons.sort_by_key(|s| s.season);
+    let bytes = s.as_bytes();
+    let pad_count = bytes.iter().rev().take_while(|&&b| b == b'=').count();
+    if pad_count > 2 {
+        return s.to_string();
+    }
+    let body = &bytes[..bytes.len() - pad_count];
+    if !body
+        .iter()
+        .all(|&b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/')
+    {
+        return s.to_string();
+    }
+    let decoded_bytes = match base64::engine::general_purpose::STANDARD.decode(s) {
+        Ok(b) => b,
+        Err(_) => return s.to_string(),
+    };
+    let decoded = match String::from_utf8(decoded_bytes) {
+        Ok(d) => d,
+        Err(_) => return s.to_string(),
+    };
+    if decoded.trim().is_empty()
+        || decoded.chars().any(|c| {
+            matches!(
+                c,
+                '\u{0000}'..='\u{0008}'
+                    | '\u{000B}'
+                    | '\u{000C}'
+                    | '\u{000E}'..='\u{001F}'
+                    | '\u{007F}'
+            )
+        })
+    {
+        return s.to_string();
+    }
+    decoded
+}
 
-    Ok(VodSeriesDetail {
-        id: series_id.to_string(),
-        name: value_as_str(info.get("name")),
-        plot: value_as_str(info.get("plot")),
-        genre: value_as_str(info.get("genre")),
-        cast: value_as_str(info.get("cast")),
-        director: value_as_str(info.get("director")),
-        year: value_as_str(info.get("releaseDate")).chars().take(4).collect(),
-        rating: value_as_str(info.get("rating")),
-        poster: value_as_str(info.get("cover")),
-        seasons,
-    })
+fn parse_utc_datetime_secs(v: Option<&Value>) -> Option<i64> {
+    let s = value_as_str(v);
+    if s.is_empty() {
+        return None;
+    }
+    NaiveDateTime::parse_from_str(s.trim(), "%Y-%m-%d %H:%M:%S")
+        .ok()
+        .map(|dt| dt.and_utc().timestamp())
+}
+
+pub fn parse_short_epg(body: &str, source_id: &str, guide_key: &str, now_ms: i64) -> Vec<EpgProgram> {
+    let Ok(val) = serde_json::from_str::<Value>(body) else {
+        return Vec::new();
+    };
+    let Some(arr) = val.get("epg_listings").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+
+    let mut by_start: std::collections::BTreeMap<i64, EpgProgram> = std::collections::BTreeMap::new();
+    for item in arr {
+        let Some(start_sec) = value_as_i64(item.get("start_timestamp")) else {
+            continue;
+        };
+        let stop_sec = match value_as_i64(item.get("stop_timestamp")) {
+            Some(s) if s > start_sec => s,
+            _ => start_sec + 3600,
+        };
+        let start_ms = start_sec.saturating_mul(1000);
+        let stop_ms = stop_sec.saturating_mul(1000);
+        if stop_ms <= now_ms {
+            continue;
+        }
+        let title = decode_base64_safe(&value_as_str(item.get("title")));
+        if title.trim().is_empty() {
+            continue;
+        }
+        let desc_raw = value_as_str(item.get("description"))
+            .if_empty_then(|| value_as_str(item.get("desc")));
+        let description = decode_base64_safe(&desc_raw);
+
+        by_start.entry(start_ms).or_insert_with(|| EpgProgram {
+            id: format!("short:{source_id}:{guide_key}:{start_sec}"),
+            source_id: source_id.to_string(),
+            channel_tvg_id: guide_key.to_string(),
+            title,
+            description,
+            start_utc_ms: start_ms,
+            stop_utc_ms: stop_ms,
+            category: String::new(),
+            episode: String::new(),
+            poster_url: String::new(),
+        });
+    }
+
+    by_start.into_values().collect()
+}
+
+pub fn parse_simple_data_table(
+    body: &str,
+    source_id: &str,
+    guide_key: &str,
+    from_ms: i64,
+    to_ms: i64,
+) -> Vec<EpgProgram> {
+    let Ok(val) = serde_json::from_str::<Value>(body) else {
+        return Vec::new();
+    };
+    let Some(arr) = val.get("epg_listings").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+
+    let mut by_start: std::collections::BTreeMap<i64, EpgProgram> = std::collections::BTreeMap::new();
+    for item in arr {
+        let Some(start_sec) = value_as_i64(item.get("start_timestamp"))
+            .or_else(|| parse_utc_datetime_secs(item.get("start")))
+        else {
+            continue;
+        };
+        let parsed_stop = value_as_i64(item.get("stop_timestamp"))
+            .or_else(|| parse_utc_datetime_secs(item.get("end").or_else(|| item.get("stop"))));
+        let stop_sec = match parsed_stop {
+            Some(s) if s > start_sec => s,
+            _ => start_sec + 3600,
+        };
+        let start_ms = start_sec.saturating_mul(1000);
+        let stop_ms = stop_sec.saturating_mul(1000);
+        if !(stop_ms > from_ms && start_ms < to_ms) {
+            continue;
+        }
+        let title = decode_base64_safe(&value_as_str(item.get("title")));
+        if title.trim().is_empty() {
+            continue;
+        }
+        let desc_raw = value_as_str(item.get("description"))
+            .if_empty_then(|| value_as_str(item.get("desc")));
+        let description = decode_base64_safe(&desc_raw);
+
+        by_start.entry(start_ms).or_insert_with(|| EpgProgram {
+            id: format!("short:{source_id}:{guide_key}:{start_sec}"),
+            source_id: source_id.to_string(),
+            channel_tvg_id: guide_key.to_string(),
+            title,
+            description,
+            start_utc_ms: start_ms,
+            stop_utc_ms: stop_ms,
+            category: String::new(),
+            episode: String::new(),
+            poster_url: String::new(),
+        });
+    }
+
+    by_start.into_values().collect()
+}
+
+async fn get_text_with_headers_timeout(
+    client: &Client,
+    url: &str,
+    user_agent: &str,
+    referrer: &str,
+    timeout_secs: u64,
+) -> AppResult<String> {
+    let mut req = client
+        .get(url)
+        .timeout(std::time::Duration::from_secs(timeout_secs));
+    if !user_agent.trim().is_empty() {
+        req = req.header("User-Agent", user_agent.trim());
+    }
+    if !referrer.trim().is_empty() {
+        req = req.header("Referer", referrer.trim());
+    }
+    let resp = req.send().await?;
+    if !resp.status().is_success() {
+        return Err(AppError::Invalid(format!(
+            "Provider returned HTTP {}",
+            resp.status()
+        )));
+    }
+    Ok(resp.text().await?)
+}
+
+pub async fn fetch_short_epg(
+    client: &Client,
+    creds: &XtreamCredentials,
+    user_agent: &str,
+    referrer: &str,
+    source_id: &str,
+    stream_id: &str,
+    guide_key: &str,
+    limit: usize,
+) -> AppResult<Vec<EpgProgram>> {
+    let base = creds.server.trim_end_matches('/');
+    let url = format!(
+        "{base}/player_api.php?username={}&password={}&action=get_short_epg&stream_id={}&limit={limit}",
+        urlencoding_component(&creds.username),
+        urlencoding_component(&creds.password),
+        urlencoding_component(stream_id),
+    );
+    let body = get_text_with_headers_timeout(client, &url, user_agent, referrer, 4).await?;
+    let now_ms = Utc::now().timestamp_millis();
+    Ok(parse_short_epg(&body, source_id, guide_key, now_ms))
+}
+
+pub async fn fetch_simple_data_table(
+    client: &Client,
+    creds: &XtreamCredentials,
+    user_agent: &str,
+    referrer: &str,
+    source_id: &str,
+    stream_id: &str,
+    guide_key: &str,
+    from_ms: i64,
+    to_ms: i64,
+) -> AppResult<Vec<EpgProgram>> {
+    let base = creds.server.trim_end_matches('/');
+    let url = format!(
+        "{base}/player_api.php?username={}&password={}&action=get_simple_data_table&stream_id={}",
+        urlencoding_component(&creds.username),
+        urlencoding_component(&creds.password),
+        urlencoding_component(stream_id),
+    );
+    let body = get_text_with_headers_timeout(client, &url, user_agent, referrer, 8).await?;
+    Ok(parse_simple_data_table(
+        &body,
+        source_id,
+        guide_key,
+        from_ms,
+        to_ms,
+    ))
 }
 
 trait StrFallback {
@@ -625,41 +1450,343 @@ mod tests {
             build_live_stream_url(&c2, "9901", "ts"),
             "https://stream.provider.net:8443/live/user%40mail.com/p%26ss%23123/9901.ts"
         );
+
+        let usa_cases = [
+            ("AM | USA ENTERTAINMENT", true),
+            ("AM | USA NEWS", true),
+            ("TR | ULUSAL KANALLAR", false),
+            ("EU | UK SPORTS", false),
+            ("AR | BEIN SPORTS", false),
+            ("AR | KIDS", false),
+            ("EU | NEWS", false),
+            ("US | NEWS", true),
+        ];
+        for (cat, expected) in usa_cases {
+            assert_eq!(
+                crate::parsers::cleanup::is_us_category(cat),
+                expected,
+                "category={cat}"
+            );
+        }
+    }
+
+    #[test]
+    fn stream_json_array_handles_arrays_and_non_arrays() {
+        let mut items = Vec::new();
+        let count = stream_json_array(
+            std::io::Cursor::new(br#"[{"id":1},{"id":2}]"#),
+            |v| {
+                items.push(v);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(count, 2);
+        assert_eq!(items.len(), 2);
+
+        assert_eq!(
+            stream_json_array(std::io::Cursor::new(b""), |_| Ok(())).unwrap(),
+            0
+        );
+        assert_eq!(
+            stream_json_array(std::io::Cursor::new(br#"{"user_info":{}}"#), |_| Ok(())).unwrap(),
+            0
+        );
+        assert_eq!(
+            stream_json_array(std::io::Cursor::new(b"null"), |_| Ok(())).unwrap(),
+            0
+        );
     }
 
     #[test]
     fn provider_status_spec_cases() {
-        assert_eq!(summarize_provider_status(0, ""), "unreachable");
-        assert_eq!(summarize_provider_status(401, ""), "loginRejected");
-        assert_eq!(summarize_provider_status(403, "{}"), "loginRejected");
-        assert_eq!(summarize_provider_status(500, ""), "");
-        assert_eq!(summarize_provider_status(200, "<html>"), "");
-        assert_eq!(summarize_provider_status(200, "{}"), "loginRejected");
-        assert_eq!(
-            summarize_provider_status(200, r#"{"user_info":{"auth":0}}"#),
-            "loginRejected"
-        );
-        assert_eq!(
-            summarize_provider_status(
+        let cases = [
+            (0, "", "unreachable"),
+            (-1, "", "unreachable"),
+            (401, "", "loginRejected"),
+            (403, "{}", "loginRejected"),
+            (500, "", ""),
+            (404, "", ""),
+            (200, "<html>", ""),
+            (200, "{}", "loginRejected"),
+            (200, r#"{"user_info":{"auth":0}}"#, "loginRejected"),
+            (
                 200,
-                r#"{"user_info":{"auth":1,"status":"Active","active_cons":"0","max_connections":"1"}}"#
+                r#"{"user_info":{"auth":"0","status":"Active"}}"#,
+                "loginRejected",
             ),
-            ""
-        );
-        assert_eq!(
-            summarize_provider_status(
+            (
                 200,
-                r#"{"user_info":{"auth":1,"status":"Active","active_cons":1,"max_connections":1}}"#
+                r#"{"user_info":{"auth":1,"status":"Active","active_cons":"0","max_connections":"1"}}"#,
+                "",
             ),
-            "connectionLimit"
-        );
-        assert_eq!(
-            summarize_provider_status(200, r#"{"user_info":{"auth":1,"status":"Expired"}}"#),
-            "inactive"
-        );
-        assert_eq!(
-            summarize_provider_status(200, r#"{"user_info":{"auth":1}}"#),
-            "inactive"
-        );
+            (
+                200,
+                r#"{"user_info":{"auth":1,"status":"Active","active_cons":1,"max_connections":1}}"#,
+                "connectionLimit",
+            ),
+            (
+                200,
+                r#"{"user_info":{"auth":1,"status":"Active","active_cons":"3","max_connections":"2"}}"#,
+                "connectionLimit",
+            ),
+            (
+                200,
+                r#"{"user_info":{"auth":1,"status":"Active","active_cons":"5","max_connections":"0"}}"#,
+                "",
+            ),
+            (
+                200,
+                r#"{"user_info":{"auth":1,"status":"Expired"}}"#,
+                "inactive",
+            ),
+            (
+                200,
+                r#"{"user_info":{"auth":1,"status":"Disabled"}}"#,
+                "inactive",
+            ),
+            (
+                200,
+                r#"{"user_info":{"auth":1,"status":"Banned","active_cons":1,"max_connections":1}}"#,
+                "inactive",
+            ),
+            (200, r#"{"user_info":{"auth":1}}"#, "inactive"),
+            (200, r#"{"user_info":{"status":"Active"}}"#, ""),
+        ];
+        for (code, body, expected) in cases {
+            assert_eq!(
+                summarize_provider_status(code, body),
+                expected,
+                "httpCode={code} body={body}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_movie_detail_json_extracts_rich_metadata() {
+        let json = serde_json::json!({
+            "info": {
+                "name": "Inception",
+                "plot": "Dream heist.",
+                "duration": "02:28:00",
+                "duration_secs": 8880,
+                "genre": "Sci-Fi",
+                "cast": "Leonardo DiCaprio",
+                "director": "Christopher Nolan",
+                "releasedate": "2010-07-16",
+                "rating": "8.8",
+                "country": "United States",
+                "movie_image": "https://img.example/poster.jpg",
+                "backdrop_path": ["https://img.example/backdrop.jpg"],
+                "video": [
+                    { "codec_name": "png", "height": 500 },
+                    { "codec_name": "hevc", "height": 2160 }
+                ],
+                "audio": [
+                    {
+                        "codec_name": "ac3",
+                        "channels": 6,
+                        "channel_layout": "5.1(side)",
+                        "tags": { "language": "eng" }
+                    },
+                    {
+                        "codec_name": "aac",
+                        "channels": 2,
+                        "tags": { "language": "spa" }
+                    }
+                ],
+                "subtitles": [
+                    { "tags": { "language": "eng" } },
+                    { "tags": { "language": "fre" } }
+                ]
+            },
+            "movie_data": {
+                "name": "Inception",
+                "container_extension": "mkv"
+            }
+        });
+
+        let detail = parse_movie_detail_json("55", &json);
+        assert_eq!(detail.id, "55");
+        assert_eq!(detail.name, "Inception");
+        assert_eq!(detail.duration_secs, 8880);
+        assert_eq!(detail.duration, "2 h 28 min");
+        assert_eq!(detail.picture, "4K • HEVC");
+        assert_eq!(detail.sound, "English • 5.1 • Dolby Digital");
+        assert_eq!(detail.audio_language, "English");
+        assert_eq!(detail.audio_languages, vec!["English", "Spanish"]);
+        assert_eq!(detail.subtitles, vec!["English", "French"]);
+        assert_eq!(detail.country, "United States");
+        assert_eq!(detail.backdrop, "https://img.example/backdrop.jpg");
+        assert_eq!(detail.release_date, "2010-07-16");
+        assert_eq!(detail.year, "2010");
+        assert_eq!(detail.ext, "mkv");
+
+        // 1080p HD + clock_to_secs fallback when duration_secs omitted
+        let json_1080 = serde_json::json!({
+            "info": {
+                "duration": "00:48:00",
+                "video": { "codec_name": "h264", "height": 1080 }
+            },
+            "movie_data": {}
+        });
+        let d2 = parse_movie_detail_json("56", &json_1080);
+        assert_eq!(d2.duration_secs, 2880);
+        assert_eq!(d2.duration, "48 min");
+        assert_eq!(d2.picture, "1080p HD • H.264");
+        assert_eq!(d2.ext, "mp4");
+    }
+
+    #[test]
+    fn parse_series_detail_json_handles_object_and_array_episodes() {
+        let obj_json = serde_json::json!({
+            "info": {
+                "name": "Dark",
+                "plot": "Time travel.",
+                "releaseDate": "2017-12-01",
+                "episode_run_time": 53,
+                "cover": "https://img.example/dark.jpg",
+                "backdrop_path": ["https://img.example/dark-bg.jpg"]
+            },
+            "episodes": {
+                "1": [
+                    {
+                        "id": "101",
+                        "episode_num": 1,
+                        "title": "Secrets",
+                        "container_extension": "mkv",
+                        "info": {
+                            "plot": "A boy vanishes.",
+                            "duration": "00:51:00",
+                            "movie_image": "https://img.example/ep1.jpg"
+                        }
+                    }
+                ]
+            }
+        });
+        let s1 = parse_series_detail_json("10", &obj_json);
+        assert_eq!(s1.episode_run_time, 53);
+        assert_eq!(s1.backdrop, "https://img.example/dark-bg.jpg");
+        assert_eq!(s1.release_date, "2017-12-01");
+        assert_eq!(s1.year, "2017");
+        assert_eq!(s1.seasons.len(), 1);
+        assert_eq!(s1.seasons[0].episodes[0].plot, "A boy vanishes.");
+        assert_eq!(s1.seasons[0].episodes[0].duration_secs, 3060);
+        assert_eq!(s1.seasons[0].episodes[0].duration, "51 min");
+        assert_eq!(s1.seasons[0].episodes[0].image, "https://img.example/ep1.jpg");
+        assert_eq!(s1.seasons[0].episodes[0].season, 1);
+
+        // Flat array of episode objects
+        let arr_json = serde_json::json!({
+            "info": { "name": "Mini" },
+            "episodes": [
+                { "id": "201", "season": 2, "episode_num": 1, "title": "S2E1" },
+                { "id": "202", "season": 1, "episode_num": 1, "title": "S1E1" }
+            ]
+        });
+        let s2 = parse_series_detail_json("20", &arr_json);
+        assert_eq!(s2.seasons.len(), 2);
+        assert_eq!(s2.seasons[0].season, 1);
+        assert_eq!(s2.seasons[0].episodes[0].id, "202");
+        assert_eq!(s2.seasons[1].season, 2);
+        assert_eq!(s2.seasons[1].episodes[0].id, "201");
+    }
+
+    #[test]
+    fn decode_base64_safe_handles_plain_valid_and_invalid() {
+        assert_eq!(decode_base64_safe("Hannity"), "Hannity");
+        assert_eq!(decode_base64_safe("News"), "News");
+        assert_eq!(decode_base64_safe("  V29ybGQgTmV3cw==  "), "World News");
+        // Invalid UTF-8 bytes (0xFF, 0xFE, 0xFD) -> "/+79"
+        assert_eq!(decode_base64_safe("//79"), "//79");
+        // Control byte 0x01 in decoded string ("A\x01B" -> "QQFC")
+        assert_eq!(decode_base64_safe("QQFC"), "QQFC");
+        // Whitespace-only decoded ("   " -> "ICAg")
+        assert_eq!(decode_base64_safe("ICAg"), "ICAg");
+    }
+
+    #[test]
+    fn parse_short_epg_decodes_filters_dedups_and_sorts() {
+        let body = r#"{
+            "epg_listings": [
+                {
+                    "title": "TGF0ZSBTaG93",
+                    "description": "TmlnaHRseSByZWNhcA==",
+                    "start_timestamp": "1700007200",
+                    "stop_timestamp": "1700010800"
+                },
+                {
+                    "title": "Expired Show",
+                    "description": "Old",
+                    "start_timestamp": 1700000000,
+                    "stop_timestamp": 1700003600
+                },
+                {
+                    "title": "Hannity",
+                    "description": "",
+                    "start_timestamp": 1700003600
+                },
+                {
+                    "title": "Duplicate Start",
+                    "description": "Ignored",
+                    "start_timestamp": "1700003600",
+                    "stop_timestamp": "1700007200"
+                },
+                {
+                    "title": "   ",
+                    "description": "No title",
+                    "start_timestamp": 1700010800,
+                    "stop_timestamp": 1700014400
+                }
+            ]
+        }"#;
+        let progs = parse_short_epg(body, "src1", "cnn.us", 1700003600 * 1000);
+        assert_eq!(progs.len(), 2);
+        assert_eq!(progs[0].id, "short:src1:cnn.us:1700003600");
+        assert_eq!(progs[0].channel_tvg_id, "cnn.us");
+        assert_eq!(progs[0].title, "Hannity");
+        assert_eq!(progs[0].start_utc_ms, 1700003600 * 1000);
+        assert_eq!(progs[0].stop_utc_ms, 1700007200 * 1000);
+
+        assert_eq!(progs[1].id, "short:src1:cnn.us:1700007200");
+        assert_eq!(progs[1].title, "Late Show");
+        assert_eq!(progs[1].description, "Nightly recap");
+    }
+
+    #[test]
+    fn parse_simple_data_table_supports_utc_strings_and_window() {
+        let body = r#"{
+            "epg_listings": [
+                {
+                    "title": "V29ybGQgTmV3cw==",
+                    "description": "Live coverage",
+                    "start": "2026-12-03 12:00:00",
+                    "end": "2026-12-03 13:00:00"
+                },
+                {
+                    "title": "Outside Window",
+                    "start": "2026-12-03 09:00:00",
+                    "end": "2026-12-03 10:00:00"
+                },
+                {
+                    "title": "Morning Briefing",
+                    "start": "2026-12-03 11:00:00"
+                }
+            ]
+        }"#;
+        let from_ms = NaiveDateTime::parse_from_str("2026-12-03 10:30:00", "%Y-%m-%d %H:%M:%S")
+            .unwrap()
+            .and_utc()
+            .timestamp_millis();
+        let to_ms = NaiveDateTime::parse_from_str("2026-12-03 14:00:00", "%Y-%m-%d %H:%M:%S")
+            .unwrap()
+            .and_utc()
+            .timestamp_millis();
+        let progs = parse_simple_data_table(body, "src1", "bbc.uk", from_ms, to_ms);
+        assert_eq!(progs.len(), 2);
+        assert_eq!(progs[0].title, "Morning Briefing");
+        assert_eq!(progs[0].stop_utc_ms - progs[0].start_utc_ms, 3600 * 1000);
+        assert_eq!(progs[1].title, "World News");
+        assert_eq!(progs[1].description, "Live coverage");
     }
 }

@@ -1,22 +1,184 @@
 import { api } from "../api/tauri";
 import { store } from "../state/store";
-import { clear, el, formatDurationSec, showToast } from "../utils/dom";
+import { vodContinuity } from "../state/vodContinuity";
+import type { ChannelItem, EpgProgram } from "../types";
+import { clear, el, formatDurationSec, formatTime, showToast } from "../utils/dom";
 
-export function createBottomBanner(onTuneChannel: (id: string) => void): HTMLElement {
+const LANGUAGE_NAMES: Record<string, string> = {
+  eng: "English",
+  en: "English",
+  spa: "Spanish",
+  es: "Spanish",
+  fre: "French",
+  fra: "French",
+  fr: "French",
+  ger: "German",
+  deu: "German",
+  de: "German",
+  ita: "Italian",
+  it: "Italian",
+  por: "Portuguese",
+  pt: "Portuguese",
+  ara: "Arabic",
+  ar: "Arabic",
+  hin: "Hindi",
+  hi: "Hindi",
+  chi: "Chinese",
+  zho: "Chinese",
+  zh: "Chinese",
+  jpn: "Japanese",
+  ja: "Japanese",
+  kor: "Korean",
+  ko: "Korean",
+  rus: "Russian",
+  ru: "Russian",
+  dut: "Dutch",
+  nld: "Dutch",
+  nl: "Dutch",
+  pol: "Polish",
+  pl: "Polish",
+  tur: "Turkish",
+  tr: "Turkish",
+  gre: "Greek",
+  ell: "Greek",
+  el: "Greek",
+  swe: "Swedish",
+  sv: "Swedish",
+  urd: "Urdu",
+  ur: "Urdu",
+  per: "Persian",
+  fas: "Persian",
+  fa: "Persian",
+  heb: "Hebrew",
+  he: "Hebrew",
+  vie: "Vietnamese",
+  vi: "Vietnamese",
+  cze: "Czech",
+  ces: "Czech",
+  cs: "Czech",
+  hrv: "Croatian",
+  hr: "Croatian",
+  dan: "Danish",
+  da: "Danish",
+  rum: "Romanian",
+  ron: "Romanian",
+  ro: "Romanian",
+  bul: "Bulgarian",
+  bg: "Bulgarian",
+  nor: "Norwegian",
+  nob: "Norwegian",
+  nb: "Norwegian",
+  no: "Norwegian",
+  ukr: "Ukrainian",
+  uk: "Ukrainian",
+  ind: "Indonesian",
+  id: "Indonesian",
+  tha: "Thai",
+  th: "Thai",
+  tgl: "Tagalog",
+  tl: "Tagalog",
+  fil: "Filipino",
+  fin: "Finnish",
+  fi: "Finnish",
+  hun: "Hungarian",
+  hu: "Hungarian",
+  slo: "Slovak",
+  slk: "Slovak",
+  sk: "Slovak",
+  slv: "Slovenian",
+  sl: "Slovenian",
+  srp: "Serbian",
+  sr: "Serbian",
+  may: "Malay",
+  msa: "Malay",
+  ms: "Malay",
+  ben: "Bengali",
+  bn: "Bengali",
+  tam: "Tamil",
+  ta: "Tamil",
+  tel: "Telugu",
+  te: "Telugu",
+  cat: "Catalan",
+  ca: "Catalan",
+  est: "Estonian",
+  et: "Estonian",
+  lav: "Latvian",
+  lv: "Latvian",
+  lit: "Lithuanian",
+  lt: "Lithuanian",
+  ice: "Icelandic",
+  isl: "Icelandic",
+  is: "Icelandic",
+  qaa: "Original",
+  mul: "Multiple",
+};
+
+export function formatLanguageName(code: string): string {
+  const cleaned = (code || "").trim().toLowerCase();
+  if (!cleaned) return "";
+  const base = cleaned.split(/[-_]/)[0];
+  if (!base || base === "und" || base === "unk" || base === "mis" || base === "zxx") {
+    return "";
+  }
+  return LANGUAGE_NAMES[base] ?? base.toUpperCase();
+}
+
+function ensureRecPulseStyle(): void {
+  if (document.getElementById("echostream-rec-pulse-style")) return;
+  const style = document.createElement("style");
+  style.id = "echostream-rec-pulse-style";
+  style.textContent = `
+    @keyframes echoRecPulse {
+      0%, 100% { opacity: 1; box-shadow: 0 0 8px rgba(255, 69, 88, 0.55); }
+      50% { opacity: 0.6; box-shadow: 0 0 2px rgba(255, 69, 88, 0.25); }
+    }
+    .rec-pill-pulse {
+      animation: echoRecPulse 1.5s ease-in-out infinite;
+    }
+  `;
+  document.head.appendChild(style);
+}
+
+export function createBottomBanner(
+  onTuneChannel: (id: string) => void,
+  onStopVod?: () => void
+): HTMLElement {
+  ensureRecPulseStyle();
   const banner = el("footer", "bottom-banner glass-panel");
 
   const infoCol = el("div");
   infoCol.style.flex = "1";
   infoCol.style.minWidth = "0";
 
+  const titleRow = el("div");
+  titleRow.style.display = "flex";
+  titleRow.style.alignItems = "center";
+  titleRow.style.gap = "8px";
+  titleRow.style.minWidth = "0";
+
   const titleEl = el("div", "ch-name", "Select a channel to start streaming");
+  titleEl.style.flex = "1";
+  titleEl.style.minWidth = "0";
+
+  const recBadge = el("span", "search-badge rec-pill-pulse hidden", "⏺ REC");
+  recBadge.style.background = "rgba(255, 69, 88, 0.22)";
+  recBadge.style.borderColor = "rgba(255, 69, 88, 0.7)";
+  recBadge.style.color = "#ff8a96";
+
+  const timeshiftBadge = el("span", "search-badge hidden", "");
+  timeshiftBadge.style.background = "rgba(251, 191, 36, 0.18)";
+  timeshiftBadge.style.borderColor = "rgba(251, 191, 36, 0.55)";
+  timeshiftBadge.style.color = "var(--accent-amber)";
+
+  titleRow.append(titleEl, recBadge, timeshiftBadge);
+
   const subEl = el("div", "ch-sub", "D3D11 hardware acceleration & WASAPI audio");
   const track = el("div", "progress-track");
   track.style.marginTop = "6px";
   const fill = el("div", "progress-fill");
   fill.style.width = "0%";
   track.appendChild(fill);
-  infoCol.append(titleEl, subEl, track);
+  infoCol.append(titleRow, subEl, track);
 
   track.onclick = (e) => {
     const t = store.get().telemetry;
@@ -27,6 +189,19 @@ export function createBottomBanner(onTuneChannel: (id: string) => void): HTMLEle
   };
 
   const controls = el("div", "transport-controls");
+
+  const backToLiveBtn = el("button", "btn-primary hidden", "● Back to Live");
+
+  const stopVodBtn = el("button", "btn-danger hidden", "⏹ Stop (S)");
+  stopVodBtn.title = "Stop VOD and return to details (Esc / S)";
+  stopVodBtn.onclick = () => onStopVod?.();
+
+  const nextEpBtn = el("button", "btn-primary hidden", "⏭ Next Episode");
+  nextEpBtn.onclick = () => {
+    void vodContinuity.playNextEpisode().catch((err) => {
+      showToast(`Failed to play next episode: ${err}`, "error");
+    });
+  };
 
   const rewBtn = el("button", "btn-glass", "↺ 10s");
   rewBtn.onclick = () => api.seekRelative(-10);
@@ -64,46 +239,270 @@ export function createBottomBanner(onTuneChannel: (id: string) => void): HTMLEle
     store.set({ activeView: cur === "quick-guide" ? "live" : "quick-guide", drawerOpen: false });
   };
 
-  controls.append(rewBtn, playBtn, fwdBtn, muteBtn, volRange, tracksBtn, lastBtn, qgBtn);
+  controls.append(backToLiveBtn, stopVodBtn, nextEpBtn, rewBtn, playBtn, fwdBtn, muteBtn, volRange, tracksBtn, lastBtn, qgBtn);
   banner.append(infoCol, controls);
 
-  store.subscribe((s) => {
+  let epgChannelId: string | null = null;
+  let liveNowProg: EpgProgram | null = null;
+  let liveNowStartMs = 0;
+  let liveNowStopMs = 0;
+  let liveNextProg: EpgProgram | null = null;
+  let liveNextStartMs = 0;
+  let epgFetchSeq = 0;
+
+  const getChannelOffsetMs = (ch: ChannelItem): number => {
+    const s = store.get();
+    const globalOffsetMin = (s.display as { globalEpgOffsetMinutes?: number }).globalEpgOffsetMinutes ?? 0;
+    const src = s.sources.find((x) => x.id === ch.sourceId);
+    const sourceOffsetMin = src?.epgOffsetMinutes || 0;
+    return (sourceOffsetMin + globalOffsetMin + (ch.tvgShiftMinutes || 0)) * 60_000;
+  };
+
+  let lastVodEpisodeKey = "";
+  let cachedNextEpLabel: string | null = null;
+  let nextEpSeq = 0;
+
+  const syncVodButtons = () => {
+    const session = vodContinuity.getActiveSession();
+    const isVod = session !== null;
+    stopVodBtn.classList.toggle("hidden", !isVod);
+
+    if (!session || session.kind !== "episode") {
+      lastVodEpisodeKey = "";
+      cachedNextEpLabel = null;
+      nextEpBtn.classList.add("hidden");
+      return;
+    }
+
+    if (session.itemKey === lastVodEpisodeKey) {
+      if (cachedNextEpLabel) {
+        nextEpBtn.textContent = cachedNextEpLabel;
+        nextEpBtn.classList.remove("hidden");
+      } else {
+        nextEpBtn.classList.add("hidden");
+      }
+      return;
+    }
+
+    lastVodEpisodeKey = session.itemKey;
+    cachedNextEpLabel = null;
+    nextEpBtn.classList.add("hidden");
+    const seq = ++nextEpSeq;
+    void vodContinuity.getNextEpisodeInfo().then((info) => {
+      if (seq !== nextEpSeq) return;
+      const cur = vodContinuity.getActiveSession();
+      if (!cur || cur.itemKey !== session.itemKey) return;
+      if (info) {
+        cachedNextEpLabel = `⏭ Next: S${info.season}E${info.episode.num}`;
+        nextEpBtn.textContent = cachedNextEpLabel;
+        nextEpBtn.classList.remove("hidden");
+      } else {
+        cachedNextEpLabel = null;
+        nextEpBtn.classList.add("hidden");
+      }
+    });
+  };
+
+  vodContinuity.subscribe(() => {
+    syncVodButtons();
+  });
+
+  const renderBanner = () => {
+    syncVodButtons();
+    const s = store.get();
     const t = s.telemetry;
+    const nowMs = Date.now();
+
     titleEl.textContent = t.title || "EchoStreamTV Ready";
+    recBadge.classList.toggle("hidden", !t.isRecordingChannel);
+
+    if (t.timeshiftActive && !t.isCatchup) {
+      timeshiftBadge.textContent = `⏸ Timeshift (-${formatDurationSec(t.timeshiftBehindLiveSec)})`;
+      timeshiftBadge.classList.remove("hidden");
+    } else {
+      timeshiftBadge.classList.add("hidden");
+    }
+
+    if (t.isCatchup) {
+      backToLiveBtn.classList.remove("hidden");
+      backToLiveBtn.onclick = () => {
+        if (t.catchupChannelId) onTuneChannel(t.catchupChannelId);
+      };
+    } else if (t.timeshiftActive) {
+      backToLiveBtn.classList.remove("hidden");
+      backToLiveBtn.onclick = () => {
+        void api.timeshiftBackToLive();
+      };
+    } else {
+      backToLiveBtn.classList.add("hidden");
+    }
+
+    let pct = 0;
     if (t.errorMessage) {
-      subEl.textContent = t.errorMessage;
+      subEl.textContent = `${t.errorMessage}${t.problemHint ? " — " + t.problemHint : ""}`;
+      pct = t.duration > 0 ? Math.min(100, (t.timePos / t.duration) * 100) : 0;
+    } else if (t.isCatchup) {
+      const totalDur =
+        t.catchupStopMs > t.catchupStartMs
+          ? (t.catchupStopMs - t.catchupStartMs) / 1000
+          : Math.max(1, t.duration);
+      subEl.textContent = `↺ Catch-Up · ${formatDurationSec(t.catchupOffsetSec)} / ${formatDurationSec(totalDur)}`;
+      pct = totalDur > 0 ? Math.max(0, Math.min(100, (t.catchupOffsetSec / totalDur) * 100)) : 0;
+    } else if (t.timeshiftActive) {
+      const buf = Math.max(0, t.timeshiftBufferedSec);
+      const posInBuf = Math.max(0, buf - t.timeshiftBehindLiveSec);
+      subEl.textContent = `Timeshift · Buffered ${formatDurationSec(buf)} (${formatDurationSec(t.timeshiftBehindLiveSec)} behind live)`;
+      pct = buf > 0 ? Math.max(0, Math.min(100, (posInBuf / buf) * 100)) : 0;
     } else if (t.duration > 0) {
       subEl.textContent = `${formatDurationSec(t.timePos)} / ${formatDurationSec(t.duration)}`;
-    } else if (t.state === "playing") {
-      subEl.textContent = "Live Stream";
+      pct = Math.min(100, (t.timePos / t.duration) * 100);
+    } else if (t.state === "playing" || t.state === "paused") {
+      if (liveNowProg) {
+        subEl.textContent = `${liveNowProg.title} (${formatTime(liveNowStartMs)}–${formatTime(liveNowStopMs)})${
+          liveNextProg ? ` · Next: ${liveNextProg.title} (${formatTime(liveNextStartMs)})` : ""
+        }`;
+        const dur = Math.max(1, liveNowStopMs - liveNowStartMs);
+        pct = Math.max(0, Math.min(100, ((nowMs - liveNowStartMs) / dur) * 100));
+      } else if (liveNextProg) {
+        subEl.textContent = `Live Stream · Next: ${liveNextProg.title} (${formatTime(liveNextStartMs)})`;
+      } else {
+        subEl.textContent = "Live Stream";
+      }
     } else {
       subEl.textContent = "D3D11 hardware acceleration & WASAPI audio";
     }
 
-    const pct = t.duration > 0 ? Math.min(100, (t.timePos / t.duration) * 100) : 0;
     fill.style.width = `${pct}%`;
     playBtn.textContent = t.paused ? "▶" : "⏸";
     muteBtn.textContent = t.muted ? "🔇" : "🔊";
     volRange.value = String(t.volume);
-  });
+  };
+
+  const refreshLiveChannelEpg = async () => {
+    const s = store.get();
+    const chId = s.telemetry.channelId || s.currentChannelId;
+    if (!chId) {
+      liveNowProg = null;
+      liveNextProg = null;
+      epgChannelId = null;
+      renderBanner();
+      return;
+    }
+    const ch = store.getChannelById(chId);
+    if (!ch) {
+      liveNowProg = null;
+      liveNextProg = null;
+      renderBanner();
+      return;
+    }
+
+    const seq = ++epgFetchSeq;
+    const nowMs = Date.now();
+    const offsetMs = getChannelOffsetMs(ch);
+    const tvgIds = Array.from(
+      new Set([ch.tvgId, ch.tvgName, ch.providerName, ch.displayName].map((v) => v.trim()).filter(Boolean))
+    );
+
+    let progs: EpgProgram[] = [];
+    if (tvgIds.length > 0) {
+      try {
+        progs = await api.queryEpgWindow(
+          tvgIds,
+          nowMs - 3600_000,
+          nowMs + 6 * 3600_000,
+          Math.abs(offsetMs) + 60_000
+        );
+      } catch {
+        progs = [];
+      }
+    }
+
+    if (progs.length === 0) {
+      const src = s.sources.find((x) => x.id === ch.sourceId);
+      if (src?.sourceType === "xtream") {
+        try {
+          progs = await api.fetchChannelEpgFallback(ch.id, "short");
+        } catch {
+          progs = [];
+        }
+      }
+    }
+
+    if (seq !== epgFetchSeq) return;
+
+    let foundNow: EpgProgram | null = null;
+    let foundNowStart = 0;
+    let foundNowStop = 0;
+    let foundNext: EpgProgram | null = null;
+    let foundNextStart = Number.MAX_SAFE_INTEGER;
+    const tNow = Date.now();
+
+    for (const p of progs) {
+      const adjStart = p.startUtcMs + offsetMs;
+      const adjStop = p.stopUtcMs + offsetMs;
+      if (adjStart <= tNow && tNow < adjStop) {
+        foundNow = p;
+        foundNowStart = adjStart;
+        foundNowStop = adjStop;
+      } else if (adjStart >= tNow && adjStart < foundNextStart) {
+        foundNext = p;
+        foundNextStart = adjStart;
+      }
+    }
+
+    epgChannelId = ch.id;
+    liveNowProg = foundNow;
+    liveNowStartMs = foundNowStart;
+    liveNowStopMs = foundNowStop;
+    liveNextProg = foundNext;
+    liveNextStartMs = foundNext ? foundNextStart : 0;
+    renderBanner();
+  };
+
+  window.setInterval(() => {
+    void refreshLiveChannelEpg();
+  }, 30_000);
+
+  store.subscribe((s) => {
+    const chId = s.telemetry.channelId || s.currentChannelId;
+    if (chId !== epgChannelId) {
+      epgChannelId = chId;
+      liveNowProg = null;
+      liveNextProg = null;
+      void refreshLiveChannelEpg();
+    }
+    renderBanner();
+  }, ["telemetry", "prevChannelId", "currentChannelId", "display"]);
 
   return banner;
 }
 
 function openTrackPickerModal(): void {
-  const tracks = store.get().telemetry.tracks;
+  const telemetry = store.get().telemetry;
+  const tracks = telemetry.tracks;
   const backdrop = el("div", "modal-backdrop");
   const card = el("div", "modal-card glass-panel");
+
+  const closeModal = () => {
+    backdrop.remove();
+    store.popModal("tracks");
+  };
 
   const header = el("div", "panel-header");
   header.append(el("h3", "panel-title", "Audio & Subtitle Tracks"));
   const close = el("button", "btn-glass", "✕ Close");
-  close.onclick = () => {
-    backdrop.remove();
-    store.popModal("tracks");
-  };
+  close.onclick = closeModal;
   header.appendChild(close);
   card.appendChild(header);
+
+  if (telemetry.streamInfoLines.length) {
+    const infoBox = el("div", "setting-card");
+    infoBox.appendChild(el("strong", undefined, "Stream Info"));
+    for (const line of telemetry.streamInfoLines) {
+      infoBox.appendChild(el("div", "ch-sub", line));
+    }
+    card.appendChild(infoBox);
+  }
 
   if (!tracks.length) {
     card.appendChild(el("p", "panel-subtitle", "No selectable tracks reported for this stream."));
@@ -116,13 +515,15 @@ function openTrackPickerModal(): void {
     card.appendChild(subOff);
 
     for (const tr of tracks) {
-      const label = `[${tr.kind.toUpperCase()}] ${tr.title || tr.lang || `Track ${tr.id}`} ${tr.codec ? `(${tr.codec})` : ""}`;
+      const langName = formatLanguageName(tr.lang);
+      const displayName = tr.title || langName || `Track ${tr.id}`;
+      const codecPart = tr.codec ? ` (${tr.codec.toUpperCase()})` : "";
+      const label = `[${tr.kind.toUpperCase()}] ${displayName}${codecPart}`;
       const btn = el("button", tr.selected ? "btn-primary" : "btn-glass", label);
       btn.onclick = async () => {
         await api.selectTrack(tr.kind, tr.id);
         clear(card);
-        backdrop.remove();
-        store.popModal("tracks");
+        closeModal();
       };
       card.appendChild(btn);
     }
@@ -130,11 +531,8 @@ function openTrackPickerModal(): void {
 
   backdrop.appendChild(card);
   backdrop.onclick = (e) => {
-    if (e.target === backdrop) {
-      backdrop.remove();
-      store.popModal("tracks");
-    }
+    if (e.target === backdrop) closeModal();
   };
-  store.pushModal("tracks");
+  store.pushModal("tracks", closeModal);
   document.body.appendChild(backdrop);
 }

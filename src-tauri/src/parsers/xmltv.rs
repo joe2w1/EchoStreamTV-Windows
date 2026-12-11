@@ -1,5 +1,5 @@
-use std::collections::HashSet;
-use std::io::{BufReader, Read};
+use std::collections::{HashMap, HashSet};
+use std::io::{BufRead, BufReader, Read};
 
 use chrono::{FixedOffset, NaiveDateTime, TimeZone};
 use flate2::read::GzDecoder;
@@ -11,19 +11,37 @@ use crate::models::EpgProgram;
 
 pub fn parse_xmltv_time(raw: &str) -> Option<i64> {
     let s = raw.trim();
-    if s.len() < 14 {
-        return None;
-    }
-    let dt_part = &s[..14];
+    let dt_part = s.get(..14)?;
     let naive = NaiveDateTime::parse_from_str(dt_part, "%Y%m%d%H%M%S").ok()?;
-    let tz_part = s[14..].trim();
-    let offset_sec = if tz_part.len() >= 5 && (tz_part.starts_with('+') || tz_part.starts_with('-')) {
-        let sign = if tz_part.starts_with('-') { -1 } else { 1 };
-        let hh: i32 = tz_part[1..3].parse().ok()?;
-        let mm: i32 = tz_part[3..5].parse().ok()?;
-        sign * (hh * 3600 + mm * 60)
-    } else {
+    let tz_raw = s.get(14..)?.trim();
+    let offset_sec = if tz_raw.is_empty()
+        || tz_raw.eq_ignore_ascii_case("Z")
+        || tz_raw.eq_ignore_ascii_case("UTC")
+    {
         0
+    } else {
+        let tz_clean: String = tz_raw.chars().filter(|&c| c != ':').collect();
+        if tz_clean.starts_with('+') || tz_clean.starts_with('-') {
+            if tz_clean.len() < 5 {
+                return None;
+            }
+            let sign = if tz_clean.starts_with('-') { -1 } else { 1 };
+            let hh_str = tz_clean.get(1..3)?;
+            let mm_str = tz_clean.get(3..5)?;
+            if !hh_str.bytes().all(|b| b.is_ascii_digit())
+                || !mm_str.bytes().all(|b| b.is_ascii_digit())
+            {
+                return None;
+            }
+            let hh: i32 = hh_str.parse().ok()?;
+            let mm: i32 = mm_str.parse().ok()?;
+            if !(0..=23).contains(&hh) || !(0..=59).contains(&mm) {
+                return None;
+            }
+            sign * (hh * 3600 + mm * 60)
+        } else {
+            0
+        }
     };
     let offset = FixedOffset::east_opt(offset_sec)?;
     let dt = offset.from_local_datetime(&naive).single()?;
@@ -37,12 +55,13 @@ pub fn parse_xmltv_bytes(
     window_start_ms: i64,
     window_end_ms: i64,
 ) -> AppResult<Vec<EpgProgram>> {
-    if bytes.len() >= 2 && bytes[0] == 0x1f && bytes[1] == 0x8b {
-        let dec = GzDecoder::new(bytes);
-        parse_xmltv_reader(source_id, dec, allowed_tvg_ids, window_start_ms, window_end_ms)
-    } else {
-        parse_xmltv_reader(source_id, bytes, allowed_tvg_ids, window_start_ms, window_end_ms)
-    }
+    parse_xmltv_reader(
+        source_id,
+        bytes,
+        allowed_tvg_ids,
+        window_start_ms,
+        window_end_ms,
+    )
 }
 
 pub fn parse_xmltv_reader<R: Read>(
@@ -52,12 +71,79 @@ pub fn parse_xmltv_reader<R: Read>(
     window_start_ms: i64,
     window_end_ms: i64,
 ) -> AppResult<Vec<EpgProgram>> {
-    let buf_reader = BufReader::new(reader);
+    let mut out = Vec::new();
+    parse_xmltv_stream(
+        source_id,
+        reader,
+        allowed_tvg_ids,
+        window_start_ms,
+        window_end_ms,
+        5000,
+        |batch| {
+            out.extend_from_slice(batch);
+            Ok(())
+        },
+    )?;
+    Ok(out)
+}
+
+pub fn parse_xmltv_stream<R: Read, F: FnMut(&[EpgProgram]) -> AppResult<()>>(
+    source_id: &str,
+    reader: R,
+    allowed_tvg_ids: &HashSet<String>,
+    window_start_ms: i64,
+    window_end_ms: i64,
+    batch_size: usize,
+    on_batch: F,
+) -> AppResult<usize> {
+    let mut buf_reader = BufReader::with_capacity(64 * 1024, reader);
+    let is_gzip = {
+        let peek = buf_reader.fill_buf()?;
+        peek.len() >= 2 && peek[0] == 0x1f && peek[1] == 0x8b
+    };
+
+    if is_gzip {
+        let dec = GzDecoder::new(buf_reader);
+        let dec_reader = BufReader::with_capacity(64 * 1024, dec);
+        parse_xmltv_inner(
+            source_id,
+            dec_reader,
+            allowed_tvg_ids,
+            window_start_ms,
+            window_end_ms,
+            batch_size,
+            on_batch,
+        )
+    } else {
+        parse_xmltv_inner(
+            source_id,
+            buf_reader,
+            allowed_tvg_ids,
+            window_start_ms,
+            window_end_ms,
+            batch_size,
+            on_batch,
+        )
+    }
+}
+
+fn parse_xmltv_inner<B: BufRead, F: FnMut(&[EpgProgram]) -> AppResult<()>>(
+    source_id: &str,
+    buf_reader: B,
+    allowed_tvg_ids: &HashSet<String>,
+    window_start_ms: i64,
+    window_end_ms: i64,
+    batch_size: usize,
+    mut on_batch: F,
+) -> AppResult<usize> {
     let mut xml = Reader::from_reader(buf_reader);
     xml.config_mut().trim_text(true);
+    xml.config_mut().check_end_names = false;
 
+    let effective_batch = batch_size.max(1);
     let mut buf = Vec::with_capacity(4096);
-    let mut out = Vec::new();
+    let mut batch = Vec::with_capacity(effective_batch.min(5000));
+    let mut total = 0usize;
 
     #[derive(Default)]
     struct ProgBuilder {
@@ -71,15 +157,58 @@ pub fn parse_xmltv_reader<R: Read>(
         poster_url: String,
     }
 
+    let mut allowed_map: HashMap<String, String> = HashMap::new();
+    for raw in allowed_tvg_ids {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let lower = trimmed.to_lowercase();
+        allowed_map.entry(lower).or_insert_with(|| trimmed.to_string());
+        let collapsed = collapse_ws_lower(trimmed);
+        if !collapsed.is_empty() {
+            allowed_map
+                .entry(collapsed)
+                .or_insert_with(|| trimmed.to_string());
+        }
+        let norm = crate::parsers::search::normalize(trimmed);
+        if !norm.is_empty() {
+            allowed_map
+                .entry(norm)
+                .or_insert_with(|| trimmed.to_string());
+        }
+        let bare = crate::parsers::search::bare(trimmed);
+        if !bare.is_empty() {
+            allowed_map
+                .entry(bare)
+                .or_insert_with(|| trimmed.to_string());
+        }
+    }
+
     let mut cur: Option<ProgBuilder> = None;
+    let mut cur_channel_id: Option<String> = None;
+    let mut channel_display_names: HashMap<String, Vec<String>> = HashMap::new();
     let mut cur_tag = String::new();
     let mut seq = 0usize;
+    let mut consecutive_errors = 0usize;
 
     loop {
         match xml.read_event_into(&mut buf) {
             Ok(Event::Start(e)) => {
+                consecutive_errors = 0;
                 let name = String::from_utf8_lossy(e.name().as_ref()).to_string();
-                if name == "programme" {
+                if name == "channel" {
+                    cur_channel_id = None;
+                    for attr in e.attributes().flatten() {
+                        if attr.key.as_ref() == b"id" {
+                            let id = String::from_utf8_lossy(&attr.value).trim().to_lowercase();
+                            if !id.is_empty() {
+                                cur_channel_id = Some(id);
+                            }
+                        }
+                    }
+                    cur_tag = name;
+                } else if name == "programme" {
                     let mut pb = ProgBuilder::default();
                     for attr in e.attributes().flatten() {
                         let k = attr.key.as_ref();
@@ -94,7 +223,18 @@ pub fn parse_xmltv_reader<R: Read>(
                     if pb.stop_ms == 0 && pb.start_ms > 0 {
                         pb.stop_ms = pb.start_ms + 3600_000;
                     }
-                    let in_channels = allowed_tvg_ids.is_empty() || allowed_tvg_ids.contains(&pb.channel);
+                    let ch_lower = pb.channel.to_lowercase();
+                    let ch_collapsed = collapse_ws_lower(&pb.channel);
+                    let ch_norm = crate::parsers::search::normalize(&pb.channel);
+                    let ch_bare = crate::parsers::search::bare(&pb.channel);
+                    let in_channels = allowed_map.is_empty()
+                        || allowed_map.contains_key(&ch_lower)
+                        || allowed_map.contains_key(&ch_collapsed)
+                        || (!ch_norm.is_empty() && allowed_map.contains_key(&ch_norm))
+                        || (!ch_bare.is_empty() && allowed_map.contains_key(&ch_bare))
+                        || channel_display_names
+                            .get(&ch_lower)
+                            .is_some_and(|dns| dns.iter().any(|dn| allowed_map.contains_key(dn)));
                     let in_window = pb.stop_ms > window_start_ms && pb.start_ms < window_end_ms;
                     if in_channels && in_window && !pb.channel.is_empty() {
                         cur = Some(pb);
@@ -109,11 +249,12 @@ pub fn parse_xmltv_reader<R: Read>(
                             }
                         }
                     }
-                } else if cur.is_some() {
+                } else if cur.is_some() || cur_channel_id.is_some() {
                     cur_tag = name;
                 }
             }
             Ok(Event::Empty(e)) => {
+                consecutive_errors = 0;
                 if e.name().as_ref() == b"icon" {
                     if let Some(ref mut pb) = cur {
                         for attr in e.attributes().flatten() {
@@ -125,8 +266,37 @@ pub fn parse_xmltv_reader<R: Read>(
                 }
             }
             Ok(Event::Text(e)) => {
+                consecutive_errors = 0;
+                let txt = e
+                    .unescape()
+                    .map(|c| c.into_owned())
+                    .unwrap_or_else(|_| String::from_utf8_lossy(e.as_ref()).into_owned());
+                if let Some(ref cid) = cur_channel_id {
+                    if cur_tag == "display-name" {
+                        let entry = channel_display_names.entry(cid.clone()).or_default();
+                        push_display_name_variants(entry, &txt);
+                    }
+                }
                 if let Some(ref mut pb) = cur {
-                    let txt = e.unescape().map(|c| c.into_owned()).unwrap_or_default();
+                    match cur_tag.as_str() {
+                        "title" if pb.title.is_empty() => pb.title = txt,
+                        "desc" if pb.desc.is_empty() => pb.desc = txt,
+                        "category" if pb.category.is_empty() => pb.category = txt,
+                        "episode-num" if pb.episode.is_empty() => pb.episode = normalize_episode(&txt),
+                        _ => {}
+                    }
+                }
+            }
+            Ok(Event::CData(e)) => {
+                consecutive_errors = 0;
+                let txt = String::from_utf8_lossy(e.as_ref()).trim().to_string();
+                if let Some(ref cid) = cur_channel_id {
+                    if cur_tag == "display-name" {
+                        let entry = channel_display_names.entry(cid.clone()).or_default();
+                        push_display_name_variants(entry, &txt);
+                    }
+                }
+                if let Some(ref mut pb) = cur {
                     match cur_tag.as_str() {
                         "title" if pb.title.is_empty() => pb.title = txt,
                         "desc" if pb.desc.is_empty() => pb.desc = txt,
@@ -137,36 +307,135 @@ pub fn parse_xmltv_reader<R: Read>(
                 }
             }
             Ok(Event::End(e)) => {
+                consecutive_errors = 0;
                 let name = String::from_utf8_lossy(e.name().as_ref()).to_string();
-                if name == "programme" {
+                if name == "channel" {
+                    cur_channel_id = None;
+                } else if name == "programme" {
                     if let Some(pb) = cur.take() {
                         if !pb.title.is_empty() {
-                            seq += 1;
-                            out.push(EpgProgram {
-                                id: format!("{source_id}:{}:{}:{}", pb.channel, pb.start_ms, seq),
-                                source_id: source_id.to_string(),
-                                channel_tvg_id: pb.channel,
-                                title: pb.title,
-                                description: pb.desc,
-                                start_utc_ms: pb.start_ms,
-                                stop_utc_ms: pb.stop_ms,
-                                category: pb.category,
-                                episode: pb.episode,
-                                poster_url: pb.poster_url,
-                            });
+                            let target_ids = resolve_target_channel_ids(
+                                &pb.channel,
+                                &allowed_map,
+                                &channel_display_names,
+                            );
+                            for target_id in target_ids {
+                                seq += 1;
+                                batch.push(EpgProgram {
+                                    id: format!("{source_id}:{target_id}:{}:{seq}", pb.start_ms),
+                                    source_id: source_id.to_string(),
+                                    channel_tvg_id: target_id,
+                                    title: pb.title.clone(),
+                                    description: pb.desc.clone(),
+                                    start_utc_ms: pb.start_ms,
+                                    stop_utc_ms: pb.stop_ms,
+                                    category: pb.category.clone(),
+                                    episode: pb.episode.clone(),
+                                    poster_url: pb.poster_url.clone(),
+                                });
+                                if batch.len() >= effective_batch {
+                                    on_batch(&batch)?;
+                                    total += batch.len();
+                                    batch.clear();
+                                }
+                            }
                         }
                     }
                 }
                 cur_tag.clear();
             }
             Ok(Event::Eof) => break,
-            Err(_) => break,
+            Err(quick_xml::Error::Io(_)) => break,
+            Err(_) => {
+                consecutive_errors += 1;
+                if consecutive_errors > 64 {
+                    break;
+                }
+            }
             _ => {}
         }
         buf.clear();
     }
 
-    Ok(out)
+    if !batch.is_empty() {
+        on_batch(&batch)?;
+        total += batch.len();
+        batch.clear();
+    }
+
+    Ok(total)
+}
+
+fn collapse_ws_lower(s: &str) -> String {
+    s.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+fn push_display_name_variants(out: &mut Vec<String>, raw: &str) {
+    let dn_raw = raw.trim().to_lowercase();
+    if !dn_raw.is_empty() && !out.contains(&dn_raw) {
+        out.push(dn_raw);
+    }
+    let dn_collapsed = collapse_ws_lower(raw);
+    if !dn_collapsed.is_empty() && !out.contains(&dn_collapsed) {
+        out.push(dn_collapsed);
+    }
+    let dn_norm = crate::parsers::search::normalize(raw);
+    if !dn_norm.is_empty() && !out.contains(&dn_norm) {
+        out.push(dn_norm);
+    }
+    let dn_bare = crate::parsers::search::bare(raw);
+    if !dn_bare.is_empty() && !out.contains(&dn_bare) {
+        out.push(dn_bare);
+    }
+}
+
+fn resolve_target_channel_ids(
+    channel_raw: &str,
+    allowed_map: &HashMap<String, String>,
+    channel_display_names: &HashMap<String, Vec<String>>,
+) -> Vec<String> {
+    let trimmed = channel_raw.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    if allowed_map.is_empty() {
+        return vec![trimmed.to_string()];
+    }
+
+    let mut targets = Vec::new();
+    let mut seen_lower = HashSet::new();
+    let ch_lower = trimmed.to_lowercase();
+    let ch_collapsed = collapse_ws_lower(trimmed);
+    let ch_norm = crate::parsers::search::normalize(trimmed);
+    let ch_bare = crate::parsers::search::bare(trimmed);
+
+    if allowed_map.contains_key(&ch_lower) || allowed_map.contains_key(&ch_collapsed) {
+        if seen_lower.insert(ch_lower.clone()) {
+            targets.push(trimmed.to_string());
+        }
+    } else if let Some(canonical) = allowed_map
+        .get(&ch_norm)
+        .or_else(|| allowed_map.get(&ch_bare))
+    {
+        if seen_lower.insert(canonical.to_lowercase()) {
+            targets.push(canonical.clone());
+        }
+    }
+
+    if let Some(dns) = channel_display_names.get(&ch_lower) {
+        for dn in dns {
+            if let Some(canonical) = allowed_map.get(dn) {
+                if seen_lower.insert(canonical.to_lowercase()) {
+                    targets.push(canonical.clone());
+                }
+            }
+        }
+    }
+
+    targets
 }
 
 fn normalize_episode(raw: &str) -> String {
@@ -208,5 +477,181 @@ mod tests {
         assert_eq!(progs.len(), 1);
         assert_eq!(progs[0].title, "Live News");
         assert_eq!(progs[0].episode, "S1E5");
+    }
+
+    #[test]
+    fn parses_cdata_and_case_insensitive_display_name_matching() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+        <tv>
+          <channel id="CNN.US">
+            <display-name><![CDATA[CNN International]]></display-name>
+          </channel>
+          <channel id="BBC.UK">
+            <display-name>BBC One</display-name>
+          </channel>
+          <programme start="20261203120000 +0000" stop="20261203130000 +0000" channel="cnn.us">
+            <title><![CDATA[World Report]]></title>
+            <desc><![CDATA[Top stories & headlines]]></desc>
+            <category><![CDATA[News]]></category>
+            <episode-num system="xmltv_ns"><![CDATA[1.2.]]></episode-num>
+          </programme>
+          <programme start="20261203120000 +0000" stop="20261203130000 +0000" channel="bbc.uk">
+            <title><![CDATA[Evening News]]></title>
+          </programme>
+        </tv>"#;
+        let mut allowed = HashSet::new();
+        allowed.insert("  cnn international  ".to_string());
+        allowed.insert("BBC.UK".to_string());
+        let start = parse_xmltv_time("20261203110000 +0000").unwrap();
+        let stop = parse_xmltv_time("20261203140000 +0000").unwrap();
+        let progs = parse_xmltv_bytes("s1", xml.as_bytes(), &allowed, start, stop).unwrap();
+        assert_eq!(progs.len(), 2);
+        assert_eq!(progs[0].title, "World Report");
+        assert_eq!(progs[0].description, "Top stories & headlines");
+        assert_eq!(progs[0].category, "News");
+        assert_eq!(progs[0].episode, "S2E3");
+        assert_eq!(progs[1].title, "Evening News");
+    }
+
+    #[test]
+    fn parses_colon_tz_and_gzip_streaming_batches() {
+        assert_eq!(
+            parse_xmltv_time("20261203120000 +01:00"),
+            parse_xmltv_time("20261203120000 +0100")
+        );
+        assert_eq!(
+            parse_xmltv_time("20261203120000 -05:00"),
+            parse_xmltv_time("20261203120000 -0500")
+        );
+
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+        <tv>
+          <programme start="20261203120000 +01:00" stop="20261203130000 +01:00" channel="ch1">
+            <title>Show A</title>
+          </programme>
+          <programme start="20261203130000 +01:00" stop="20261203140000 +01:00" channel="ch1">
+            <title>Show B</title>
+          </programme>
+          <programme start="20261203140000 +01:00" stop="20261203150000 +01:00" channel="ch1">
+            <title>Show C</title>
+          </programme>
+        </tv>"#;
+
+        use flate2::{write::GzEncoder, Compression};
+        use std::io::Write;
+        let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(xml.as_bytes()).unwrap();
+        let gz_bytes = enc.finish().unwrap();
+
+        let start = parse_xmltv_time("20261203100000 +0000").unwrap();
+        let stop = parse_xmltv_time("20261203160000 +0000").unwrap();
+        let allowed = HashSet::new();
+
+        let mut batch_sizes = Vec::new();
+        let total = parse_xmltv_stream(
+            "s1",
+            std::io::Cursor::new(gz_bytes),
+            &allowed,
+            start,
+            stop,
+            2,
+            |batch| {
+                batch_sizes.push(batch.len());
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        assert_eq!(total, 3);
+        assert_eq!(batch_sizes, vec![2, 1]);
+    }
+
+    #[test]
+    fn canonicalizes_channel_id_from_display_name() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+        <tv>
+          <channel id="CNN.US">
+            <display-name>CNN International</display-name>
+          </channel>
+          <programme start="20261203120000 +0000" stop="20261203130000 +0000" channel="CNN.US">
+            <title>Global Briefing</title>
+          </programme>
+        </tv>"#;
+        let mut allowed = HashSet::new();
+        allowed.insert("CNN International".to_string());
+        let start = parse_xmltv_time("20261203110000 +0000").unwrap();
+        let stop = parse_xmltv_time("20261203140000 +0000").unwrap();
+        let progs = parse_xmltv_bytes("s1", xml.as_bytes(), &allowed, start, stop).unwrap();
+        assert_eq!(progs.len(), 1);
+        assert_eq!(progs[0].channel_tvg_id.to_lowercase(), "cnn international");
+        assert_eq!(progs[0].channel_tvg_id, "CNN International");
+    }
+
+    #[test]
+    fn parses_timezone_variants_and_rejects_invalid_offsets() {
+        let t_plus1_colon = parse_xmltv_time("20261203120000 +01:00").unwrap();
+        let t_plus1_nospace = parse_xmltv_time("20261203120000+01:00").unwrap();
+        let t_plus1_compact = parse_xmltv_time("20261203120000 +0100").unwrap();
+        assert_eq!(t_plus1_colon, t_plus1_nospace);
+        assert_eq!(t_plus1_colon, t_plus1_compact);
+
+        let t_minus5_colon = parse_xmltv_time("20261203120000 -05:00").unwrap();
+        let t_minus5_compact = parse_xmltv_time("20261203120000 -0500").unwrap();
+        assert_eq!(t_minus5_colon, t_minus5_compact);
+        assert_eq!(t_minus5_colon - t_plus1_colon, 6 * 3600 * 1000);
+
+        let t_z = parse_xmltv_time("20261203120000Z").unwrap();
+        let t_utc = parse_xmltv_time("20261203120000 UTC").unwrap();
+        let t_plus0 = parse_xmltv_time("20261203120000 +0000").unwrap();
+        assert_eq!(t_z, t_plus0);
+        assert_eq!(t_utc, t_plus0);
+
+        assert_eq!(parse_xmltv_time("20261203120000 +25:00"), None);
+        assert_eq!(parse_xmltv_time("20261203120000 +01:99"), None);
+        assert_eq!(parse_xmltv_time("20261203120000 +01"), None);
+    }
+
+    #[test]
+    fn matches_normalized_tvg_name_and_channel_name_fallback() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+        <tv>
+          <channel id="cowboy.ch">
+            <display-name>The Cowboy Channel</display-name>
+          </channel>
+          <programme start="20261203120000 +0000" stop="20261203130000 +0000" channel="cowboy.ch">
+            <title>Rodeo Today</title>
+          </programme>
+        </tv>"#;
+        let mut allowed = HashSet::new();
+        allowed.insert("US | The Cowboy Channel".to_string());
+        let start = parse_xmltv_time("20261203110000 +0000").unwrap();
+        let stop = parse_xmltv_time("20261203140000 +0000").unwrap();
+        let progs = parse_xmltv_bytes("s1", xml.as_bytes(), &allowed, start, stop).unwrap();
+        assert_eq!(progs.len(), 1);
+        assert_eq!(progs[0].channel_tvg_id, "US | The Cowboy Channel");
+        assert_eq!(progs[0].title, "Rodeo Today");
+    }
+
+    #[test]
+    fn handles_unescaped_ampersand_and_mismatched_end_tag() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+        <tv>
+          <programme start="20261203120000 +0000" stop="20261203130000 +0000" channel="cnn.us">
+            <title>News & Weather</title>
+            <desc>Live coverage & updates</wrong_desc>
+          </programme>
+          <programme start="20261203130000 +0000" stop="20261203140000 +0000" channel="cnn.us">
+            <title>Evening Show</title>
+          </programme>
+        </tv>"#;
+        let mut allowed = HashSet::new();
+        allowed.insert("cnn.us".to_string());
+        let start = parse_xmltv_time("20261203110000 +0000").unwrap();
+        let stop = parse_xmltv_time("20261203150000 +0000").unwrap();
+        let progs = parse_xmltv_bytes("s1", xml.as_bytes(), &allowed, start, stop).unwrap();
+        assert_eq!(progs.len(), 2);
+        assert_eq!(progs[0].title, "News & Weather");
+        assert_eq!(progs[0].description, "Live coverage & updates");
+        assert_eq!(progs[1].title, "Evening Show");
     }
 }

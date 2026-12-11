@@ -1,19 +1,29 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, MutexGuard};
+use std::time::Instant;
 
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 
 use crate::error::AppResult;
 use crate::models::{
-    ChannelEditInput, ChannelGroup, ChannelItem, DisplaySettings, EpgProgram, NameCleanupConfig,
-    PlaybackSettings, ReminderItem, SourceSummary, SourceType, VodResumeEntry, VodWatchlistEntry,
+    CatalogStats, ChannelEditInput, ChannelGroup, ChannelItem, ChannelSearchHit, DisplaySettings,
+    EpgProgram, EpgSearchHit, GroupSearchHit, NameCleanupConfig, PlaybackSettings, ReminderItem,
+    SourceSummary, SourceType, UnifiedSearchResults, VodCategory, VodEpisode, VodLanguageCount,
+    VodMovieDetail, VodResumeEntry, VodSearchHit, VodSeason, VodSeriesDetail, VodTitle,
+    VodTitlePage, VodWatchlistEntry,
 };
 use crate::parsers::cleanup;
+use crate::parsers::m3u::{classify_m3u_entry, m3u_group_id, M3uMediaKind, ParsedM3uVodItem};
+use crate::parsers::search;
+use crate::parsers::vod_languages;
 use crate::security::vault;
 
 pub struct Database {
-    conn: Mutex<Connection>,
+    writer: Mutex<Connection>,
+    readers: Vec<Mutex<Connection>>,
+    read_idx: AtomicUsize,
 }
 
 #[derive(Debug, Clone)]
@@ -51,156 +61,68 @@ impl Database {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let conn = Connection::open(path)?;
-        conn.execute_batch(
+        let mut writer = Connection::open(path)?;
+        writer.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
+             PRAGMA cache_size = -64000;
+             PRAGMA temp_store = MEMORY;
+             PRAGMA mmap_size = 268435456;
+             PRAGMA busy_timeout = 5000;
+             PRAGMA journal_size_limit = 67108864;
              PRAGMA foreign_keys = ON;",
         )?;
-        let db = Self {
-            conn: Mutex::new(conn),
-        };
-        db.migrate()?;
-        Ok(db)
+        migrate_conn(&mut writer)?;
+
+        let mut readers = Vec::with_capacity(crate::db::DB_READ_POOL_SIZE);
+        for _ in 0..crate::db::DB_READ_POOL_SIZE {
+            let rconn = Connection::open_with_flags(
+                path,
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )?;
+            rconn.execute_batch(
+                "PRAGMA query_only = ON;
+                 PRAGMA cache_size = -64000;
+                 PRAGMA temp_store = MEMORY;
+                 PRAGMA mmap_size = 268435456;
+                 PRAGMA busy_timeout = 5000;
+                 PRAGMA foreign_keys = ON;",
+            )?;
+            readers.push(Mutex::new(rconn));
+        }
+
+        Ok(Self {
+            writer: Mutex::new(writer),
+            readers,
+            read_idx: AtomicUsize::new(0),
+        })
     }
 
     pub fn open_in_memory() -> AppResult<Self> {
-        let conn = Connection::open_in_memory()?;
-        conn.execute_batch("PRAGMA foreign_keys = ON;")?;
-        let db = Self {
-            conn: Mutex::new(conn),
-        };
-        db.migrate()?;
-        Ok(db)
+        let mut writer = Connection::open_in_memory()?;
+        writer.execute_batch(
+            "PRAGMA temp_store = MEMORY;
+             PRAGMA foreign_keys = ON;",
+        )?;
+        migrate_conn(&mut writer)?;
+        Ok(Self {
+            writer: Mutex::new(writer),
+            readers: Vec::new(),
+            read_idx: AtomicUsize::new(0),
+        })
     }
 
-    fn migrate(&self) -> AppResult<()> {
-        let conn = self.conn.lock().unwrap();
-        conn.execute_batch(
-            r#"
-            CREATE TABLE IF NOT EXISTS sources (
-                id TEXT PRIMARY KEY,
-                name TEXT NOT NULL,
-                source_type TEXT NOT NULL,
-                display_host TEXT NOT NULL,
-                slot INTEGER NOT NULL,
-                is_active INTEGER NOT NULL DEFAULT 1,
-                is_primary INTEGER NOT NULL DEFAULT 0,
-                epg_offset_minutes INTEGER NOT NULL DEFAULT 0,
-                user_agent TEXT NOT NULL DEFAULT '',
-                referrer TEXT NOT NULL DEFAULT '',
-                last_sync_ms INTEGER NOT NULL DEFAULT 0,
-                expiry_epoch INTEGER,
-                max_connections INTEGER,
-                server_offset_sec INTEGER NOT NULL DEFAULT 0,
-                has_epg_url INTEGER NOT NULL DEFAULT 0
-            );
-
-            CREATE TABLE IF NOT EXISTS groups (
-                id TEXT PRIMARY KEY,
-                source_id TEXT NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
-                raw_id TEXT NOT NULL,
-                name TEXT NOT NULL,
-                order_index INTEGER NOT NULL DEFAULT 0,
-                is_hidden INTEGER NOT NULL DEFAULT 0
-            );
-
-            CREATE TABLE IF NOT EXISTS channels (
-                id TEXT PRIMARY KEY,
-                source_id TEXT NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
-                group_id TEXT NOT NULL,
-                group_title TEXT NOT NULL,
-                provider_name TEXT NOT NULL,
-                stream_id TEXT NOT NULL,
-                stream_url_dpapi BLOB,
-                logo_url TEXT NOT NULL DEFAULT '',
-                tvg_id TEXT NOT NULL DEFAULT '',
-                tvg_name TEXT NOT NULL DEFAULT '',
-                channel_number INTEGER NOT NULL DEFAULT 0,
-                user_agent TEXT NOT NULL DEFAULT '',
-                http_referrer TEXT NOT NULL DEFAULT '',
-                catchup_type TEXT NOT NULL DEFAULT '',
-                catchup_days INTEGER NOT NULL DEFAULT 0,
-                catchup_source TEXT NOT NULL DEFAULT '',
-                tvg_shift_minutes INTEGER NOT NULL DEFAULT 0,
-                hls_audio_fallback INTEGER NOT NULL DEFAULT 0
-            );
-
-            CREATE INDEX IF NOT EXISTS idx_channels_source ON channels(source_id);
-            CREATE INDEX IF NOT EXISTS idx_channels_group ON channels(group_id);
-
-            CREATE TABLE IF NOT EXISTS channel_edits (
-                channel_ref TEXT PRIMARY KEY,
-                is_favorite INTEGER NOT NULL DEFAULT 0,
-                favorite_order INTEGER,
-                is_hidden INTEGER NOT NULL DEFAULT 0,
-                custom_name TEXT,
-                group_order INTEGER,
-                is_locked INTEGER NOT NULL DEFAULT 0
-            );
-
-            CREATE TABLE IF NOT EXISTS epg_programs (
-                id TEXT PRIMARY KEY,
-                source_id TEXT NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
-                channel_tvg_id TEXT NOT NULL,
-                title TEXT NOT NULL,
-                description TEXT NOT NULL DEFAULT '',
-                start_utc_ms INTEGER NOT NULL,
-                stop_utc_ms INTEGER NOT NULL,
-                category TEXT NOT NULL DEFAULT '',
-                episode TEXT NOT NULL DEFAULT '',
-                poster_url TEXT NOT NULL DEFAULT ''
-            );
-
-            CREATE INDEX IF NOT EXISTS idx_epg_lookup
-                ON epg_programs(channel_tvg_id, start_utc_ms, stop_utc_ms);
-
-            CREATE TABLE IF NOT EXISTS recents (
-                channel_id TEXT PRIMARY KEY,
-                played_at_ms INTEGER NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS vod_resume (
-                item_key TEXT PRIMARY KEY,
-                source_id TEXT NOT NULL,
-                position_sec REAL NOT NULL,
-                duration_sec REAL NOT NULL,
-                updated_at_ms INTEGER NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS vod_watchlist (
-                item_key TEXT PRIMARY KEY,
-                source_id TEXT NOT NULL,
-                kind TEXT NOT NULL,
-                title TEXT NOT NULL,
-                poster_url TEXT NOT NULL DEFAULT '',
-                year TEXT NOT NULL DEFAULT '',
-                rating TEXT NOT NULL DEFAULT '',
-                added_at_ms INTEGER NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS reminders (
-                id TEXT PRIMARY KEY,
-                channel_id TEXT NOT NULL,
-                channel_ref TEXT NOT NULL,
-                channel_name TEXT NOT NULL,
-                title TEXT NOT NULL,
-                start_utc_ms INTEGER NOT NULL,
-                stop_utc_ms INTEGER NOT NULL,
-                fired INTEGER NOT NULL DEFAULT 0
-            );
-
-            CREATE TABLE IF NOT EXISTS app_settings (
-                key TEXT PRIMARY KEY,
-                value_json TEXT NOT NULL
-            );
-            "#,
-        )?;
-        Ok(())
+    fn read_conn(&self) -> MutexGuard<'_, Connection> {
+        if self.readers.is_empty() {
+            self.writer.lock().unwrap()
+        } else {
+            let idx = self.read_idx.fetch_add(1, Ordering::Relaxed) % self.readers.len();
+            self.readers[idx].lock().unwrap()
+        }
     }
 
     pub fn upsert_source(&self, s: &SourceSummary) -> AppResult<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.writer.lock().unwrap();
         if s.is_primary {
             conn.execute("UPDATE sources SET is_primary = 0 WHERE id != ?1", params![s.id])?;
         }
@@ -249,7 +171,7 @@ impl Database {
     }
 
     pub fn next_source_slot(&self) -> AppResult<i64> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.read_conn();
         let max_slot: Option<i64> = conn
             .query_row("SELECT MAX(slot) FROM sources", [], |r| r.get(0))
             .optional()?
@@ -258,40 +180,26 @@ impl Database {
     }
 
     pub fn list_sources(&self) -> AppResult<Vec<SourceSummary>> {
-        let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
+        let conn = self.read_conn();
+        let mut stmt = conn.prepare_cached(
             r#"
             SELECT s.id, s.name, s.source_type, s.display_host, s.slot, s.is_active,
                    s.is_primary, s.epg_offset_minutes, s.user_agent, s.referrer,
                    s.last_sync_ms, s.expiry_epoch, s.max_connections, s.server_offset_sec,
                    s.has_epg_url,
-                   (SELECT COUNT(*) FROM channels c WHERE c.source_id = s.id) as ch_count
+                   COALESCE(cc.cnt, 0) AS ch_count,
+                   COALESCE(vc.cnt, 0) + COALESCE(xc.cnt, 0) AS vod_count
             FROM sources s
+            LEFT JOIN (SELECT source_id, COUNT(*) AS cnt FROM channels GROUP BY source_id) cc
+                ON cc.source_id = s.id
+            LEFT JOIN (SELECT source_id, COUNT(*) AS cnt FROM vod_items GROUP BY source_id) vc
+                ON vc.source_id = s.id
+            LEFT JOIN (SELECT source_id, COUNT(DISTINCT is_series || ':' || id) AS cnt FROM xtream_vod_titles GROUP BY source_id) xc
+                ON xc.source_id = s.id
             ORDER BY s.is_primary DESC, s.slot ASC
             "#,
         )?;
-        let rows = stmt.query_map([], |r| {
-            let st: String = r.get(2)?;
-            let cnt: i64 = r.get(15)?;
-            Ok(SourceSummary {
-                id: r.get(0)?,
-                name: r.get(1)?,
-                source_type: SourceType::from_str_lossy(&st),
-                display_host: r.get(3)?,
-                slot: r.get(4)?,
-                is_active: r.get::<_, i32>(5)? != 0,
-                is_primary: r.get::<_, i32>(6)? != 0,
-                epg_offset_minutes: r.get(7)?,
-                user_agent: r.get(8)?,
-                referrer: r.get(9)?,
-                last_sync_ms: r.get(10)?,
-                expiry_epoch: r.get(11)?,
-                max_connections: r.get(12)?,
-                server_offset_sec: r.get(13)?,
-                has_epg_url: r.get::<_, i32>(14)? != 0,
-                channel_count: cnt.max(0) as usize,
-            })
-        })?;
+        let rows = stmt.query_map([], map_source_summary_row)?;
         let mut out = Vec::new();
         for r in rows {
             out.push(r?);
@@ -299,18 +207,83 @@ impl Database {
         Ok(out)
     }
 
+    pub fn update_source_epg_flag(&self, source_id: &str, has_epg: bool) -> AppResult<()> {
+        let conn = self.writer.lock().unwrap();
+        conn.execute(
+            "UPDATE sources SET has_epg_url = ?2 WHERE id = ?1",
+            params![source_id, has_epg as i32],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_source_account_info(
+        &self,
+        source_id: &str,
+        expiry_epoch: Option<i64>,
+        max_connections: Option<i32>,
+        server_offset_sec: i32,
+    ) -> AppResult<()> {
+        let conn = self.writer.lock().unwrap();
+        conn.execute(
+            "UPDATE sources SET expiry_epoch = ?2, max_connections = ?3, server_offset_sec = ?4 WHERE id = ?1",
+            params![source_id, expiry_epoch, max_connections, server_offset_sec],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_source_by_id(&self, source_id: &str) -> AppResult<Option<SourceSummary>> {
+        let conn = self.read_conn();
+        let mut stmt = conn.prepare_cached(
+            r#"
+            SELECT s.id, s.name, s.source_type, s.display_host, s.slot, s.is_active,
+                   s.is_primary, s.epg_offset_minutes, s.user_agent, s.referrer,
+                   s.last_sync_ms, s.expiry_epoch, s.max_connections, s.server_offset_sec,
+                   s.has_epg_url,
+                   COALESCE(cc.cnt, 0) AS ch_count,
+                   COALESCE(vc.cnt, 0) + COALESCE(xc.cnt, 0) AS vod_count
+            FROM sources s
+            LEFT JOIN (SELECT source_id, COUNT(*) AS cnt FROM channels GROUP BY source_id) cc
+                ON cc.source_id = s.id
+            LEFT JOIN (SELECT source_id, COUNT(*) AS cnt FROM vod_items GROUP BY source_id) vc
+                ON vc.source_id = s.id
+            LEFT JOIN (SELECT source_id, COUNT(DISTINCT is_series || ':' || id) AS cnt FROM xtream_vod_titles GROUP BY source_id) xc
+                ON xc.source_id = s.id
+            WHERE s.id = ?1
+            "#,
+        )?;
+        let res = stmt.query_row(params![source_id], map_source_summary_row).optional()?;
+        Ok(res)
+    }
+
     pub fn get_source(&self, source_id: &str) -> AppResult<Option<SourceSummary>> {
-        Ok(self.list_sources()?.into_iter().find(|s| s.id == source_id))
+        self.get_source_by_id(source_id)
     }
 
     pub fn delete_source(&self, source_id: &str) -> AppResult<()> {
-        let conn = self.conn.lock().unwrap();
-        conn.execute("DELETE FROM sources WHERE id = ?1", params![source_id])?;
+        let mut conn = self.writer.lock().unwrap();
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM channels_fts WHERE source_id = ?1", params![source_id])?;
+        tx.execute("DELETE FROM vod_fts WHERE source_id = ?1", params![source_id])?;
+        tx.execute("DELETE FROM epg_fts WHERE source_id = ?1", params![source_id])?;
+        tx.execute("DELETE FROM sources WHERE id = ?1", params![source_id])?;
+        tx.commit()?;
         Ok(())
     }
 
     pub fn set_source_active(&self, source_id: &str, active: bool) -> AppResult<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.writer.lock().unwrap();
+        if !active {
+            let other_active: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM sources WHERE is_active = 1 AND id != ?1",
+                params![source_id],
+                |r| r.get(0),
+            )?;
+            if other_active == 0 {
+                return Err(crate::error::AppError::Invalid(
+                    "Cannot disable the last active source.".into(),
+                ));
+            }
+        }
         conn.execute(
             "UPDATE sources SET is_active = ?2 WHERE id = ?1",
             params![source_id, active as i32],
@@ -319,7 +292,7 @@ impl Database {
     }
 
     pub fn set_source_primary(&self, source_id: &str) -> AppResult<()> {
-        let mut conn = self.conn.lock().unwrap();
+        let mut conn = self.writer.lock().unwrap();
         let tx = conn.transaction()?;
         tx.execute("UPDATE sources SET is_primary = 0", [])?;
         tx.execute(
@@ -330,6 +303,34 @@ impl Database {
         Ok(())
     }
 
+    fn load_preserved_catalog_flags(
+        &self,
+        source_id: &str,
+    ) -> AppResult<(HashMap<String, bool>, HashSet<String>)> {
+        let mut prev_group_hidden: HashMap<String, bool> = HashMap::new();
+        let mut prev_hls_fallback: HashSet<String> = HashSet::new();
+
+        let conn = self.read_conn();
+        let mut gs = conn.prepare_cached("SELECT id, is_hidden FROM groups WHERE source_id = ?1")?;
+        let gr = gs.query_map(params![source_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i32>(1)? != 0))
+        })?;
+        for item in gr {
+            let (id, hidden) = item?;
+            prev_group_hidden.insert(id, hidden);
+        }
+
+        let mut cs = conn.prepare_cached(
+            "SELECT id FROM channels WHERE source_id = ?1 AND hls_audio_fallback != 0",
+        )?;
+        let cr = cs.query_map(params![source_id], |r| r.get::<_, String>(0))?;
+        for item in cr {
+            prev_hls_fallback.insert(item?);
+        }
+
+        Ok((prev_group_hidden, prev_hls_fallback))
+    }
+
     pub fn replace_catalog(
         &self,
         source_id: &str,
@@ -337,98 +338,20 @@ impl Database {
         channels: &[ChannelInsert],
         sync_ms: i64,
     ) -> AppResult<()> {
-        // Preserve existing group hidden flags and channel hls_audio_fallback flags.
-        let mut prev_group_hidden: HashMap<String, bool> = HashMap::new();
-        let mut prev_hls_fallback: HashSet<String> = HashSet::new();
+        let (prev_group_hidden, prev_hls_fallback) = self.load_preserved_catalog_flags(source_id)?;
+        let encrypted_urls = encrypt_channel_urls(channels)?;
 
-        {
-            let conn = self.conn.lock().unwrap();
-            let mut gs = conn.prepare("SELECT id, is_hidden FROM groups WHERE source_id = ?1")?;
-            let gr = gs.query_map(params![source_id], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, i32>(1)? != 0))
-            })?;
-            for item in gr {
-                let (id, hidden) = item?;
-                prev_group_hidden.insert(id, hidden);
-            }
-
-            let mut cs = conn.prepare(
-                "SELECT id FROM channels WHERE source_id = ?1 AND hls_audio_fallback != 0",
-            )?;
-            let cr = cs.query_map(params![source_id], |r| r.get::<_, String>(0))?;
-            for item in cr {
-                prev_hls_fallback.insert(item?);
-            }
-        }
-
-        // Pre-encrypt M3U stream URLs with DPAPI outside the DB lock
-        let mut encrypted_urls: Vec<Option<Vec<u8>>> = Vec::with_capacity(channels.len());
-        for ch in channels {
-            if let Some(ref raw) = ch.raw_m3u_url {
-                encrypted_urls.push(Some(vault::dpapi_encrypt(raw.as_bytes())?));
-            } else {
-                encrypted_urls.push(None);
-            }
-        }
-
-        let mut conn = self.conn.lock().unwrap();
+        let mut conn = self.writer.lock().unwrap();
         let tx = conn.transaction()?;
-        tx.execute("DELETE FROM channels WHERE source_id = ?1", params![source_id])?;
-        tx.execute("DELETE FROM groups WHERE source_id = ?1", params![source_id])?;
-
-        {
-            let mut g_stmt = tx.prepare(
-                "INSERT INTO groups (id, source_id, raw_id, name, order_index, is_hidden) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            )?;
-            for g in groups {
-                let hidden = prev_group_hidden.get(&g.id).copied().unwrap_or(false);
-                g_stmt.execute(params![
-                    g.id,
-                    g.source_id,
-                    g.raw_id,
-                    g.name,
-                    g.order_index,
-                    hidden as i32
-                ])?;
-            }
-        }
-
-        {
-            let mut c_stmt = tx.prepare(
-                r#"
-                INSERT INTO channels (
-                    id, source_id, group_id, group_title, provider_name, stream_id,
-                    stream_url_dpapi, logo_url, tvg_id, tvg_name, channel_number,
-                    user_agent, http_referrer, catchup_type, catchup_days, catchup_source,
-                    tvg_shift_minutes, hls_audio_fallback
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
-                "#,
-            )?;
-            for (ch, enc) in channels.iter().zip(encrypted_urls.iter()) {
-                let hls = prev_hls_fallback.contains(&ch.id);
-                c_stmt.execute(params![
-                    ch.id,
-                    ch.source_id,
-                    ch.group_id,
-                    ch.group_title,
-                    ch.provider_name,
-                    ch.stream_id,
-                    enc.as_deref(),
-                    ch.logo_url,
-                    ch.tvg_id,
-                    ch.tvg_name,
-                    ch.channel_number,
-                    ch.user_agent,
-                    ch.http_referrer,
-                    ch.catchup_type,
-                    ch.catchup_days,
-                    ch.catchup_source,
-                    ch.tvg_shift_minutes,
-                    hls as i32,
-                ])?;
-            }
-        }
-
+        insert_groups_and_channels_tx(
+            &tx,
+            source_id,
+            groups,
+            channels,
+            &encrypted_urls,
+            &prev_group_hidden,
+            &prev_hls_fallback,
+        )?;
         tx.execute(
             "UPDATE sources SET last_sync_ms = ?2 WHERE id = ?1",
             params![source_id, sync_ms],
@@ -437,35 +360,97 @@ impl Database {
         Ok(())
     }
 
+    pub fn replace_m3u_catalog_and_vod(
+        &self,
+        source_id: &str,
+        groups: &[GroupInsert],
+        channels: &[ChannelInsert],
+        vod_items: &[ParsedM3uVodItem],
+        sync_ms: i64,
+        has_epg: bool,
+    ) -> AppResult<()> {
+        let (prev_group_hidden, prev_hls_fallback) = self.load_preserved_catalog_flags(source_id)?;
+        let encrypted_channel_urls = encrypt_channel_urls(channels)?;
+        let mut encrypted_vod_urls = Vec::with_capacity(vod_items.len());
+        for item in vod_items {
+            encrypted_vod_urls.push(vault::encrypt_db_secret(item.url.as_bytes())?);
+        }
+
+        let mut conn = self.writer.lock().unwrap();
+        let tx = conn.transaction()?;
+        insert_groups_and_channels_tx(
+            &tx,
+            source_id,
+            groups,
+            channels,
+            &encrypted_channel_urls,
+            &prev_group_hidden,
+            &prev_hls_fallback,
+        )?;
+        insert_m3u_vod_items_tx(&tx, source_id, vod_items, &encrypted_vod_urls)?;
+        tx.execute(
+            "UPDATE sources SET last_sync_ms = ?2, has_epg_url = ?3 WHERE id = ?1",
+            params![source_id, sync_ms, has_epg as i32],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn list_groups(&self, source_id: Option<&str>) -> AppResult<Vec<ChannelGroup>> {
-        let conn = self.conn.lock().unwrap();
+        let source_names = if source_id.is_none() {
+            let active_sources: Vec<SourceSummary> = self
+                .list_sources()?
+                .into_iter()
+                .filter(|s| s.is_active)
+                .collect();
+            if active_sources.len() > 1 {
+                Some(disambiguated_source_names(&active_sources))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let conn = self.read_conn();
         let sql = if source_id.is_some() {
             r#"
             SELECT g.id, g.source_id, g.raw_id, g.name, g.order_index, g.is_hidden,
-                   (SELECT COUNT(*) FROM channels c WHERE c.group_id = g.id) as cnt
+                   COALESCE(cc.cnt, 0) AS cnt
             FROM groups g
+            LEFT JOIN (SELECT group_id, COUNT(*) AS cnt FROM channels GROUP BY group_id) cc
+                ON cc.group_id = g.id
             WHERE g.source_id = ?1
             ORDER BY g.order_index ASC, g.name ASC
             "#
         } else {
             r#"
             SELECT g.id, g.source_id, g.raw_id, g.name, g.order_index, g.is_hidden,
-                   (SELECT COUNT(*) FROM channels c WHERE c.group_id = g.id) as cnt
+                   COALESCE(cc.cnt, 0) AS cnt
             FROM groups g
             JOIN sources s ON s.id = g.source_id
+            LEFT JOIN (SELECT group_id, COUNT(*) AS cnt FROM channels GROUP BY group_id) cc
+                ON cc.group_id = g.id
             WHERE s.is_active = 1
             ORDER BY s.is_primary DESC, s.slot ASC, g.order_index ASC
             "#
         };
 
-        let mut stmt = conn.prepare(sql)?;
+        let mut stmt = conn.prepare_cached(sql)?;
         let map_row = |r: &rusqlite::Row| -> rusqlite::Result<ChannelGroup> {
             let cnt: i64 = r.get(6)?;
+            let name: String = r.get(3)?;
+            let source_id: String = r.get(1)?;
+            let display_name = match source_names.as_ref().and_then(|m| m.get(&source_id)) {
+                Some(shown) if !shown.is_empty() => format!("{name} · {shown}"),
+                _ => name.clone(),
+            };
             Ok(ChannelGroup {
                 id: r.get(0)?,
-                source_id: r.get(1)?,
+                source_id,
                 raw_id: r.get(2)?,
-                name: r.get(3)?,
+                name,
+                display_name,
                 order_index: r.get(4)?,
                 is_hidden: r.get::<_, i32>(5)? != 0,
                 channel_count: cnt.max(0) as usize,
@@ -486,7 +471,7 @@ impl Database {
     }
 
     pub fn set_group_hidden(&self, group_id: &str, hidden: bool) -> AppResult<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.writer.lock().unwrap();
         conn.execute(
             "UPDATE groups SET is_hidden = ?2 WHERE id = ?1",
             params![group_id, hidden as i32],
@@ -495,10 +480,10 @@ impl Database {
     }
 
     pub fn bulk_set_groups_hidden(&self, updates: &[(String, bool)]) -> AppResult<()> {
-        let mut conn = self.conn.lock().unwrap();
+        let mut conn = self.writer.lock().unwrap();
         let tx = conn.transaction()?;
         {
-            let mut stmt = tx.prepare("UPDATE groups SET is_hidden = ?2 WHERE id = ?1")?;
+            let mut stmt = tx.prepare_cached("UPDATE groups SET is_hidden = ?2 WHERE id = ?1")?;
             for (id, hidden) in updates {
                 stmt.execute(params![id, *hidden as i32])?;
             }
@@ -508,9 +493,21 @@ impl Database {
     }
 
     pub fn list_channels(&self, include_hidden_groups: bool) -> AppResult<Vec<ChannelItem>> {
+        self.list_channels_inner(include_hidden_groups, true)
+    }
+
+    pub fn list_all_channels_for_snapshot(&self) -> AppResult<Vec<ChannelItem>> {
+        self.list_channels_inner(true, false)
+    }
+
+    fn list_channels_inner(
+        &self,
+        include_hidden_groups: bool,
+        active_only: bool,
+    ) -> AppResult<Vec<ChannelItem>> {
         let name_cleanup = self.get_setting::<NameCleanupConfig>("name_cleanup")?.unwrap_or_default();
-        let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
+        let conn = self.read_conn();
+        let sql = if active_only {
             r#"
             SELECT c.id, c.source_id, c.group_id, c.group_title, c.provider_name, c.stream_id,
                    c.logo_url, c.tvg_id, c.tvg_name, c.channel_number, c.catchup_type,
@@ -521,10 +518,22 @@ impl Database {
             LEFT JOIN groups g ON g.id = c.group_id
             WHERE s.is_active = 1
             ORDER BY s.is_primary DESC, s.slot ASC, c.rowid ASC
-            "#,
-        )?;
+            "#
+        } else {
+            r#"
+            SELECT c.id, c.source_id, c.group_id, c.group_title, c.provider_name, c.stream_id,
+                   c.logo_url, c.tvg_id, c.tvg_name, c.channel_number, c.catchup_type,
+                   c.catchup_days, c.catchup_source, c.tvg_shift_minutes, c.hls_audio_fallback,
+                   s.source_type, s.display_host, g.is_hidden
+            FROM channels c
+            JOIN sources s ON s.id = c.source_id
+            LEFT JOIN groups g ON g.id = c.group_id
+            ORDER BY s.is_primary DESC, s.slot ASC, c.rowid ASC
+            "#
+        };
+        let mut stmt = conn.prepare_cached(sql)?;
 
-        let mut edits_stmt = conn.prepare(
+        let mut edits_stmt = conn.prepare_cached(
             "SELECT channel_ref, is_favorite, favorite_order, is_hidden, custom_name, group_order, is_locked FROM channel_edits",
         )?;
         let mut edits_map: HashMap<String, (bool, Option<i32>, bool, Option<String>, Option<i32>, bool)> =
@@ -610,10 +619,6 @@ impl Database {
                 group_hidden,
             ) = row?;
 
-            if !include_hidden_groups && group_hidden {
-                continue;
-            }
-
             let channel_ref = make_channel_ref(
                 &SourceType::from_str_lossy(&source_type_str),
                 &display_host,
@@ -626,6 +631,10 @@ impl Database {
                 .get(&channel_ref)
                 .cloned()
                 .unwrap_or((false, None, false, None, None, false));
+
+            if !include_hidden_groups && group_hidden && !is_fav {
+                continue;
+            }
 
             let display_name = if let Some(ref cn) = custom_name {
                 if !cn.trim().is_empty() {
@@ -663,11 +672,168 @@ impl Database {
                 channel_ref,
             });
         }
+
+        // Preserve source/group order while ordering channels within the same group_id by
+        // (group_order.is_none(), group_order.unwrap_or(i32::MAX), original_idx).
+        let mut group_positions: HashMap<String, Vec<usize>> = HashMap::new();
+        for (idx, ch) in out.iter().enumerate() {
+            group_positions.entry(ch.group_id.clone()).or_default().push(idx);
+        }
+        for positions in group_positions.into_values() {
+            if positions.len() <= 1 {
+                continue;
+            }
+            if positions
+                .iter()
+                .all(|&pos| out[pos].group_order.is_none())
+            {
+                continue;
+            }
+            let mut entries: Vec<(usize, ChannelItem)> = positions
+                .iter()
+                .map(|&pos| (pos, out[pos].clone()))
+                .collect();
+            entries.sort_by_key(|(orig_idx, ch)| {
+                (
+                    ch.group_order.is_none(),
+                    ch.group_order.unwrap_or(i32::MAX),
+                    *orig_idx,
+                )
+            });
+            for (pos, (_, ch)) in positions.into_iter().zip(entries.into_iter()) {
+                out[pos] = ch;
+            }
+        }
+
         Ok(out)
     }
 
+    pub fn get_channel_by_id(&self, channel_id: &str) -> AppResult<Option<ChannelItem>> {
+        let name_cleanup = self.get_setting::<NameCleanupConfig>("name_cleanup")?.unwrap_or_default();
+        let conn = self.read_conn();
+        let mut stmt = conn.prepare_cached(
+            r#"
+            SELECT c.id, c.source_id, c.group_id, c.group_title, c.provider_name, c.stream_id,
+                   c.logo_url, c.tvg_id, c.tvg_name, c.channel_number, c.catchup_type,
+                   c.catchup_days, c.catchup_source, c.tvg_shift_minutes, c.hls_audio_fallback,
+                   s.source_type, s.display_host
+            FROM channels c
+            JOIN sources s ON s.id = c.source_id
+            WHERE c.id = ?1
+            "#,
+        )?;
+        let row = stmt
+            .query_row(params![channel_id], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, String>(6)?,
+                    r.get::<_, String>(7)?,
+                    r.get::<_, String>(8)?,
+                    r.get::<_, i32>(9)?,
+                    r.get::<_, String>(10)?,
+                    r.get::<_, i32>(11)?,
+                    r.get::<_, String>(12)?,
+                    r.get::<_, i32>(13)?,
+                    r.get::<_, i32>(14)? != 0,
+                    r.get::<_, String>(15)?,
+                    r.get::<_, String>(16)?,
+                ))
+            })
+            .optional()?;
+
+        let Some((
+            id,
+            source_id,
+            group_id,
+            group_title,
+            provider_name,
+            stream_id,
+            logo_url,
+            tvg_id,
+            tvg_name,
+            channel_number,
+            catchup_type,
+            catchup_days,
+            catchup_source,
+            tvg_shift_minutes,
+            hls_audio_fallback,
+            source_type_str,
+            display_host,
+        )) = row
+        else {
+            return Ok(None);
+        };
+
+        let channel_ref = make_channel_ref(
+            &SourceType::from_str_lossy(&source_type_str),
+            &display_host,
+            &stream_id,
+            &tvg_id,
+            &provider_name,
+        );
+
+        let mut edit_stmt = conn.prepare_cached(
+            "SELECT is_favorite, favorite_order, is_hidden, custom_name, group_order, is_locked
+             FROM channel_edits WHERE channel_ref = ?1",
+        )?;
+        let (is_fav, fav_ord, is_hid, custom_name, grp_ord, is_locked) = edit_stmt
+            .query_row(params![channel_ref], |r| {
+                Ok((
+                    r.get::<_, i32>(0)? != 0,
+                    r.get::<_, Option<i32>>(1)?,
+                    r.get::<_, i32>(2)? != 0,
+                    r.get::<_, Option<String>>(3)?,
+                    r.get::<_, Option<i32>>(4)?,
+                    r.get::<_, i32>(5)? != 0,
+                ))
+            })
+            .optional()?
+            .unwrap_or((false, None, false, None, None, false));
+
+        let display_name = if let Some(ref cn) = custom_name {
+            if !cn.trim().is_empty() {
+                cn.trim().to_string()
+            } else {
+                cleanup::clean_name(&provider_name, name_cleanup.country_prefixes, &name_cleanup.prefixes)
+            }
+        } else {
+            cleanup::clean_name(&provider_name, name_cleanup.country_prefixes, &name_cleanup.prefixes)
+        };
+
+        Ok(Some(ChannelItem {
+            id,
+            source_id,
+            group_id,
+            group_title,
+            provider_name,
+            display_name,
+            stream_id,
+            logo_url,
+            tvg_id,
+            tvg_name,
+            channel_number,
+            catchup_type,
+            catchup_days,
+            catchup_source,
+            tvg_shift_minutes,
+            hls_audio_fallback,
+            is_favorite: is_fav,
+            favorite_order: fav_ord,
+            is_hidden: is_hid,
+            custom_name,
+            group_order: grp_ord,
+            is_locked,
+            channel_ref,
+        }))
+    }
+
     pub fn get_channel_raw_m3u_url(&self, channel_id: &str) -> AppResult<Option<String>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.read_conn();
         let blob: Option<Option<Vec<u8>>> = conn
             .query_row(
                 "SELECT stream_url_dpapi FROM channels WHERE id = ?1",
@@ -677,15 +843,450 @@ impl Database {
             .optional()?;
         match blob.flatten() {
             Some(b) => {
-                let dec = vault::dpapi_decrypt(&b)?;
+                let dec = vault::decrypt_db_secret(&b)?;
                 Ok(Some(String::from_utf8_lossy(&dec).into_owned()))
             }
             None => Ok(None),
         }
     }
 
+    pub fn get_channel_headers(&self, channel_id: &str) -> AppResult<(String, String)> {
+        let conn = self.read_conn();
+        let row: Option<(String, String)> = conn
+            .query_row(
+                "SELECT user_agent, http_referrer FROM channels WHERE id = ?1",
+                params![channel_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        Ok(row.unwrap_or_default())
+    }
+
+    pub fn replace_m3u_vod_items(
+        &self,
+        source_id: &str,
+        items: &[ParsedM3uVodItem],
+    ) -> AppResult<()> {
+        let mut encrypted_urls = Vec::with_capacity(items.len());
+        for item in items {
+            encrypted_urls.push(vault::encrypt_db_secret(item.url.as_bytes())?);
+        }
+
+        let mut conn = self.writer.lock().unwrap();
+        let tx = conn.transaction()?;
+        insert_m3u_vod_items_tx(&tx, source_id, items, &encrypted_urls)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn clear_m3u_vod_items(&self, source_id: &str) -> AppResult<()> {
+        let mut conn = self.writer.lock().unwrap();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "DELETE FROM vod_fts WHERE source_id = ?1 AND origin = 'm3u'",
+            params![source_id],
+        )?;
+        tx.execute("DELETE FROM vod_items WHERE source_id = ?1", params![source_id])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn list_m3u_vod_categories(
+        &self,
+        source_id: &str,
+        is_series: bool,
+    ) -> AppResult<Vec<VodCategory>> {
+        let kind = if is_series { "series" } else { "movie" };
+        let conn = self.read_conn();
+        let mut stmt = conn.prepare_cached(
+            "SELECT DISTINCT category_id, category_name FROM vod_items
+             WHERE source_id = ?1 AND kind = ?2
+             ORDER BY category_name ASC",
+        )?;
+        let rows = stmt.query_map(params![source_id, kind], |r| {
+            Ok(VodCategory {
+                id: r.get(0)?,
+                name: r.get(1)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn list_m3u_vod_titles(
+        &self,
+        source_id: &str,
+        category_id: &str,
+        is_series: bool,
+    ) -> AppResult<Vec<VodTitle>> {
+        let conn = self.read_conn();
+        let all_cats = category_id.is_empty() || category_id == "all";
+        let mut out = Vec::new();
+        if is_series {
+            let sql = if all_cats {
+                "SELECT series_name, MAX(poster_url), MAX(year), MIN(ext)
+                 FROM vod_items
+                 WHERE source_id = ?1 AND kind = 'series'
+                 GROUP BY series_name
+                 ORDER BY series_name ASC
+                 LIMIT 400"
+            } else {
+                "SELECT series_name, MAX(poster_url), MAX(year), MIN(ext)
+                 FROM vod_items
+                 WHERE source_id = ?1 AND kind = 'series' AND category_id = ?2
+                 GROUP BY series_name
+                 ORDER BY series_name ASC
+                 LIMIT 400"
+            };
+            let mut stmt = conn.prepare_cached(sql)?;
+            let map_row = |r: &rusqlite::Row| -> rusqlite::Result<VodTitle> {
+                let name: String = r.get(0)?;
+                Ok(VodTitle {
+                    id: name.clone(),
+                    name,
+                    poster: r.get(1)?,
+                    rating: String::new(),
+                    year: r.get(2)?,
+                    ext: r.get(3)?,
+                    plot: String::new(),
+                    is_series: true,
+                    ..Default::default()
+                })
+            };
+            if all_cats {
+                for r in stmt.query_map(params![source_id], map_row)? {
+                    out.push(r?);
+                }
+            } else {
+                for r in stmt.query_map(params![source_id, category_id], map_row)? {
+                    out.push(r?);
+                }
+            }
+        } else {
+            let sql = if all_cats {
+                "SELECT id, title, poster_url, year, ext
+                 FROM vod_items
+                 WHERE source_id = ?1 AND kind = 'movie'
+                 ORDER BY rowid ASC
+                 LIMIT 400"
+            } else {
+                "SELECT id, title, poster_url, year, ext
+                 FROM vod_items
+                 WHERE source_id = ?1 AND kind = 'movie' AND category_id = ?2
+                 ORDER BY rowid ASC
+                 LIMIT 400"
+            };
+            let mut stmt = conn.prepare_cached(sql)?;
+            let map_row = |r: &rusqlite::Row| -> rusqlite::Result<VodTitle> {
+                Ok(VodTitle {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    poster: r.get(2)?,
+                    rating: String::new(),
+                    year: r.get(3)?,
+                    ext: r.get(4)?,
+                    plot: String::new(),
+                    is_series: false,
+                    ..Default::default()
+                })
+            };
+            if all_cats {
+                for r in stmt.query_map(params![source_id], map_row)? {
+                    out.push(r?);
+                }
+            } else {
+                for r in stmt.query_map(params![source_id, category_id], map_row)? {
+                    out.push(r?);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn get_m3u_movie_detail(
+        &self,
+        source_id: &str,
+        vod_id: &str,
+    ) -> AppResult<Option<VodMovieDetail>> {
+        let conn = self.read_conn();
+        let res = conn
+            .query_row(
+                "SELECT id, title, category_name, year, poster_url, ext, quality, codec, language
+                 FROM vod_items
+                 WHERE source_id = ?1 AND id = ?2 AND kind = 'movie'",
+                params![source_id, vod_id],
+                |r| {
+                    let id: String = r.get(0)?;
+                    let title: String = r.get(1)?;
+                    let category_name: String = r.get(2)?;
+                    let year: String = r.get(3)?;
+                    let poster: String = r.get(4)?;
+                    let ext: String = r.get(5)?;
+                    let quality: String = r.get(6)?;
+                    let codec: String = r.get(7)?;
+                    let language: String = r.get(8)?;
+
+                    let picture = [quality.as_str(), codec.as_str()]
+                        .into_iter()
+                        .filter(|s| !s.is_empty())
+                        .collect::<Vec<_>>()
+                        .join(" · ");
+                    let audio_languages = if language.is_empty() {
+                        Vec::new()
+                    } else {
+                        vec![language.clone()]
+                    };
+
+                    let mut synopsis_parts = Vec::new();
+                    if !year.is_empty() {
+                        synopsis_parts.push(format!("{title} ({year})"));
+                    } else {
+                        synopsis_parts.push(title.clone());
+                    }
+                    if !category_name.is_empty() {
+                        synopsis_parts.push(category_name.clone());
+                    }
+                    if !picture.is_empty() {
+                        synopsis_parts.push(picture.clone());
+                    }
+                    if !language.is_empty() {
+                        synopsis_parts.push(language.clone());
+                    }
+                    let plot = synopsis_parts.join(" · ");
+
+                    Ok(VodMovieDetail {
+                        id,
+                        name: title,
+                        plot,
+                        duration: String::new(),
+                        genre: category_name,
+                        cast: String::new(),
+                        director: String::new(),
+                        year,
+                        rating: String::new(),
+                        poster,
+                        ext,
+                        picture,
+                        sound: String::new(),
+                        audio_language: language,
+                        audio_languages,
+                        ..Default::default()
+                    })
+                },
+            )
+            .optional()?;
+        Ok(res)
+    }
+
+    pub fn get_m3u_series_detail(
+        &self,
+        source_id: &str,
+        series_id: &str,
+    ) -> AppResult<Option<VodSeriesDetail>> {
+        let conn = self.read_conn();
+        let mut stmt = conn.prepare_cached(
+            "SELECT id, title, season_num, episode_num, poster_url, ext, year, category_name, quality, codec, language
+             FROM vod_items
+             WHERE source_id = ?1 AND kind = 'series' AND series_name = ?2
+             ORDER BY season_num ASC, episode_num ASC, rowid ASC",
+        )?;
+        let rows = stmt.query_map(params![source_id, series_id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i32>(2)?,
+                r.get::<_, i32>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, String>(6)?,
+                r.get::<_, String>(7)?,
+                r.get::<_, String>(8)?,
+                r.get::<_, String>(9)?,
+                r.get::<_, String>(10)?,
+            ))
+        })?;
+
+        let mut seasons_map: BTreeMap<i32, Vec<VodEpisode>> = BTreeMap::new();
+        let mut poster = String::new();
+        let mut year = String::new();
+        let mut genre = String::new();
+        let mut quality = String::new();
+        let mut codec = String::new();
+        let mut language = String::new();
+        let mut total_episodes = 0usize;
+
+        for r in rows {
+            let (id, title, s_num, e_num, img, ext, y, cat, q, c, lang) = r?;
+            if poster.is_empty() && !img.is_empty() {
+                poster = img.clone();
+            }
+            if year.is_empty() && !y.is_empty() {
+                year = y;
+            }
+            if genre.is_empty() && !cat.is_empty() {
+                genre = cat;
+            }
+            if quality.is_empty() && !q.is_empty() {
+                quality = q;
+            }
+            if codec.is_empty() && !c.is_empty() {
+                codec = c;
+            }
+            if language.is_empty() && !lang.is_empty() {
+                language = lang;
+            }
+            total_episodes += 1;
+            seasons_map.entry(s_num).or_default().push(VodEpisode {
+                id,
+                title,
+                ext,
+                plot: String::new(),
+                duration: String::new(),
+                num: e_num,
+                image: img,
+                season: s_num,
+                duration_secs: 0,
+            });
+        }
+
+        if seasons_map.is_empty() {
+            return Ok(None);
+        }
+
+        let season_count = seasons_map.len();
+        let mut synopsis_parts = vec![format!(
+            "{series_id} · {season_count} Season{} · {total_episodes} Episode{}",
+            if season_count == 1 { "" } else { "s" },
+            if total_episodes == 1 { "" } else { "s" }
+        )];
+        if !genre.is_empty() {
+            synopsis_parts.push(genre.clone());
+        }
+        let pic = [quality.as_str(), codec.as_str()]
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        if !pic.is_empty() {
+            synopsis_parts.push(pic);
+        }
+        if !language.is_empty() {
+            synopsis_parts.push(language);
+        }
+
+        let seasons = seasons_map
+            .into_iter()
+            .map(|(season, episodes)| VodSeason { season, episodes })
+            .collect();
+
+        Ok(Some(VodSeriesDetail {
+            id: series_id.to_string(),
+            name: series_id.to_string(),
+            plot: synopsis_parts.join(" · "),
+            genre,
+            cast: String::new(),
+            director: String::new(),
+            year,
+            rating: String::new(),
+            poster,
+            seasons,
+            ..Default::default()
+        }))
+    }
+
+    pub fn get_m3u_vod_stream_url(&self, item_id: &str) -> AppResult<Option<(String, String, String)>> {
+        let conn = self.read_conn();
+        let row: Option<(Vec<u8>, String, String)> = conn
+            .query_row(
+                "SELECT stream_url_enc, user_agent, http_referrer FROM vod_items WHERE id = ?1",
+                params![item_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        match row {
+            Some((blob, ua, rf)) => {
+                let dec = vault::decrypt_db_secret(&blob)?;
+                Ok(Some((String::from_utf8_lossy(&dec).into_owned(), ua, rf)))
+            }
+            None => Ok(None),
+        }
+    }
+
+    pub fn list_hidden_channels(&self) -> AppResult<Vec<ChannelItem>> {
+        Ok(self
+            .list_channels(true)?
+            .into_iter()
+            .filter(|c| c.is_hidden)
+            .collect())
+    }
+
+    pub fn unhide_all_channels_and_groups(&self) -> AppResult<usize> {
+        let mut conn = self.writer.lock().unwrap();
+        let tx = conn.transaction()?;
+        let g = tx.execute("UPDATE groups SET is_hidden = 0 WHERE is_hidden != 0", [])?;
+        let c = tx.execute(
+            "UPDATE channel_edits SET is_hidden = 0 WHERE is_hidden != 0",
+            [],
+        )?;
+        tx.commit()?;
+        Ok(g + c)
+    }
+
+    pub fn get_catalog_stats(&self) -> AppResult<CatalogStats> {
+        let conn = self.read_conn();
+        let source_count: i64 = conn.query_row("SELECT COUNT(*) FROM sources", [], |r| r.get(0))?;
+        let group_count: i64 = conn.query_row("SELECT COUNT(*) FROM groups", [], |r| r.get(0))?;
+        let channel_count: i64 = conn.query_row("SELECT COUNT(*) FROM channels", [], |r| r.get(0))?;
+        let hidden_channel_count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM channel_edits WHERE is_hidden != 0",
+            [],
+            |r| r.get(0),
+        )?;
+        let m3u_movie_count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM vod_items WHERE kind = 'movie'",
+            [],
+            |r| r.get(0),
+        )?;
+        let xtream_movie_count: i64 = conn.query_row(
+            "SELECT COUNT(DISTINCT source_id || ':' || id) FROM xtream_vod_titles WHERE is_series = 0",
+            [],
+            |r| r.get(0),
+        )?;
+        let m3u_series_count: i64 = conn.query_row(
+            "SELECT COUNT(DISTINCT series_name) FROM vod_items WHERE kind = 'series'",
+            [],
+            |r| r.get(0),
+        )?;
+        let xtream_series_count: i64 = conn.query_row(
+            "SELECT COUNT(DISTINCT source_id || ':' || id) FROM xtream_vod_titles WHERE is_series = 1",
+            [],
+            |r| r.get(0),
+        )?;
+        let vod_movie_count = m3u_movie_count + xtream_movie_count;
+        let vod_series_count = m3u_series_count + xtream_series_count;
+        let epg_program_count: i64 =
+            conn.query_row("SELECT COUNT(*) FROM epg_programs", [], |r| r.get(0))?;
+        let data_dir = crate::db::app_data_dir()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
+
+        Ok(CatalogStats {
+            source_count: source_count.max(0) as usize,
+            group_count: group_count.max(0) as usize,
+            channel_count: channel_count.max(0) as usize,
+            hidden_channel_count: hidden_channel_count.max(0) as usize,
+            vod_movie_count: vod_movie_count.max(0) as usize,
+            vod_series_count: vod_series_count.max(0) as usize,
+            epg_program_count: epg_program_count.max(0) as usize,
+            data_dir,
+        })
+    }
+
     pub fn set_channel_hls_fallback(&self, channel_id: &str, enabled: bool) -> AppResult<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.writer.lock().unwrap();
         conn.execute(
             "UPDATE channels SET hls_audio_fallback = ?2 WHERE id = ?1",
             params![channel_id, enabled as i32],
@@ -694,7 +1295,7 @@ impl Database {
     }
 
     pub fn upsert_channel_edit(&self, edit: &ChannelEditInput) -> AppResult<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.writer.lock().unwrap();
         let existing: Option<(bool, Option<i32>, bool, Option<String>, Option<i32>, bool)> = conn
             .query_row(
                 "SELECT is_favorite, favorite_order, is_hidden, custom_name, group_order, is_locked FROM channel_edits WHERE channel_ref = ?1",
@@ -746,12 +1347,238 @@ impl Database {
                 new_lock as i32,
             ],
         )?;
+
+        // Keep channels_fts in sync with any updated display_name for matching channels.
+        let name_cleanup: NameCleanupConfig = conn
+            .query_row(
+                "SELECT value_json FROM app_settings WHERE key = 'name_cleanup'",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+            .and_then(|j| serde_json::from_str(&j).ok())
+            .unwrap_or_default();
+
+        let mut matching: Vec<(String, String, String, String)> = Vec::new();
+        {
+            let mut stmt = conn.prepare_cached(
+                "SELECT c.id, c.source_id, c.group_title, c.provider_name, c.stream_id, c.tvg_id, s.source_type, s.display_host
+                 FROM channels c
+                 JOIN sources s ON s.id = c.source_id",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, String>(6)?,
+                    r.get::<_, String>(7)?,
+                ))
+            })?;
+            for row in rows {
+                let (id, source_id, group_title, provider_name, stream_id, tvg_id, st_str, host) = row?;
+                let ch_ref = make_channel_ref(
+                    &SourceType::from_str_lossy(&st_str),
+                    &host,
+                    &stream_id,
+                    &tvg_id,
+                    &provider_name,
+                );
+                if ch_ref == edit.channel_ref {
+                    let display_name = match &new_cname {
+                        Some(cn) if !cn.trim().is_empty() => cn.trim().to_string(),
+                        _ => cleanup::clean_name(
+                            &provider_name,
+                            name_cleanup.country_prefixes,
+                            &name_cleanup.prefixes,
+                        ),
+                    };
+                    matching.push((id, source_id, display_name, group_title));
+                    // Also keep provider_name? Re-fetch or store:
+                }
+            }
+        }
+        // Re-sync matched rows in channels_fts
+        for (id, source_id, display_name, group_title) in matching {
+            let provider_name: String = conn
+                .query_row(
+                    "SELECT provider_name FROM channels WHERE id = ?1",
+                    params![id],
+                    |r| r.get(0),
+                )
+                .unwrap_or_default();
+            conn.execute("DELETE FROM channels_fts WHERE channel_id = ?1", params![id])?;
+            conn.execute(
+                "INSERT INTO channels_fts (channel_id, source_id, display_name, provider_name, group_title)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![id, source_id, display_name, provider_name, group_title],
+            )?;
+        }
+
+        Ok(())
+    }
+
+    pub fn bulk_update_channel_orders(&self, scope: &str, ordered_refs: &[String]) -> AppResult<()> {
+        if ordered_refs.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.writer.lock().unwrap();
+        let tx = conn.transaction()?;
+        let sql = if scope == "favorite" {
+            "INSERT INTO channel_edits (channel_ref, favorite_order)
+             VALUES (?1, ?2)
+             ON CONFLICT(channel_ref) DO UPDATE SET favorite_order = excluded.favorite_order"
+        } else {
+            "INSERT INTO channel_edits (channel_ref, group_order)
+             VALUES (?1, ?2)
+             ON CONFLICT(channel_ref) DO UPDATE SET group_order = excluded.group_order"
+        };
+        {
+            let mut stmt = tx.prepare_cached(sql)?;
+            for (idx, ch_ref) in ordered_refs.iter().enumerate() {
+                stmt.execute(params![ch_ref, idx as i32])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn clear_all_channel_locks(&self) -> AppResult<usize> {
+        let conn = self.writer.lock().unwrap();
+        let count = conn.execute(
+            "UPDATE channel_edits SET is_locked = 0 WHERE is_locked != 0",
+            [],
+        )?;
+        Ok(count)
+    }
+
+    pub fn is_vod_locked(&self, item_key: &str) -> AppResult<bool> {
+        let conn = self.read_conn();
+        let exists: bool = conn
+            .query_row(
+                "SELECT 1 FROM vod_locks WHERE item_key = ?1",
+                params![item_key],
+                |_| Ok(true),
+            )
+            .optional()?
+            .unwrap_or(false);
+        Ok(exists)
+    }
+
+    pub fn set_vod_locked(&self, item_key: &str, locked: bool) -> AppResult<()> {
+        let conn = self.writer.lock().unwrap();
+        if locked {
+            let now_ms = chrono::Utc::now().timestamp_millis();
+            conn.execute(
+                "INSERT OR REPLACE INTO vod_locks (item_key, locked_at_ms) VALUES (?1, ?2)",
+                params![item_key, now_ms],
+            )?;
+        } else {
+            conn.execute("DELETE FROM vod_locks WHERE item_key = ?1", params![item_key])?;
+        }
+        Ok(())
+    }
+
+    pub fn clear_all_vod_locks(&self) -> AppResult<usize> {
+        let conn = self.writer.lock().unwrap();
+        let count = conn.execute("DELETE FROM vod_locks", [])?;
+        Ok(count)
+    }
+
+    pub fn get_channel_id_by_ref(&self, target_ref: &str) -> AppResult<Option<String>> {
+        let conn = self.read_conn();
+        let mut stmt = conn.prepare_cached(
+            "SELECT c.id, c.provider_name, c.stream_id, c.tvg_id, s.source_type, s.display_host
+             FROM channels c
+             JOIN sources s ON s.id = c.source_id
+             ORDER BY s.is_active DESC, s.is_primary DESC, s.slot ASC, c.rowid ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
+            ))
+        })?;
+        for row in rows {
+            let (id, provider_name, stream_id, tvg_id, st_str, host) = row?;
+            let ch_ref = make_channel_ref(
+                &SourceType::from_str_lossy(&st_str),
+                &host,
+                &stream_id,
+                &tvg_id,
+                &provider_name,
+            );
+            if ch_ref == target_ref {
+                return Ok(Some(id));
+            }
+        }
+        Ok(None)
+    }
+
+    pub fn move_channel_in_group(&self, channel_ref: &str, direction: &str) -> AppResult<bool> {
+        let all_channels = self.list_all_channels_for_snapshot()?;
+        let Some(target) = all_channels.iter().find(|c| c.channel_ref == channel_ref) else {
+            return Ok(false);
+        };
+        let group_id = target.group_id.clone();
+        let mut ordered_refs: Vec<String> = all_channels
+            .into_iter()
+            .filter(|c| c.group_id == group_id)
+            .map(|c| c.channel_ref)
+            .collect();
+        let Some(pos) = ordered_refs.iter().position(|r| r == channel_ref) else {
+            return Ok(false);
+        };
+
+        match direction {
+            "up" => {
+                if pos == 0 {
+                    return Ok(false);
+                }
+                ordered_refs.swap(pos, pos - 1);
+            }
+            "down" => {
+                if pos + 1 >= ordered_refs.len() {
+                    return Ok(false);
+                }
+                ordered_refs.swap(pos, pos + 1);
+            }
+            "top" => {
+                if pos == 0 {
+                    return Ok(false);
+                }
+                let item = ordered_refs.remove(pos);
+                ordered_refs.insert(0, item);
+            }
+            _ => {
+                return Err(crate::error::AppError::Invalid(format!(
+                    "Invalid move direction: {direction}"
+                )));
+            }
+        }
+
+        self.bulk_update_channel_orders("group", &ordered_refs)?;
+        Ok(true)
+    }
+
+    pub fn rebuild_channels_fts(&self) -> AppResult<()> {
+        let mut conn = self.writer.lock().unwrap();
+        let tx = conn.transaction()?;
+        rebuild_channels_fts_tx(&tx)?;
+        tx.commit()?;
         Ok(())
     }
 
     pub fn list_all_channel_edits(&self) -> AppResult<Vec<ChannelEditInput>> {
-        let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
+        let conn = self.read_conn();
+        let mut stmt = conn.prepare_cached(
             "SELECT channel_ref, is_favorite, favorite_order, is_hidden, custom_name, group_order, is_locked FROM channel_edits",
         )?;
         let rows = stmt.query_map([], |r| {
@@ -773,37 +1600,247 @@ impl Database {
     }
 
     pub fn replace_epg_for_source(&self, source_id: &str, programs: &[EpgProgram]) -> AppResult<()> {
-        let mut conn = self.conn.lock().unwrap();
+        let mut conn = self.writer.lock().unwrap();
         let tx = conn.transaction()?;
+        tx.execute("DELETE FROM epg_fts WHERE source_id = ?1", params![source_id])?;
         tx.execute(
             "DELETE FROM epg_programs WHERE source_id = ?1",
             params![source_id],
         )?;
+        insert_epg_programs_tx(&tx, programs)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn begin_epg_replace(&self, source_id: &str) -> AppResult<()> {
+        let mut conn = self.writer.lock().unwrap();
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM epg_fts WHERE source_id = ?1", params![source_id])?;
+        tx.execute(
+            "DELETE FROM epg_programs WHERE source_id = ?1",
+            params![source_id],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn insert_epg_batch(&self, programs: &[EpgProgram]) -> AppResult<()> {
+        if programs.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.writer.lock().unwrap();
+        let tx = conn.transaction()?;
+        insert_epg_programs_tx(&tx, programs)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn begin_xtream_vod_replace(
+        &self,
+        source_id: &str,
+        is_series: bool,
+        categories: &[VodCategory],
+    ) -> AppResult<()> {
+        let is_series_i = is_series as i32;
+        let kind = if is_series { "series" } else { "movie" };
+        let mut conn = self.writer.lock().unwrap();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "DELETE FROM vod_fts WHERE source_id = ?1 AND origin = 'xtream' AND kind = ?2",
+            params![source_id, kind],
+        )?;
+        tx.execute(
+            "DELETE FROM xtream_vod_categories WHERE source_id = ?1 AND is_series = ?2",
+            params![source_id, is_series_i],
+        )?;
+        tx.execute(
+            "DELETE FROM xtream_vod_titles WHERE source_id = ?1 AND is_series = ?2",
+            params![source_id, is_series_i],
+        )?;
         {
-            let mut stmt = tx.prepare(
-                r#"
-                INSERT OR REPLACE INTO epg_programs
-                (id, source_id, channel_tvg_id, title, description, start_utc_ms, stop_utc_ms, category, episode, poster_url)
-                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
-                "#,
+            let mut stmt = tx.prepare_cached(
+                "INSERT OR REPLACE INTO xtream_vod_categories (source_id, is_series, id, name, order_index)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
             )?;
-            for p in programs {
+            for (idx, cat) in categories.iter().enumerate() {
+                stmt.execute(params![source_id, is_series_i, cat.id, cat.name, idx as i32])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn insert_xtream_vod_title_batch(
+        &self,
+        source_id: &str,
+        is_series: bool,
+        titles: &[VodTitle],
+        start_order: usize,
+    ) -> AppResult<()> {
+        if titles.is_empty() {
+            return Ok(());
+        }
+        let is_series_i = is_series as i32;
+        let kind = if is_series { "series" } else { "movie" };
+        let mut conn = self.writer.lock().unwrap();
+        let tx = conn.transaction()?;
+        let mut cat_names: HashMap<String, String> = HashMap::new();
+        {
+            let mut cstmt = tx.prepare_cached(
+                "SELECT id, name FROM xtream_vod_categories WHERE source_id = ?1 AND is_series = ?2",
+            )?;
+            let rows = cstmt.query_map(params![source_id, is_series_i], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?;
+            for r in rows {
+                let (cid, cname) = r?;
+                cat_names.insert(cid, cname);
+            }
+        }
+        {
+            let mut stmt = tx.prepare_cached(
+                "INSERT OR REPLACE INTO xtream_vod_titles
+                 (source_id, is_series, category_id, id, name, poster, rating, year, ext, plot, added, order_index)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            )?;
+            let mut fts_stmt = tx.prepare_cached(
+                "INSERT INTO vod_fts (item_id, source_id, kind, category_id, origin, title, category_name)
+                 VALUES (?1, ?2, ?3, ?4, 'xtream', ?5, ?6)",
+            )?;
+            for (idx, t) in titles.iter().enumerate() {
                 stmt.execute(params![
-                    p.id,
-                    p.source_id,
-                    p.channel_tvg_id,
-                    p.title,
-                    p.description,
-                    p.start_utc_ms,
-                    p.stop_utc_ms,
-                    p.category,
-                    p.episode,
-                    p.poster_url,
+                    source_id,
+                    is_series_i,
+                    t.category_id,
+                    t.id,
+                    t.name,
+                    t.poster,
+                    t.rating,
+                    t.year,
+                    t.ext,
+                    t.plot,
+                    t.added,
+                    (start_order + idx) as i32,
+                ])?;
+                let cat_name = cat_names.get(&t.category_id).map(String::as_str).unwrap_or("");
+                fts_stmt.execute(params![
+                    t.id,
+                    source_id,
+                    kind,
+                    t.category_id,
+                    t.name,
+                    cat_name,
                 ])?;
             }
         }
         tx.commit()?;
         Ok(())
+    }
+
+    pub fn finish_xtream_vod_replace(
+        &self,
+        source_id: &str,
+        is_series: bool,
+        synced_at_ms: i64,
+    ) -> AppResult<()> {
+        let conn = self.writer.lock().unwrap();
+        conn.execute(
+            "INSERT INTO vod_cache_meta (source_id, is_series, synced_at_ms)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(source_id, is_series) DO UPDATE SET synced_at_ms = excluded.synced_at_ms",
+            params![source_id, is_series as i32, synced_at_ms],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_xtream_vod_cache_synced_at(
+        &self,
+        source_id: &str,
+        is_series: bool,
+    ) -> AppResult<Option<i64>> {
+        let conn = self.read_conn();
+        let res = conn
+            .query_row(
+                "SELECT synced_at_ms FROM vod_cache_meta WHERE source_id = ?1 AND is_series = ?2",
+                params![source_id, is_series as i32],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(res)
+    }
+
+    pub fn list_xtream_vod_categories(
+        &self,
+        source_id: &str,
+        is_series: bool,
+    ) -> AppResult<Vec<VodCategory>> {
+        let conn = self.read_conn();
+        let mut stmt = conn.prepare_cached(
+            "SELECT id, name FROM xtream_vod_categories
+             WHERE source_id = ?1 AND is_series = ?2
+             ORDER BY order_index ASC",
+        )?;
+        let rows = stmt.query_map(params![source_id, is_series as i32], |r| {
+            Ok(VodCategory {
+                id: r.get(0)?,
+                name: r.get(1)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn list_xtream_vod_titles(
+        &self,
+        source_id: &str,
+        category_id: &str,
+        is_series: bool,
+    ) -> AppResult<Vec<VodTitle>> {
+        let conn = self.read_conn();
+        let is_series_i = is_series as i32;
+        let all_cats = category_id.is_empty() || category_id == "all";
+        let map_row = |r: &rusqlite::Row| -> rusqlite::Result<VodTitle> {
+            Ok(VodTitle {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                poster: r.get(2)?,
+                rating: r.get(3)?,
+                year: r.get(4)?,
+                ext: r.get(5)?,
+                plot: r.get(6)?,
+                is_series,
+                category_id: r.get(7)?,
+                added: r.get(8)?,
+            })
+        };
+        let mut out = Vec::new();
+        if all_cats {
+            let mut stmt = conn.prepare_cached(
+                "SELECT id, name, poster, rating, year, ext, plot, category_id, added
+                 FROM xtream_vod_titles
+                 WHERE source_id = ?1 AND is_series = ?2
+                 GROUP BY id
+                 ORDER BY MIN(order_index) ASC
+                 LIMIT 400",
+            )?;
+            for r in stmt.query_map(params![source_id, is_series_i], map_row)? {
+                out.push(r?);
+            }
+        } else {
+            let mut stmt = conn.prepare_cached(
+                "SELECT id, name, poster, rating, year, ext, plot, category_id, added
+                 FROM xtream_vod_titles
+                 WHERE source_id = ?1 AND is_series = ?2 AND category_id = ?3
+                 ORDER BY order_index ASC",
+            )?;
+            for r in stmt.query_map(params![source_id, is_series_i, category_id], map_row)? {
+                out.push(r?);
+            }
+        }
+        Ok(out)
     }
 
     pub fn query_epg_window(
@@ -812,18 +1849,67 @@ impl Database {
         from_ms: i64,
         to_ms: i64,
     ) -> AppResult<Vec<EpgProgram>> {
+        self.query_epg_window_shifted(tvg_ids, from_ms, to_ms, 0)
+    }
+
+    pub fn max_guide_shift_margin_ms(&self) -> AppResult<i64> {
+        let global_min = self.get_display_settings()?.global_epg_offset_minutes as i64;
+        let conn = self.read_conn();
+        let mut stmt = conn.prepare_cached(
+            "SELECT s.epg_offset_minutes,
+                    COALESCE(MAX(c.tvg_shift_minutes), 0),
+                    COALESCE(MIN(c.tvg_shift_minutes), 0)
+             FROM sources s
+             LEFT JOIN channels c ON c.source_id = s.id
+             WHERE s.is_active = 1
+             GROUP BY s.id",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))
+        })?;
+        let mut max_min = global_min.abs();
+        for row in rows {
+            let (s_off, c_max, c_min) = row?;
+            max_min = max_min
+                .max((global_min + s_off + c_max).abs())
+                .max((global_min + s_off + c_min).abs());
+        }
+        Ok(max_min.saturating_mul(60_000))
+    }
+
+    pub fn query_epg_window_shifted(
+        &self,
+        tvg_ids: &[String],
+        from_ms: i64,
+        to_ms: i64,
+        margin_ms: i64,
+    ) -> AppResult<Vec<EpgProgram>> {
         if tvg_ids.is_empty() {
             return Ok(Vec::new());
         }
-        let conn = self.conn.lock().unwrap();
+        let mut deduped: Vec<String> = Vec::with_capacity(tvg_ids.len());
+        let mut seen: HashSet<String> = HashSet::with_capacity(tvg_ids.len());
+        for raw in tvg_ids {
+            let norm = raw.trim().to_lowercase();
+            if !norm.is_empty() && seen.insert(norm.clone()) {
+                deduped.push(norm);
+            }
+        }
+        if deduped.is_empty() {
+            return Ok(Vec::new());
+        }
+        let m = margin_ms.abs();
+        let lo = from_ms.saturating_sub(m);
+        let hi = to_ms.saturating_add(m);
+        let conn = self.read_conn();
         let mut out = Vec::new();
         // Query in chunks to respect SQLite variable limit
-        for chunk in tvg_ids.chunks(400) {
+        for chunk in deduped.chunks(400) {
             let placeholders = vec!["?"; chunk.len()].join(",");
             let sql = format!(
                 "SELECT id, source_id, channel_tvg_id, title, description, start_utc_ms, stop_utc_ms, category, episode, poster_url
                  FROM epg_programs
-                 WHERE channel_tvg_id IN ({placeholders}) AND stop_utc_ms > ? AND start_utc_ms < ?
+                 WHERE LOWER(channel_tvg_id) IN ({placeholders}) AND stop_utc_ms > ? AND start_utc_ms < ?
                  ORDER BY start_utc_ms ASC"
             );
             let mut stmt = conn.prepare(&sql)?;
@@ -831,8 +1917,8 @@ impl Database {
                 .iter()
                 .map(|s| rusqlite::types::Value::Text(s.clone()))
                 .collect();
-            param_vals.push(rusqlite::types::Value::Integer(from_ms));
-            param_vals.push(rusqlite::types::Value::Integer(to_ms));
+            param_vals.push(rusqlite::types::Value::Integer(lo));
+            param_vals.push(rusqlite::types::Value::Integer(hi));
             let rows = stmt.query_map(rusqlite::params_from_iter(param_vals), |r| {
                 Ok(EpgProgram {
                     id: r.get(0)?,
@@ -855,9 +1941,9 @@ impl Database {
     }
 
     pub fn search_epg(&self, query: &str, limit: usize) -> AppResult<Vec<EpgProgram>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.read_conn();
         let pat = format!("%{}%", query.trim());
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT id, source_id, channel_tvg_id, title, description, start_utc_ms, stop_utc_ms, category, episode, poster_url
              FROM epg_programs
              WHERE title LIKE ?1 OR description LIKE ?1
@@ -886,27 +1972,35 @@ impl Database {
     }
 
     pub fn loaded_tvg_ids_for_source(&self, source_id: &str) -> AppResult<HashSet<String>> {
-        let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
-            "SELECT DISTINCT tvg_id, provider_name FROM channels WHERE source_id = ?1",
+        let conn = self.read_conn();
+        let mut stmt = conn.prepare_cached(
+            "SELECT DISTINCT tvg_id, tvg_name, provider_name FROM channels WHERE source_id = ?1",
         )?;
         let mut set = HashSet::new();
         let rows = stmt.query_map(params![source_id], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
         })?;
         for r in rows {
-            let (tid, name) = r?;
-            if !tid.is_empty() {
+            let (tid, tname, pname) = r?;
+            if !tid.trim().is_empty() {
                 set.insert(tid);
-            } else if !name.is_empty() {
-                set.insert(name);
+            }
+            if !tname.trim().is_empty() {
+                set.insert(tname);
+            }
+            if !pname.trim().is_empty() {
+                set.insert(pname);
             }
         }
         Ok(set)
     }
 
     pub fn record_recent_channel(&self, channel_id: &str, now_ms: i64) -> AppResult<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.writer.lock().unwrap();
         conn.execute(
             "INSERT INTO recents (channel_id, played_at_ms) VALUES (?1, ?2)
              ON CONFLICT(channel_id) DO UPDATE SET played_at_ms = excluded.played_at_ms",
@@ -916,8 +2010,8 @@ impl Database {
     }
 
     pub fn list_recent_channel_ids(&self, limit: usize) -> AppResult<Vec<String>> {
-        let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
+        let conn = self.read_conn();
+        let mut stmt = conn.prepare_cached(
             "SELECT channel_id FROM recents ORDER BY played_at_ms DESC LIMIT ?1",
         )?;
         let rows = stmt.query_map(params![limit as i64], |r| r.get(0))?;
@@ -929,49 +2023,1202 @@ impl Database {
     }
 
     pub fn save_vod_resume(&self, entry: &VodResumeEntry) -> AppResult<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.writer.lock().unwrap();
         conn.execute(
             r#"
-            INSERT INTO vod_resume (item_key, source_id, position_sec, duration_sec, updated_at_ms)
-            VALUES (?1, ?2, ?3, ?4, ?5)
+            INSERT INTO watch_progress (
+                item_key, source_id, kind, stream_id, ext, title, subtitle, poster_url,
+                position_sec, duration_sec, updated_at_ms, finished, series_id, season, episode
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
             ON CONFLICT(item_key) DO UPDATE SET
+                source_id = excluded.source_id,
+                kind = CASE WHEN excluded.kind != '' THEN excluded.kind ELSE watch_progress.kind END,
+                stream_id = CASE WHEN excluded.stream_id != '' THEN excluded.stream_id ELSE watch_progress.stream_id END,
+                ext = CASE WHEN excluded.ext != '' THEN excluded.ext ELSE watch_progress.ext END,
+                title = CASE WHEN excluded.title != '' THEN excluded.title ELSE watch_progress.title END,
+                subtitle = CASE WHEN excluded.subtitle != '' THEN excluded.subtitle ELSE watch_progress.subtitle END,
+                poster_url = CASE WHEN excluded.poster_url != '' THEN excluded.poster_url ELSE watch_progress.poster_url END,
                 position_sec = excluded.position_sec,
                 duration_sec = excluded.duration_sec,
-                updated_at_ms = excluded.updated_at_ms
+                updated_at_ms = excluded.updated_at_ms,
+                finished = excluded.finished,
+                series_id = CASE WHEN excluded.series_id != '' THEN excluded.series_id ELSE watch_progress.series_id END,
+                season = CASE WHEN excluded.season != 0 THEN excluded.season ELSE watch_progress.season END,
+                episode = CASE WHEN excluded.episode != 0 THEN excluded.episode ELSE watch_progress.episode END
             "#,
             params![
                 entry.item_key,
                 entry.source_id,
+                if entry.kind.is_empty() { "movie" } else { entry.kind.as_str() },
+                entry.stream_id,
+                if entry.ext.is_empty() { "mp4" } else { entry.ext.as_str() },
+                entry.title,
+                entry.subtitle,
+                entry.poster_url,
                 entry.position_sec,
                 entry.duration_sec,
                 entry.updated_at_ms,
+                entry.finished as i32,
+                entry.series_id,
+                entry.season,
+                entry.episode,
             ],
         )?;
         Ok(())
     }
 
     pub fn get_vod_resume(&self, item_key: &str) -> AppResult<Option<VodResumeEntry>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.read_conn();
         let res = conn
             .query_row(
-                "SELECT item_key, source_id, position_sec, duration_sec, updated_at_ms FROM vod_resume WHERE item_key = ?1",
+                "SELECT item_key, source_id, kind, stream_id, ext, title, subtitle, poster_url,
+                        position_sec, duration_sec, updated_at_ms, finished, series_id, season, episode
+                 FROM watch_progress
+                 WHERE item_key = ?1",
                 params![item_key],
-                |r| {
-                    Ok(VodResumeEntry {
-                        item_key: r.get(0)?,
-                        source_id: r.get(1)?,
-                        position_sec: r.get(2)?,
-                        duration_sec: r.get(3)?,
-                        updated_at_ms: r.get(4)?,
-                    })
-                },
+                map_watch_progress_row,
             )
             .optional()?;
         Ok(res)
     }
 
+    pub fn list_watch_progress(
+        &self,
+        unfinished_only: bool,
+        limit: usize,
+    ) -> AppResult<Vec<VodResumeEntry>> {
+        let conn = self.read_conn();
+        let sql = if unfinished_only {
+            "SELECT item_key, source_id, kind, stream_id, ext, title, subtitle, poster_url,
+                    position_sec, duration_sec, updated_at_ms, finished, series_id, season, episode
+             FROM watch_progress
+             WHERE finished = 0 AND position_sec >= 30.0
+             ORDER BY updated_at_ms DESC
+             LIMIT ?1"
+        } else {
+            "SELECT item_key, source_id, kind, stream_id, ext, title, subtitle, poster_url,
+                    position_sec, duration_sec, updated_at_ms, finished, series_id, season, episode
+             FROM watch_progress
+             ORDER BY updated_at_ms DESC
+             LIMIT ?1"
+        };
+        let mut stmt = conn.prepare_cached(sql)?;
+        let lim = if limit == 0 { 100 } else { limit as i64 };
+        let rows = stmt.query_map(params![lim], map_watch_progress_row)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn list_series_progress(
+        &self,
+        source_id: &str,
+        series_id: &str,
+    ) -> AppResult<Vec<VodResumeEntry>> {
+        let conn = self.read_conn();
+        let mut stmt = conn.prepare_cached(
+            "SELECT item_key, source_id, kind, stream_id, ext, title, subtitle, poster_url,
+                    position_sec, duration_sec, updated_at_ms, finished, series_id, season, episode
+             FROM watch_progress
+             WHERE source_id = ?1 AND series_id = ?2
+             ORDER BY season ASC, episode ASC, updated_at_ms DESC",
+        )?;
+        let rows = stmt.query_map(params![source_id, series_id], map_watch_progress_row)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn delete_watch_progress(&self, item_key: &str) -> AppResult<()> {
+        let conn = self.writer.lock().unwrap();
+        conn.execute(
+            "DELETE FROM watch_progress WHERE item_key = ?1",
+            params![item_key],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_cached_vod_detail<T: serde::de::DeserializeOwned>(
+        &self,
+        cache_key: &str,
+        now_ms: i64,
+        ttl_ms: i64,
+    ) -> AppResult<Option<T>> {
+        let conn = self.read_conn();
+        let row: Option<(String, i64)> = conn
+            .query_row(
+                "SELECT payload_json, cached_at_ms FROM vod_details_cache WHERE cache_key = ?1",
+                params![cache_key],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((payload_json, cached_at_ms)) = row else {
+            return Ok(None);
+        };
+        if now_ms - cached_at_ms >= ttl_ms {
+            return Ok(None);
+        }
+        Ok(serde_json::from_str::<T>(&payload_json).ok())
+    }
+
+    pub fn put_cached_vod_detail<T: serde::Serialize>(
+        &self,
+        cache_key: &str,
+        source_id: &str,
+        kind: &str,
+        item_id: &str,
+        value: &T,
+        now_ms: i64,
+    ) -> AppResult<()> {
+        let payload_json = serde_json::to_string(value)?;
+        let conn = self.writer.lock().unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO vod_details_cache (cache_key, source_id, kind, item_id, payload_json, cached_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![cache_key, source_id, kind, item_id, payload_json, now_ms],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_vod_languages(
+        &self,
+        source_id: &str,
+        is_series: bool,
+    ) -> AppResult<Vec<VodLanguageCount>> {
+        let conn = self.read_conn();
+        let source_type_str: Option<String> = conn
+            .query_row(
+                "SELECT source_type FROM sources WHERE id = ?1",
+                params![source_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let mut cat_names: Vec<String> = Vec::new();
+        if source_type_str.as_deref() == Some("m3u") {
+            let kind = if is_series { "series" } else { "movie" };
+            let mut stmt = conn.prepare_cached(
+                "SELECT DISTINCT category_name FROM vod_items WHERE source_id = ?1 AND kind = ?2",
+            )?;
+            let rows = stmt.query_map(params![source_id, kind], |r| r.get::<_, String>(0))?;
+            for r in rows {
+                cat_names.push(r?);
+            }
+        } else {
+            let mut stmt = conn.prepare_cached(
+                "SELECT name FROM xtream_vod_categories WHERE source_id = ?1 AND is_series = ?2",
+            )?;
+            let rows = stmt.query_map(params![source_id, is_series as i32], |r| r.get::<_, String>(0))?;
+            for r in rows {
+                cat_names.push(r?);
+            }
+        }
+
+        let out = vod_languages::found(&cat_names)
+            .into_iter()
+            .map(|(code, count)| VodLanguageCount {
+                label: vod_languages::label(&code),
+                code,
+                count,
+            })
+            .collect();
+        Ok(out)
+    }
+
+    pub fn list_xtream_vod_titles_filtered(
+        &self,
+        source_id: &str,
+        category_id: &str,
+        is_series: bool,
+        languages: &[String],
+        sort_by: &str,
+        limit: usize,
+        offset: usize,
+    ) -> AppResult<VodTitlePage> {
+        let conn = self.read_conn();
+        let is_series_i = is_series as i32;
+        let all_cats = category_id.is_empty() || category_id == "all";
+        let allowed_langs = vod_languages::expand_allowed_languages(languages);
+
+        let mut allowed_cat_ids: Option<HashSet<String>> = None;
+        if !allowed_langs.is_empty() {
+            let mut allowed_ids = HashSet::new();
+            let mut cstmt = conn.prepare_cached(
+                "SELECT id, name FROM xtream_vod_categories WHERE source_id = ?1 AND is_series = ?2",
+            )?;
+            let crows = cstmt.query_map(params![source_id, is_series_i], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?;
+            for r in crows {
+                let (cid, cname) = r?;
+                if vod_languages::shows(&cname, &allowed_langs) {
+                    allowed_ids.insert(cid);
+                }
+            }
+            allowed_cat_ids = Some(allowed_ids);
+        }
+
+        let mut raw: Vec<(i32, VodTitle)> = Vec::new();
+        let mut seen_ids: HashSet<String> = HashSet::new();
+
+        if all_cats {
+            let mut stmt = conn.prepare_cached(
+                "SELECT id, name, poster, rating, year, ext, plot, category_id, added, order_index
+                 FROM xtream_vod_titles
+                 WHERE source_id = ?1 AND is_series = ?2
+                 ORDER BY order_index ASC",
+            )?;
+            let rows = stmt.query_map(params![source_id, is_series_i], |r| {
+                Ok((
+                    r.get::<_, i32>(9)?,
+                    VodTitle {
+                        id: r.get(0)?,
+                        name: r.get(1)?,
+                        poster: r.get(2)?,
+                        rating: r.get(3)?,
+                        year: r.get(4)?,
+                        ext: r.get(5)?,
+                        plot: r.get(6)?,
+                        is_series,
+                        category_id: r.get(7)?,
+                        added: r.get(8)?,
+                    },
+                ))
+            })?;
+            for r in rows {
+                let (ord, item) = r?;
+                if let Some(ref allowed) = allowed_cat_ids {
+                    if !allowed.contains(&item.category_id) {
+                        continue;
+                    }
+                }
+                if seen_ids.insert(item.id.clone()) {
+                    raw.push((ord, item));
+                }
+            }
+        } else {
+            let mut stmt = conn.prepare_cached(
+                "SELECT id, name, poster, rating, year, ext, plot, category_id, added, order_index
+                 FROM xtream_vod_titles
+                 WHERE source_id = ?1 AND is_series = ?2 AND category_id = ?3
+                 ORDER BY order_index ASC",
+            )?;
+            let rows = stmt.query_map(params![source_id, is_series_i, category_id], |r| {
+                Ok((
+                    r.get::<_, i32>(9)?,
+                    VodTitle {
+                        id: r.get(0)?,
+                        name: r.get(1)?,
+                        poster: r.get(2)?,
+                        rating: r.get(3)?,
+                        year: r.get(4)?,
+                        ext: r.get(5)?,
+                        plot: r.get(6)?,
+                        is_series,
+                        category_id: r.get(7)?,
+                        added: r.get(8)?,
+                    },
+                ))
+            })?;
+            for r in rows {
+                let (ord, item) = r?;
+                if let Some(ref allowed) = allowed_cat_ids {
+                    if !allowed.contains(&item.category_id) {
+                        continue;
+                    }
+                }
+                raw.push((ord, item));
+            }
+        }
+
+        sort_vod_titles(&mut raw, sort_by);
+        let total = raw.len();
+        let take_n = if limit == 0 { usize::MAX } else { limit };
+        let items = raw
+            .into_iter()
+            .skip(offset)
+            .take(take_n)
+            .map(|(_, item)| item)
+            .collect();
+        Ok(VodTitlePage { items, total })
+    }
+
+    pub fn list_m3u_vod_titles_filtered(
+        &self,
+        source_id: &str,
+        category_id: &str,
+        is_series: bool,
+        languages: &[String],
+        sort_by: &str,
+        limit: usize,
+        offset: usize,
+    ) -> AppResult<VodTitlePage> {
+        let conn = self.read_conn();
+        let all_cats = category_id.is_empty() || category_id == "all";
+        let allowed_langs = vod_languages::expand_allowed_languages(languages);
+        let mut raw: Vec<(i32, VodTitle)> = Vec::new();
+
+        if is_series {
+            let sql = if all_cats {
+                "SELECT series_name, MAX(poster_url), MAX(year), MIN(ext), MAX(category_id), MAX(category_name), MIN(rowid)
+                 FROM vod_items
+                 WHERE source_id = ?1 AND kind = 'series'
+                 GROUP BY series_name
+                 ORDER BY MIN(rowid) ASC"
+            } else {
+                "SELECT series_name, MAX(poster_url), MAX(year), MIN(ext), MAX(category_id), MAX(category_name), MIN(rowid)
+                 FROM vod_items
+                 WHERE source_id = ?1 AND kind = 'series' AND category_id = ?2
+                 GROUP BY series_name
+                 ORDER BY MIN(rowid) ASC"
+            };
+            let mut stmt = conn.prepare_cached(sql)?;
+            let map_row = |r: &rusqlite::Row| -> rusqlite::Result<(i32, String, VodTitle)> {
+                let name: String = r.get(0)?;
+                let cat_name: String = r.get(5)?;
+                let ord: i32 = r.get(6)?;
+                Ok((
+                    ord,
+                    cat_name,
+                    VodTitle {
+                        id: name.clone(),
+                        name,
+                        poster: r.get(1)?,
+                        rating: String::new(),
+                        year: r.get(2)?,
+                        ext: r.get(3)?,
+                        plot: String::new(),
+                        is_series: true,
+                        category_id: r.get(4)?,
+                        added: String::new(),
+                    },
+                ))
+            };
+            if all_cats {
+                for r in stmt.query_map(params![source_id], map_row)? {
+                    let (ord, cat_name, item) = r?;
+                    if vod_languages::shows(&cat_name, &allowed_langs) {
+                        raw.push((ord, item));
+                    }
+                }
+            } else {
+                for r in stmt.query_map(params![source_id, category_id], map_row)? {
+                    let (ord, cat_name, item) = r?;
+                    if vod_languages::shows(&cat_name, &allowed_langs) {
+                        raw.push((ord, item));
+                    }
+                }
+            }
+        } else {
+            let sql = if all_cats {
+                "SELECT id, title, poster_url, year, ext, category_id, category_name, rowid
+                 FROM vod_items
+                 WHERE source_id = ?1 AND kind = 'movie'
+                 ORDER BY rowid ASC"
+            } else {
+                "SELECT id, title, poster_url, year, ext, category_id, category_name, rowid
+                 FROM vod_items
+                 WHERE source_id = ?1 AND kind = 'movie' AND category_id = ?2
+                 ORDER BY rowid ASC"
+            };
+            let mut stmt = conn.prepare_cached(sql)?;
+            let map_row = |r: &rusqlite::Row| -> rusqlite::Result<(i32, String, VodTitle)> {
+                let cat_name: String = r.get(6)?;
+                let ord: i32 = r.get(7)?;
+                Ok((
+                    ord,
+                    cat_name,
+                    VodTitle {
+                        id: r.get(0)?,
+                        name: r.get(1)?,
+                        poster: r.get(2)?,
+                        rating: String::new(),
+                        year: r.get(3)?,
+                        ext: r.get(4)?,
+                        plot: String::new(),
+                        is_series: false,
+                        category_id: r.get(5)?,
+                        added: String::new(),
+                    },
+                ))
+            };
+            if all_cats {
+                for r in stmt.query_map(params![source_id], map_row)? {
+                    let (ord, cat_name, item) = r?;
+                    if vod_languages::shows(&cat_name, &allowed_langs) {
+                        raw.push((ord, item));
+                    }
+                }
+            } else {
+                for r in stmt.query_map(params![source_id, category_id], map_row)? {
+                    let (ord, cat_name, item) = r?;
+                    if vod_languages::shows(&cat_name, &allowed_langs) {
+                        raw.push((ord, item));
+                    }
+                }
+            }
+        }
+
+        sort_vod_titles(&mut raw, sort_by);
+        let total = raw.len();
+        let take_n = if limit == 0 { usize::MAX } else { limit };
+        let items = raw
+            .into_iter()
+            .skip(offset)
+            .take(take_n)
+            .map(|(_, item)| item)
+            .collect();
+        Ok(VodTitlePage { items, total })
+    }
+
+    pub fn unified_search(
+        &self,
+        query: &str,
+        vod_languages: &[String],
+        now_ms: i64,
+        limit_per_kind: usize,
+    ) -> AppResult<UnifiedSearchResults> {
+        let t0 = Instant::now();
+        let q_norm = search::normalize(query);
+        if q_norm.is_empty() || limit_per_kind == 0 {
+            return Ok(UnifiedSearchResults {
+                query: query.to_string(),
+                elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                channels: Vec::new(),
+                groups: Vec::new(),
+                movies: Vec::new(),
+                series: Vec::new(),
+                programs: Vec::new(),
+            });
+        }
+
+        let fts_query = search::build_fts5_query(query);
+        let like_terms: Vec<&str> = q_norm.split_whitespace().collect();
+        let like_pat = if like_terms.is_empty() {
+            format!("%{}%", query.trim())
+        } else {
+            format!("%{}%", like_terms.join("%"))
+        };
+        let mut allowed_langs = vod_languages::expand_allowed_languages(vod_languages);
+        if allowed_langs.is_empty() {
+            if let Ok(Some(preset)) = self.get_setting::<String>("active_group_preset") {
+                if preset.to_ascii_lowercase().starts_with("us") {
+                    allowed_langs = vod_languages::expand_allowed_languages(&["EN".to_string()]);
+                }
+            }
+        }
+        let name_cleanup = self
+            .get_setting::<NameCleanupConfig>("name_cleanup")?
+            .unwrap_or_default();
+        let display_settings = self.get_display_settings().unwrap_or_default();
+        let global_epg_offset_min = display_settings.global_epg_offset_minutes;
+        let active_sources: Vec<SourceSummary> = self
+            .list_sources()?
+            .into_iter()
+            .filter(|s| s.is_active)
+            .collect();
+        let disambig_names = if active_sources.len() > 1 {
+            Some(disambiguated_source_names(&active_sources))
+        } else {
+            None
+        };
+
+        let conn = self.read_conn();
+
+        // Load channel_edits once
+        let mut edits_map: HashMap<String, (bool, Option<i32>, bool, Option<String>, Option<i32>, bool)> =
+            HashMap::new();
+        {
+            let mut edits_stmt = conn.prepare_cached(
+                "SELECT channel_ref, is_favorite, favorite_order, is_hidden, custom_name, group_order, is_locked FROM channel_edits",
+            )?;
+            for row in edits_stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    (
+                        r.get::<_, i32>(1)? != 0,
+                        r.get::<_, Option<i32>>(2)?,
+                        r.get::<_, i32>(3)? != 0,
+                        r.get::<_, Option<String>>(4)?,
+                        r.get::<_, Option<i32>>(5)?,
+                        r.get::<_, i32>(6)? != 0,
+                    ),
+                ))
+            })? {
+                let (k, v) = row?;
+                edits_map.insert(k, v);
+            }
+        }
+
+        // 1. Live Channels (channels_fts MATCH + LIKE fallback)
+        let mut ch_hits: Vec<(i32, String, ChannelSearchHit)> = Vec::new();
+        let mut seen_ch_ids: HashSet<String> = HashSet::new();
+
+        let map_ch_row = |r: &rusqlite::Row| -> rusqlite::Result<(
+            String, String, String, String, String, String, String, String, String,
+            i32, String, i32, String, i32, bool, String, String, bool,
+        )> {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+                r.get(6)?,
+                r.get(7)?,
+                r.get(8)?,
+                r.get(9)?,
+                r.get(10)?,
+                r.get(11)?,
+                r.get(12)?,
+                r.get(13)?,
+                r.get::<_, i32>(14)? != 0,
+                r.get(15)?,
+                r.get(16)?,
+                r.get::<_, Option<i32>>(17)?.unwrap_or(0) != 0,
+            ))
+        };
+
+        let process_ch_rows = |rows: Vec<(
+            String, String, String, String, String, String, String, String, String,
+            i32, String, i32, String, i32, bool, String, String, bool,
+        )>,
+                               ch_hits: &mut Vec<(i32, String, ChannelSearchHit)>,
+                               seen_ch_ids: &mut HashSet<String>| {
+            for (
+                id,
+                source_id,
+                group_id,
+                group_title,
+                provider_name,
+                stream_id,
+                logo_url,
+                tvg_id,
+                tvg_name,
+                channel_number,
+                catchup_type,
+                catchup_days,
+                catchup_source,
+                tvg_shift_minutes,
+                hls_audio_fallback,
+                source_type_str,
+                display_host,
+                group_hidden,
+            ) in rows
+            {
+                if !seen_ch_ids.insert(id.clone()) {
+                    continue;
+                }
+                let channel_ref = make_channel_ref(
+                    &SourceType::from_str_lossy(&source_type_str),
+                    &display_host,
+                    &stream_id,
+                    &tvg_id,
+                    &provider_name,
+                );
+                let (is_fav, fav_ord, is_hid, custom_name, grp_ord, is_locked) = edits_map
+                    .get(&channel_ref)
+                    .cloned()
+                    .unwrap_or((false, None, false, None, None, false));
+
+                if group_hidden || is_hid {
+                    continue;
+                }
+
+                let display_name = match &custom_name {
+                    Some(cn) if !cn.trim().is_empty() => cn.trim().to_string(),
+                    _ => cleanup::clean_name(
+                        &provider_name,
+                        name_cleanup.country_prefixes,
+                        &name_cleanup.prefixes,
+                    ),
+                };
+
+                if let Some((rank, norm)) = search::best_rank_for_names(
+                    &[
+                        display_name.as_str(),
+                        provider_name.as_str(),
+                        tvg_name.as_str(),
+                    ],
+                    &q_norm,
+                ) {
+                    let hidden_badge = None;
+                    let channel = ChannelItem {
+                        id,
+                        source_id,
+                        group_id,
+                        group_title,
+                        provider_name,
+                        display_name,
+                        stream_id,
+                        logo_url,
+                        tvg_id,
+                        tvg_name,
+                        channel_number,
+                        catchup_type,
+                        catchup_days,
+                        catchup_source,
+                        tvg_shift_minutes,
+                        hls_audio_fallback,
+                        is_favorite: is_fav,
+                        favorite_order: fav_ord,
+                        is_hidden: is_hid,
+                        custom_name,
+                        group_order: grp_ord,
+                        is_locked,
+                        channel_ref,
+                    };
+                    ch_hits.push((
+                        rank,
+                        norm,
+                        ChannelSearchHit {
+                            channel,
+                            hidden_badge,
+                            rank,
+                        },
+                    ));
+                }
+            }
+        };
+
+        if let Some(ref fq) = fts_query {
+            let mut stmt = conn.prepare_cached(
+                "SELECT c.id, c.source_id, c.group_id, c.group_title, c.provider_name, c.stream_id,
+                        c.logo_url, c.tvg_id, c.tvg_name, c.channel_number, c.catchup_type,
+                        c.catchup_days, c.catchup_source, c.tvg_shift_minutes, c.hls_audio_fallback,
+                        s.source_type, s.display_host, g.is_hidden
+                 FROM channels_fts f
+                 JOIN channels c ON c.id = f.channel_id
+                 JOIN sources s ON s.id = c.source_id
+                 LEFT JOIN groups g ON g.id = c.group_id
+                 WHERE channels_fts MATCH ?1 AND s.is_active = 1 AND COALESCE(g.is_hidden, 0) = 0
+                 LIMIT 1000",
+            )?;
+            let rows: Vec<_> = stmt
+                .query_map(params![fq], map_ch_row)?
+                .collect::<Result<Vec<_>, _>>()?;
+            process_ch_rows(rows, &mut ch_hits, &mut seen_ch_ids);
+        }
+
+        if ch_hits.len() < limit_per_kind {
+            let mut stmt = conn.prepare_cached(
+                "SELECT c.id, c.source_id, c.group_id, c.group_title, c.provider_name, c.stream_id,
+                        c.logo_url, c.tvg_id, c.tvg_name, c.channel_number, c.catchup_type,
+                        c.catchup_days, c.catchup_source, c.tvg_shift_minutes, c.hls_audio_fallback,
+                        s.source_type, s.display_host, g.is_hidden
+                 FROM channels c
+                 JOIN sources s ON s.id = c.source_id
+                 LEFT JOIN groups g ON g.id = c.group_id
+                 WHERE s.is_active = 1 AND COALESCE(g.is_hidden, 0) = 0
+                   AND (c.provider_name LIKE ?1 OR c.tvg_name LIKE ?1 OR c.group_title LIKE ?1)
+                 LIMIT 1000",
+            )?;
+            let rows: Vec<_> = stmt
+                .query_map(params![like_pat], map_ch_row)?
+                .collect::<Result<Vec<_>, _>>()?;
+            process_ch_rows(rows, &mut ch_hits, &mut seen_ch_ids);
+        }
+
+        ch_hits.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| a.1.len().cmp(&b.1.len()))
+                .then_with(|| a.1.cmp(&b.1))
+        });
+        let channels: Vec<ChannelSearchHit> = ch_hits
+            .into_iter()
+            .take(limit_per_kind)
+            .map(|(_, _, hit)| hit)
+            .collect();
+
+        // 2. Channel Groups
+        let mut grp_hits: Vec<(i32, String, GroupSearchHit)> = Vec::new();
+        {
+            let mut stmt = conn.prepare_cached(
+                "SELECT g.id, g.source_id, g.raw_id, g.name, g.order_index, g.is_hidden,
+                        COALESCE(cc.cnt, 0)
+                 FROM groups g
+                 JOIN sources s ON s.id = g.source_id
+                 LEFT JOIN (SELECT group_id, COUNT(*) AS cnt FROM channels GROUP BY group_id) cc
+                     ON cc.group_id = g.id
+                 WHERE s.is_active = 1 AND g.is_hidden = 0",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                let source_id: String = r.get(1)?;
+                let name: String = r.get(3)?;
+                let display_name = match disambig_names.as_ref().and_then(|m| m.get(&source_id)) {
+                    Some(shown) if !shown.is_empty() => format!("{name} · {shown}"),
+                    _ => name.clone(),
+                };
+                Ok(ChannelGroup {
+                    id: r.get(0)?,
+                    source_id,
+                    raw_id: r.get(2)?,
+                    name,
+                    display_name,
+                    order_index: r.get(4)?,
+                    is_hidden: r.get::<_, i32>(5)? != 0,
+                    channel_count: r.get::<_, i64>(6)? as usize,
+                })
+            })?;
+            for r in rows {
+                let g = r?;
+                if let Some((rank, norm)) =
+                    search::best_rank_for_names(&[g.name.as_str()], &q_norm)
+                {
+                    grp_hits.push((rank, norm, GroupSearchHit { group: g, rank }));
+                }
+            }
+        }
+        grp_hits.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| a.1.len().cmp(&b.1.len()))
+                .then_with(|| a.1.cmp(&b.1))
+        });
+        let groups: Vec<GroupSearchHit> = grp_hits
+            .into_iter()
+            .take(limit_per_kind)
+            .map(|(_, _, hit)| hit)
+            .collect();
+
+        // 3 & 4. VOD Movies & Series
+        let search_vod_kind = |kind: &str, is_series: bool| -> AppResult<Vec<VodSearchHit>> {
+            let mut hits: Vec<(i32, String, VodSearchHit)> = Vec::new();
+            let mut seen_keys: HashSet<(String, String)> = HashSet::new();
+
+            let collect_candidate =
+                |source_id: String,
+                 item_id: String,
+                 cat_id: String,
+                 origin: String,
+                 title: String,
+                 cat_name: String,
+                 hits: &mut Vec<(i32, String, VodSearchHit)>,
+                 seen_keys: &mut HashSet<(String, String)>| {
+                    if !vod_languages::shows(&cat_name, &allowed_langs) {
+                        return;
+                    }
+                    if !seen_keys.insert((source_id.clone(), item_id.clone())) {
+                        return;
+                    }
+                    let Some((rank, norm)) =
+                        search::best_rank_for_names(&[title.as_str()], &q_norm)
+                    else {
+                        return;
+                    };
+
+                    // Hydrate VodTitle metadata from xtream_vod_titles or vod_items
+                    let item = if origin == "xtream" {
+                        conn.query_row(
+                            "SELECT poster, rating, year, ext, plot, added
+                             FROM xtream_vod_titles
+                             WHERE source_id = ?1 AND is_series = ?2 AND id = ?3
+                             LIMIT 1",
+                            params![source_id, is_series as i32, item_id],
+                            |r| {
+                                Ok(VodTitle {
+                                    id: item_id.clone(),
+                                    name: title.clone(),
+                                    poster: r.get(0)?,
+                                    rating: r.get(1)?,
+                                    year: r.get(2)?,
+                                    ext: r.get(3)?,
+                                    plot: r.get(4)?,
+                                    is_series,
+                                    category_id: cat_id.clone(),
+                                    added: r.get(5)?,
+                                })
+                            },
+                        )
+                        .ok()
+                    } else if is_series {
+                        conn.query_row(
+                            "SELECT MAX(poster_url), MAX(year), MIN(ext)
+                             FROM vod_items
+                             WHERE source_id = ?1 AND kind = 'series' AND series_name = ?2",
+                            params![source_id, item_id],
+                            |r| {
+                                Ok(VodTitle {
+                                    id: item_id.clone(),
+                                    name: title.clone(),
+                                    poster: r.get::<_, Option<String>>(0)?.unwrap_or_default(),
+                                    rating: String::new(),
+                                    year: r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                                    ext: r.get::<_, Option<String>>(2)?.unwrap_or_default(),
+                                    plot: String::new(),
+                                    is_series: true,
+                                    category_id: cat_id.clone(),
+                                    added: String::new(),
+                                })
+                            },
+                        )
+                        .ok()
+                    } else {
+                        conn.query_row(
+                            "SELECT poster_url, year, ext
+                             FROM vod_items
+                             WHERE source_id = ?1 AND id = ?2",
+                            params![source_id, item_id],
+                            |r| {
+                                Ok(VodTitle {
+                                    id: item_id.clone(),
+                                    name: title.clone(),
+                                    poster: r.get(0)?,
+                                    rating: String::new(),
+                                    year: r.get(1)?,
+                                    ext: r.get(2)?,
+                                    plot: String::new(),
+                                    is_series: false,
+                                    category_id: cat_id.clone(),
+                                    added: String::new(),
+                                })
+                            },
+                        )
+                        .ok()
+                    }
+                    .unwrap_or_else(|| VodTitle {
+                        id: item_id.clone(),
+                        name: title.clone(),
+                        is_series,
+                        category_id: cat_id.clone(),
+                        ..Default::default()
+                    });
+
+                    hits.push((
+                        rank,
+                        norm,
+                        VodSearchHit {
+                            source_id,
+                            item,
+                            category_name: cat_name,
+                            rank,
+                        },
+                    ));
+                };
+
+            if let Some(ref fq) = fts_query {
+                let mut stmt = conn.prepare_cached(
+                    "SELECT f.source_id, f.item_id, f.category_id, f.origin, f.title, f.category_name
+                     FROM vod_fts f
+                     JOIN sources s ON s.id = f.source_id
+                     WHERE vod_fts MATCH ?1 AND f.kind = ?2 AND s.is_active = 1
+                     LIMIT 1000",
+                )?;
+                let rows = stmt.query_map(params![fq, kind], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, String>(5)?,
+                    ))
+                })?;
+                for r in rows {
+                    let (sid, iid, cid, orig, title, cname) = r?;
+                    collect_candidate(sid, iid, cid, orig, title, cname, &mut hits, &mut seen_keys);
+                }
+            }
+
+            if hits.len() < limit_per_kind {
+                // LIKE fallback for mid-word matches
+                let mut xstmt = conn.prepare_cached(
+                    "SELECT t.source_id, t.id, t.category_id, t.name, COALESCE(c.name, '')
+                     FROM xtream_vod_titles t
+                     JOIN sources s ON s.id = t.source_id
+                     LEFT JOIN xtream_vod_categories c
+                         ON c.source_id = t.source_id AND c.is_series = t.is_series AND c.id = t.category_id
+                     WHERE s.is_active = 1 AND t.is_series = ?1 AND t.name LIKE ?2
+                     LIMIT 400",
+                )?;
+                let xrows = xstmt.query_map(params![is_series as i32, like_pat], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                    ))
+                })?;
+                for r in xrows {
+                    let (sid, iid, cid, title, cname) = r?;
+                    collect_candidate(sid, iid, cid, "xtream".to_string(), title, cname, &mut hits, &mut seen_keys);
+                }
+
+                let msql = if is_series {
+                    "SELECT v.source_id, v.series_name, MAX(v.category_id), v.series_name, MAX(v.category_name)
+                     FROM vod_items v
+                     JOIN sources s ON s.id = v.source_id
+                     WHERE s.is_active = 1 AND v.kind = 'series' AND v.series_name LIKE ?1
+                     GROUP BY v.source_id, v.series_name
+                     LIMIT 400"
+                } else {
+                    "SELECT v.source_id, v.id, v.category_id, v.title, v.category_name
+                     FROM vod_items v
+                     JOIN sources s ON s.id = v.source_id
+                     WHERE s.is_active = 1 AND v.kind = 'movie' AND v.title LIKE ?1
+                     LIMIT 400"
+                };
+                let mut mstmt = conn.prepare_cached(msql)?;
+                let mrows = mstmt.query_map(params![like_pat], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                    ))
+                })?;
+                for r in mrows {
+                    let (sid, iid, cid, title, cname) = r?;
+                    collect_candidate(sid, iid, cid, "m3u".to_string(), title, cname, &mut hits, &mut seen_keys);
+                }
+            }
+
+            hits.sort_by(|a, b| {
+                a.0.cmp(&b.0)
+                    .then_with(|| a.1.len().cmp(&b.1.len()))
+                    .then_with(|| a.1.cmp(&b.1))
+            });
+            Ok(hits
+                .into_iter()
+                .take(limit_per_kind)
+                .map(|(_, _, h)| h)
+                .collect())
+        };
+
+        let movies = search_vod_kind("movie", false)?;
+        let series = search_vod_kind("series", true)?;
+
+        // 5. EPG Programmes ([-3d, +1d] with GuideShift margin)
+        // Build lookup from lowercase tvg_id -> list of visible channels with their shift_ms
+        struct EpgChanInfo {
+            channel_id: String,
+            display_name: String,
+            logo_url: String,
+            catchup_days: i32,
+            shift_ms: i64,
+        }
+        let mut tvg_map: HashMap<String, Vec<EpgChanInfo>> = HashMap::new();
+        {
+            let mut cstmt = conn.prepare_cached(
+                "SELECT c.id, c.source_id, c.provider_name, c.stream_id, c.logo_url, c.tvg_id, c.tvg_name,
+                        c.catchup_days, c.tvg_shift_minutes, s.source_type, s.display_host,
+                        s.epg_offset_minutes, COALESCE(g.is_hidden, 0)
+                 FROM channels c
+                 JOIN sources s ON s.id = c.source_id
+                 LEFT JOIN groups g ON g.id = c.group_id
+                 WHERE s.is_active = 1",
+            )?;
+            let crows = cstmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, String>(6)?,
+                    r.get::<_, i32>(7)?,
+                    r.get::<_, i32>(8)?,
+                    r.get::<_, String>(9)?,
+                    r.get::<_, String>(10)?,
+                    r.get::<_, i32>(11)?,
+                    r.get::<_, i32>(12)? != 0,
+                ))
+            })?;
+            for r in crows {
+                let (
+                    ch_id,
+                    _source_id,
+                    provider_name,
+                    stream_id,
+                    logo_url,
+                    tvg_id,
+                    tvg_name,
+                    catchup_days,
+                    tvg_shift_minutes,
+                    st_str,
+                    host,
+                    src_epg_offset_min,
+                    group_hidden,
+                ) = r?;
+                let ch_ref = make_channel_ref(
+                    &SourceType::from_str_lossy(&st_str),
+                    &host,
+                    &stream_id,
+                    &tvg_id,
+                    &provider_name,
+                );
+                let (_is_fav, _, is_hid, custom_name, _, _) = edits_map
+                    .get(&ch_ref)
+                    .cloned()
+                    .unwrap_or((false, None, false, None, None, false));
+                if group_hidden || is_hid {
+                    continue;
+                }
+                let display_name = match &custom_name {
+                    Some(cn) if !cn.trim().is_empty() => cn.trim().to_string(),
+                    _ => cleanup::clean_name(
+                        &provider_name,
+                        name_cleanup.country_prefixes,
+                        &name_cleanup.prefixes,
+                    ),
+                };
+                let shift_ms =
+                    (global_epg_offset_min + src_epg_offset_min + tvg_shift_minutes) as i64 * 60_000;
+                let info = EpgChanInfo {
+                    channel_id: ch_id.clone(),
+                    display_name,
+                    logo_url,
+                    catchup_days,
+                    shift_ms,
+                };
+                let mut keys: Vec<String> = Vec::new();
+                if !tvg_id.trim().is_empty() {
+                    keys.push(tvg_id.trim().to_lowercase());
+                } else {
+                    if !tvg_name.trim().is_empty() {
+                        keys.push(tvg_name.trim().to_lowercase());
+                    }
+                    if !provider_name.trim().is_empty() {
+                        keys.push(provider_name.trim().to_lowercase());
+                    }
+                }
+                for k in keys {
+                    let list = tvg_map.entry(k).or_default();
+                    if !list.iter().any(|x| x.channel_id == ch_id) {
+                        list.push(EpgChanInfo {
+                            channel_id: info.channel_id.clone(),
+                            display_name: info.display_name.clone(),
+                            logo_url: info.logo_url.clone(),
+                            catchup_days: info.catchup_days,
+                            shift_ms: info.shift_ms,
+                        });
+                    }
+                }
+            }
+        }
+
+        let win_min = now_ms - 3 * 86_400_000;
+        let win_max = now_ms + 86_400_000;
+        let margin_ms = 86_400_000_i64;
+        let sql_from = win_min - margin_ms;
+        let sql_to = win_max + margin_ms;
+
+        let mut epg_hits: Vec<EpgSearchHit> = Vec::new();
+        let mut seen_epg_keys: HashSet<(String, String)> = HashSet::new();
+
+        let map_epg_row = |r: &rusqlite::Row| -> rusqlite::Result<EpgProgram> {
+            Ok(EpgProgram {
+                id: r.get(0)?,
+                source_id: r.get(1)?,
+                channel_tvg_id: r.get(2)?,
+                title: r.get(3)?,
+                description: r.get(4)?,
+                start_utc_ms: r.get(5)?,
+                stop_utc_ms: r.get(6)?,
+                category: r.get(7)?,
+                episode: r.get(8)?,
+                poster_url: r.get(9)?,
+            })
+        };
+
+        let process_epg = |progs: Vec<EpgProgram>,
+                           epg_hits: &mut Vec<EpgSearchHit>,
+                           seen_epg_keys: &mut HashSet<(String, String)>| {
+            for prog in progs {
+                let Some(ch_list) = tvg_map.get(&prog.channel_tvg_id.trim().to_lowercase()) else {
+                    continue;
+                };
+                for ch in ch_list {
+                    if !seen_epg_keys.insert((prog.id.clone(), ch.channel_id.clone())) {
+                        continue;
+                    }
+                    let shifted_start = prog.start_utc_ms + ch.shift_ms;
+                    let shifted_stop = prog.stop_utc_ms + ch.shift_ms;
+                    if shifted_stop < win_min || shifted_start > win_max {
+                        continue;
+                    }
+                    let when_kind = match search::programme_when(shifted_start, shifted_stop, now_ms) {
+                        search::ProgrammeWhen::Now => "now",
+                        search::ProgrammeWhen::Later => "later",
+                        search::ProgrammeWhen::Past => "past",
+                    }
+                    .to_string();
+                    let time_label =
+                        search::format_programme_time_label(shifted_start, shifted_stop, now_ms);
+                    let mut shifted_prog = prog.clone();
+                    shifted_prog.start_utc_ms = shifted_start;
+                    shifted_prog.stop_utc_ms = shifted_stop;
+                    epg_hits.push(EpgSearchHit {
+                        program: shifted_prog,
+                        channel_id: ch.channel_id.clone(),
+                        channel_name: ch.display_name.clone(),
+                        channel_logo: ch.logo_url.clone(),
+                        catchup_days: ch.catchup_days,
+                        when_kind,
+                        time_label,
+                    });
+                }
+            }
+        };
+
+        if let Some(ref fq) = fts_query {
+            let mut stmt = conn.prepare_cached(
+                "SELECT p.id, p.source_id, p.channel_tvg_id, p.title, p.description,
+                        p.start_utc_ms, p.stop_utc_ms, p.category, p.episode, p.poster_url
+                 FROM epg_fts f
+                 JOIN epg_programs p ON p.id = f.program_id
+                 JOIN sources s ON s.id = p.source_id
+                 WHERE epg_fts MATCH ?1 AND s.is_active = 1
+                   AND p.stop_utc_ms >= ?2 AND p.start_utc_ms <= ?3
+                 LIMIT 500",
+            )?;
+            let progs: Vec<_> = stmt
+                .query_map(params![fq, sql_from, sql_to], map_epg_row)?
+                .collect::<Result<Vec<_>, _>>()?;
+            process_epg(progs, &mut epg_hits, &mut seen_epg_keys);
+        }
+
+        if epg_hits.len() < limit_per_kind {
+            let mut stmt = conn.prepare_cached(
+                "SELECT p.id, p.source_id, p.channel_tvg_id, p.title, p.description,
+                        p.start_utc_ms, p.stop_utc_ms, p.category, p.episode, p.poster_url
+                 FROM epg_programs p
+                 JOIN sources s ON s.id = p.source_id
+                 WHERE s.is_active = 1
+                   AND (p.title LIKE ?1 OR p.description LIKE ?1)
+                   AND p.stop_utc_ms >= ?2 AND p.start_utc_ms <= ?3
+                 LIMIT 500",
+            )?;
+            let progs: Vec<_> = stmt
+                .query_map(params![like_pat, sql_from, sql_to], map_epg_row)?
+                .collect::<Result<Vec<_>, _>>()?;
+            process_epg(progs, &mut epg_hits, &mut seen_epg_keys);
+        }
+
+        search::sort_epg_hits(&mut epg_hits, now_ms, |h| {
+            (h.program.start_utc_ms, h.program.stop_utc_ms)
+        });
+        epg_hits.truncate(limit_per_kind);
+
+        Ok(UnifiedSearchResults {
+            query: query.to_string(),
+            elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+            channels,
+            groups,
+            movies,
+            series,
+            programs: epg_hits,
+        })
+    }
+
     pub fn toggle_watchlist(&self, entry: &VodWatchlistEntry) -> AppResult<bool> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.writer.lock().unwrap();
         let exists: bool = conn
             .query_row(
                 "SELECT 1 FROM vod_watchlist WHERE item_key = ?1",
@@ -1006,8 +3253,8 @@ impl Database {
     }
 
     pub fn list_watchlist(&self) -> AppResult<Vec<VodWatchlistEntry>> {
-        let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
+        let conn = self.read_conn();
+        let mut stmt = conn.prepare_cached(
             "SELECT item_key, source_id, kind, title, poster_url, year, rating, added_at_ms FROM vod_watchlist ORDER BY added_at_ms DESC",
         )?;
         let rows = stmt.query_map([], |r| {
@@ -1030,7 +3277,7 @@ impl Database {
     }
 
     pub fn add_reminder(&self, rem: &ReminderItem) -> AppResult<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.writer.lock().unwrap();
         conn.execute(
             "INSERT OR REPLACE INTO reminders (id, channel_id, channel_ref, channel_name, title, start_utc_ms, stop_utc_ms, fired)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
@@ -1049,8 +3296,8 @@ impl Database {
     }
 
     pub fn list_reminders(&self) -> AppResult<Vec<ReminderItem>> {
-        let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
+        let conn = self.read_conn();
+        let mut stmt = conn.prepare_cached(
             "SELECT id, channel_id, channel_ref, channel_name, title, start_utc_ms, stop_utc_ms, fired FROM reminders ORDER BY start_utc_ms ASC",
         )?;
         let rows = stmt.query_map([], |r| {
@@ -1073,20 +3320,126 @@ impl Database {
     }
 
     pub fn delete_reminder(&self, id: &str) -> AppResult<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.writer.lock().unwrap();
         conn.execute("DELETE FROM reminders WHERE id = ?1", params![id])?;
         Ok(())
     }
 
     pub fn mark_reminder_fired(&self, id: &str) -> AppResult<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.writer.lock().unwrap();
         conn.execute("UPDATE reminders SET fired = 1 WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    pub fn prune_expired_reminders(&self, now_ms: i64) -> AppResult<usize> {
+        let conn = self.writer.lock().unwrap();
+        let count = conn.execute("DELETE FROM reminders WHERE stop_utc_ms <= ?1", params![now_ms])?;
+        Ok(count)
+    }
+
+    pub fn upsert_recording(&self, item: &crate::recording::RecordingItem) -> AppResult<()> {
+        let conn = self.writer.lock().unwrap();
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        conn.execute(
+            r#"
+            INSERT INTO recordings (
+                id, channel_id, channel_ref, channel_name, source_id, title,
+                start_utc_ms, stop_utc_ms, status, file_path, bytes_written, note,
+                created_at_ms, position_ms, stream_url, user_agent, referrer
+            ) VALUES (?1, ?2, '', ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+            ON CONFLICT(id) DO UPDATE SET
+                channel_id = excluded.channel_id,
+                channel_name = excluded.channel_name,
+                source_id = excluded.source_id,
+                title = excluded.title,
+                start_utc_ms = excluded.start_utc_ms,
+                stop_utc_ms = excluded.stop_utc_ms,
+                status = excluded.status,
+                file_path = excluded.file_path,
+                bytes_written = excluded.bytes_written,
+                note = excluded.note,
+                position_ms = excluded.position_ms,
+                stream_url = excluded.stream_url,
+                user_agent = excluded.user_agent,
+                referrer = excluded.referrer
+            "#,
+            params![
+                item.id,
+                item.channel_id,
+                item.channel_name,
+                item.source_id,
+                item.title,
+                item.start_utc_ms,
+                item.stop_utc_ms,
+                item.state,
+                item.file_path,
+                item.bytes_written as i64,
+                item.note,
+                now_ms,
+                item.position_ms,
+                item.stream_url,
+                item.user_agent,
+                item.referrer,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_recordings(&self) -> AppResult<Vec<crate::recording::RecordingItem>> {
+        let conn = self.read_conn();
+        let mut stmt = conn.prepare_cached(
+            "SELECT id, channel_id, source_id, channel_name, title, start_utc_ms, stop_utc_ms,
+                    status, file_path, bytes_written, note, position_ms, stream_url, user_agent, referrer
+             FROM recordings
+             ORDER BY start_utc_ms DESC",
+        )?;
+        let rows = stmt.query_map([], map_recording_row)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_recording(&self, id: &str) -> AppResult<Option<crate::recording::RecordingItem>> {
+        let conn = self.read_conn();
+        let res = conn
+            .query_row(
+                "SELECT id, channel_id, source_id, channel_name, title, start_utc_ms, stop_utc_ms,
+                        status, file_path, bytes_written, note, position_ms, stream_url, user_agent, referrer
+                 FROM recordings
+                 WHERE id = ?1",
+                params![id],
+                map_recording_row,
+            )
+            .optional()?;
+        Ok(res)
+    }
+
+    pub fn update_recording_progress(
+        &self,
+        id: &str,
+        state: &str,
+        bytes_written: u64,
+        note: &str,
+    ) -> AppResult<()> {
+        let conn = self.writer.lock().unwrap();
+        conn.execute(
+            "UPDATE recordings SET status = ?2, bytes_written = ?3, note = ?4 WHERE id = ?1",
+            params![id, state, bytes_written as i64, note],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_recording(&self, id: &str) -> AppResult<()> {
+        let conn = self.writer.lock().unwrap();
+        conn.execute("DELETE FROM recordings WHERE id = ?1", params![id])?;
         Ok(())
     }
 
     pub fn set_setting<T: serde::Serialize>(&self, key: &str, value: &T) -> AppResult<()> {
         let json = serde_json::to_string(value)?;
-        let conn = self.conn.lock().unwrap();
+        let conn = self.writer.lock().unwrap();
         conn.execute(
             "INSERT INTO app_settings (key, value_json) VALUES (?1, ?2)
              ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json",
@@ -1096,7 +3449,7 @@ impl Database {
     }
 
     pub fn get_setting<T: serde::de::DeserializeOwned>(&self, key: &str) -> AppResult<Option<T>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.read_conn();
         let raw: Option<String> = conn
             .query_row(
                 "SELECT value_json FROM app_settings WHERE key = ?1",
@@ -1117,6 +3470,34 @@ impl Database {
     pub fn get_display_settings(&self) -> AppResult<DisplaySettings> {
         Ok(self.get_setting("display")?.unwrap_or_default())
     }
+
+    pub fn checkpoint_wal(&self) -> AppResult<()> {
+        let conn = self.writer.lock().unwrap();
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+        Ok(())
+    }
+}
+
+pub fn disambiguated_source_names(sources: &[SourceSummary]) -> HashMap<String, String> {
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    let mut out = HashMap::with_capacity(sources.len());
+    for s in sources {
+        let base = if s.name.trim().is_empty() {
+            s.display_host.trim()
+        } else {
+            s.name.trim()
+        };
+        let key = base.to_lowercase();
+        let count = counts.entry(key).or_insert(0);
+        *count += 1;
+        let label = if *count == 1 {
+            base.to_string()
+        } else {
+            format!("{base} {}", *count)
+        };
+        out.insert(s.id.clone(), label);
+    }
+    out
 }
 
 pub fn make_source_key(source_type: &SourceType, display_host: &str) -> String {
@@ -1135,11 +3516,999 @@ pub fn make_channel_ref(
     provider_name: &str,
 ) -> String {
     let sk = make_source_key(source_type, display_host);
-    if !stream_id.is_empty() && stream_id.chars().all(|c| c.is_ascii_digit()) {
+    if matches!(source_type, SourceType::Xtream)
+        && !stream_id.is_empty()
+        && stream_id.chars().all(|c| c.is_ascii_digit())
+    {
         format!("{sk}|s:{stream_id}")
     } else {
         format!("{sk}|t:{tvg_id}|{provider_name}")
     }
+}
+
+pub fn make_m3u_vod_id(source_id: &str, stream_id: &str, url: &str) -> String {
+    let mut hash: u32 = 0x811c9dc5;
+    for b in url.as_bytes() {
+        hash ^= *b as u32;
+        hash = hash.wrapping_mul(0x01000193);
+    }
+    format!("{source_id}:vod:{stream_id}:{hash:08x}")
+}
+
+fn migrate_conn(conn: &mut Connection) -> AppResult<()> {
+    conn.execute_batch(
+        r#"
+        CREATE TABLE IF NOT EXISTS sources (
+            id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            source_type TEXT NOT NULL,
+            display_host TEXT NOT NULL,
+            slot INTEGER NOT NULL,
+            is_active INTEGER NOT NULL DEFAULT 1,
+            is_primary INTEGER NOT NULL DEFAULT 0,
+            epg_offset_minutes INTEGER NOT NULL DEFAULT 0,
+            user_agent TEXT NOT NULL DEFAULT '',
+            referrer TEXT NOT NULL DEFAULT '',
+            last_sync_ms INTEGER NOT NULL DEFAULT 0,
+            expiry_epoch INTEGER,
+            max_connections INTEGER,
+            server_offset_sec INTEGER NOT NULL DEFAULT 0,
+            has_epg_url INTEGER NOT NULL DEFAULT 0
+        );
+
+        CREATE TABLE IF NOT EXISTS groups (
+            id TEXT PRIMARY KEY,
+            source_id TEXT NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+            raw_id TEXT NOT NULL,
+            name TEXT NOT NULL,
+            order_index INTEGER NOT NULL DEFAULT 0,
+            is_hidden INTEGER NOT NULL DEFAULT 0
+        );
+
+        CREATE TABLE IF NOT EXISTS channels (
+            id TEXT PRIMARY KEY,
+            source_id TEXT NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+            group_id TEXT NOT NULL,
+            group_title TEXT NOT NULL,
+            provider_name TEXT NOT NULL,
+            stream_id TEXT NOT NULL,
+            stream_url_dpapi BLOB,
+            logo_url TEXT NOT NULL DEFAULT '',
+            tvg_id TEXT NOT NULL DEFAULT '',
+            tvg_name TEXT NOT NULL DEFAULT '',
+            channel_number INTEGER NOT NULL DEFAULT 0,
+            user_agent TEXT NOT NULL DEFAULT '',
+            http_referrer TEXT NOT NULL DEFAULT '',
+            catchup_type TEXT NOT NULL DEFAULT '',
+            catchup_days INTEGER NOT NULL DEFAULT 0,
+            catchup_source TEXT NOT NULL DEFAULT '',
+            tvg_shift_minutes INTEGER NOT NULL DEFAULT 0,
+            hls_audio_fallback INTEGER NOT NULL DEFAULT 0
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_channels_source ON channels(source_id);
+        CREATE INDEX IF NOT EXISTS idx_channels_group ON channels(group_id);
+
+        CREATE TABLE IF NOT EXISTS channel_edits (
+            channel_ref TEXT PRIMARY KEY,
+            is_favorite INTEGER NOT NULL DEFAULT 0,
+            favorite_order INTEGER,
+            is_hidden INTEGER NOT NULL DEFAULT 0,
+            custom_name TEXT,
+            group_order INTEGER,
+            is_locked INTEGER NOT NULL DEFAULT 0
+        );
+
+        CREATE TABLE IF NOT EXISTS epg_programs (
+            id TEXT PRIMARY KEY,
+            source_id TEXT NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+            channel_tvg_id TEXT NOT NULL,
+            title TEXT NOT NULL,
+            description TEXT NOT NULL DEFAULT '',
+            start_utc_ms INTEGER NOT NULL,
+            stop_utc_ms INTEGER NOT NULL,
+            category TEXT NOT NULL DEFAULT '',
+            episode TEXT NOT NULL DEFAULT '',
+            poster_url TEXT NOT NULL DEFAULT ''
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_epg_lookup_lower
+            ON epg_programs(LOWER(channel_tvg_id), start_utc_ms, stop_utc_ms);
+        CREATE INDEX IF NOT EXISTS idx_epg_lower_stop
+            ON epg_programs(LOWER(channel_tvg_id), stop_utc_ms, start_utc_ms);
+
+        CREATE TABLE IF NOT EXISTS vod_items (
+            id TEXT PRIMARY KEY,
+            source_id TEXT NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+            kind TEXT NOT NULL,
+            category_id TEXT NOT NULL,
+            category_name TEXT NOT NULL,
+            title TEXT NOT NULL,
+            series_name TEXT NOT NULL DEFAULT '',
+            season_num INTEGER NOT NULL DEFAULT 0,
+            episode_num INTEGER NOT NULL DEFAULT 0,
+            poster_url TEXT NOT NULL DEFAULT '',
+            year TEXT NOT NULL DEFAULT '',
+            quality TEXT NOT NULL DEFAULT '',
+            codec TEXT NOT NULL DEFAULT '',
+            language TEXT NOT NULL DEFAULT '',
+            ext TEXT NOT NULL DEFAULT 'mp4',
+            stream_url_enc BLOB NOT NULL,
+            user_agent TEXT NOT NULL DEFAULT '',
+            http_referrer TEXT NOT NULL DEFAULT ''
+        );
+
+        CREATE TABLE IF NOT EXISTS vod_locks (
+            item_key TEXT PRIMARY KEY,
+            locked_at_ms INTEGER NOT NULL DEFAULT 0
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_vod_items_cat ON vod_items(source_id, kind, category_id);
+        CREATE INDEX IF NOT EXISTS idx_vod_items_series ON vod_items(source_id, series_name);
+
+        CREATE TABLE IF NOT EXISTS xtream_vod_categories (
+            source_id TEXT NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+            is_series INTEGER NOT NULL,
+            id TEXT NOT NULL,
+            name TEXT NOT NULL,
+            order_index INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (source_id, is_series, id)
+        );
+
+        CREATE TABLE IF NOT EXISTS xtream_vod_titles (
+            source_id TEXT NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+            is_series INTEGER NOT NULL,
+            category_id TEXT NOT NULL,
+            id TEXT NOT NULL,
+            name TEXT NOT NULL,
+            poster TEXT NOT NULL DEFAULT '',
+            rating TEXT NOT NULL DEFAULT '',
+            year TEXT NOT NULL DEFAULT '',
+            ext TEXT NOT NULL DEFAULT '',
+            plot TEXT NOT NULL DEFAULT '',
+            added TEXT NOT NULL DEFAULT '',
+            order_index INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (source_id, is_series, category_id, id)
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_xtream_vod_cat
+            ON xtream_vod_titles(source_id, is_series, category_id, order_index);
+
+        CREATE TABLE IF NOT EXISTS vod_cache_meta (
+            source_id TEXT NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+            is_series INTEGER NOT NULL,
+            synced_at_ms INTEGER NOT NULL,
+            PRIMARY KEY (source_id, is_series)
+        );
+
+        CREATE TABLE IF NOT EXISTS recents (
+            channel_id TEXT PRIMARY KEY,
+            played_at_ms INTEGER NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS vod_resume (
+            item_key TEXT PRIMARY KEY,
+            source_id TEXT NOT NULL,
+            position_sec REAL NOT NULL,
+            duration_sec REAL NOT NULL,
+            updated_at_ms INTEGER NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS vod_watchlist (
+            item_key TEXT PRIMARY KEY,
+            source_id TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            title TEXT NOT NULL,
+            poster_url TEXT NOT NULL DEFAULT '',
+            year TEXT NOT NULL DEFAULT '',
+            rating TEXT NOT NULL DEFAULT '',
+            added_at_ms INTEGER NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS reminders (
+            id TEXT PRIMARY KEY,
+            channel_id TEXT NOT NULL,
+            channel_ref TEXT NOT NULL,
+            channel_name TEXT NOT NULL,
+            title TEXT NOT NULL,
+            start_utc_ms INTEGER NOT NULL,
+            stop_utc_ms INTEGER NOT NULL,
+            fired INTEGER NOT NULL DEFAULT 0
+        );
+
+        CREATE TABLE IF NOT EXISTS app_settings (
+            key TEXT PRIMARY KEY,
+            value_json TEXT NOT NULL
+        );
+
+        CREATE VIRTUAL TABLE IF NOT EXISTS channels_fts USING fts5(
+            channel_id UNINDEXED,
+            source_id UNINDEXED,
+            display_name,
+            provider_name,
+            group_title,
+            tokenize = 'unicode61 remove_diacritics 2'
+        );
+
+        CREATE VIRTUAL TABLE IF NOT EXISTS vod_fts USING fts5(
+            item_id UNINDEXED,
+            source_id UNINDEXED,
+            kind UNINDEXED,
+            category_id UNINDEXED,
+            origin UNINDEXED,
+            title,
+            category_name,
+            tokenize = 'unicode61 remove_diacritics 2'
+        );
+
+        CREATE VIRTUAL TABLE IF NOT EXISTS epg_fts USING fts5(
+            program_id UNINDEXED,
+            source_id UNINDEXED,
+            channel_tvg_id UNINDEXED,
+            title,
+            description,
+            tokenize = 'unicode61 remove_diacritics 2'
+        );
+
+        CREATE TABLE IF NOT EXISTS vod_details_cache (
+            cache_key TEXT PRIMARY KEY,
+            source_id TEXT NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+            kind TEXT NOT NULL,
+            item_id TEXT NOT NULL,
+            payload_json TEXT NOT NULL,
+            cached_at_ms INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_vod_details_source ON vod_details_cache(source_id);
+
+        CREATE TABLE IF NOT EXISTS watch_progress (
+            item_key TEXT PRIMARY KEY,
+            source_id TEXT NOT NULL,
+            kind TEXT NOT NULL DEFAULT 'movie',
+            stream_id TEXT NOT NULL DEFAULT '',
+            ext TEXT NOT NULL DEFAULT 'mp4',
+            title TEXT NOT NULL DEFAULT '',
+            subtitle TEXT NOT NULL DEFAULT '',
+            poster_url TEXT NOT NULL DEFAULT '',
+            position_sec REAL NOT NULL DEFAULT 0,
+            duration_sec REAL NOT NULL DEFAULT 0,
+            updated_at_ms INTEGER NOT NULL DEFAULT 0,
+            finished INTEGER NOT NULL DEFAULT 0,
+            series_id TEXT NOT NULL DEFAULT '',
+            season INTEGER NOT NULL DEFAULT 0,
+            episode INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS idx_watch_progress_updated ON watch_progress(updated_at_ms DESC);
+        CREATE INDEX IF NOT EXISTS idx_watch_progress_series ON watch_progress(source_id, series_id);
+        "#,
+    )?;
+
+    let user_version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if user_version < 1 {
+        conn.execute_batch(
+            "DROP INDEX IF EXISTS idx_epg_lookup;
+             DROP INDEX IF EXISTS idx_vod_items_source;
+             CREATE INDEX IF NOT EXISTS idx_epg_source ON epg_programs(source_id);
+             CREATE INDEX IF NOT EXISTS idx_groups_source ON groups(source_id, order_index);
+             CREATE INDEX IF NOT EXISTS idx_epg_lower_stop ON epg_programs(LOWER(channel_tvg_id), stop_utc_ms, start_utc_ms);",
+        )?;
+        migrate_legacy_m3u_vod_from_channels(conn)?;
+        conn.execute_batch("PRAGMA user_version = 1;")?;
+    }
+    if user_version < 2 {
+        let mut has_added = false;
+        {
+            let mut stmt = conn.prepare("PRAGMA table_info(xtream_vod_titles)")?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
+            for r in rows {
+                if r? == "added" {
+                    has_added = true;
+                    break;
+                }
+            }
+        }
+        if !has_added {
+            conn.execute_batch(
+                "ALTER TABLE xtream_vod_titles ADD COLUMN added TEXT NOT NULL DEFAULT '';",
+            )?;
+        }
+        conn.execute_batch(
+            "INSERT OR IGNORE INTO watch_progress (item_key, source_id, position_sec, duration_sec, updated_at_ms)
+             SELECT item_key, source_id, position_sec, duration_sec, updated_at_ms FROM vod_resume;
+             DELETE FROM vod_cache_meta WHERE EXISTS (SELECT 1 FROM xtream_vod_titles WHERE category_id = '' LIMIT 1);",
+        )?;
+        rebuild_all_fts_tx(conn)?;
+        conn.execute_batch("PRAGMA user_version = 2;")?;
+    }
+    if user_version < 3 {
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS recordings (
+                id TEXT PRIMARY KEY,
+                channel_id TEXT NOT NULL,
+                channel_ref TEXT NOT NULL DEFAULT '',
+                channel_name TEXT NOT NULL,
+                source_id TEXT NOT NULL,
+                title TEXT NOT NULL,
+                start_utc_ms INTEGER NOT NULL,
+                stop_utc_ms INTEGER NOT NULL,
+                pre_pad_sec INTEGER NOT NULL DEFAULT 60,
+                post_pad_sec INTEGER NOT NULL DEFAULT 120,
+                repeat_rule TEXT NOT NULL DEFAULT 'once',
+                status TEXT NOT NULL DEFAULT 'scheduled',
+                file_path TEXT NOT NULL DEFAULT '',
+                bytes_written INTEGER NOT NULL DEFAULT 0,
+                note TEXT NOT NULL DEFAULT '',
+                created_at_ms INTEGER NOT NULL DEFAULT 0,
+                position_ms INTEGER NOT NULL DEFAULT 0,
+                stream_url TEXT NOT NULL DEFAULT '',
+                user_agent TEXT NOT NULL DEFAULT '',
+                referrer TEXT NOT NULL DEFAULT ''
+            );
+            CREATE INDEX IF NOT EXISTS idx_recordings_status_start ON recordings(status, start_utc_ms);
+            PRAGMA user_version = 3;",
+        )?;
+    }
+    if user_version < 4 {
+        let mut existing_cols = HashSet::new();
+        {
+            let mut stmt = conn.prepare("PRAGMA table_info(vod_items)")?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
+            for r in rows {
+                existing_cols.insert(r?);
+            }
+        }
+        for col in ["quality", "codec", "language"] {
+            if !existing_cols.contains(col) {
+                conn.execute_batch(&format!(
+                    "ALTER TABLE vod_items ADD COLUMN {col} TEXT NOT NULL DEFAULT '';"
+                ))?;
+            }
+        }
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS vod_locks (
+                item_key TEXT PRIMARY KEY,
+                locked_at_ms INTEGER NOT NULL DEFAULT 0
+            );
+            PRAGMA user_version = 4;",
+        )?;
+    }
+    Ok(())
+}
+
+fn map_recording_row(r: &rusqlite::Row) -> rusqlite::Result<crate::recording::RecordingItem> {
+    Ok(crate::recording::RecordingItem {
+        id: r.get(0)?,
+        channel_id: r.get(1)?,
+        source_id: r.get(2)?,
+        channel_name: r.get(3)?,
+        title: r.get(4)?,
+        start_utc_ms: r.get(5)?,
+        stop_utc_ms: r.get(6)?,
+        state: r.get(7)?,
+        file_path: r.get(8)?,
+        bytes_written: r.get::<_, i64>(9)?.max(0) as u64,
+        note: r.get(10)?,
+        position_ms: r.get(11)?,
+        stream_url: r.get(12)?,
+        user_agent: r.get(13)?,
+        referrer: r.get(14)?,
+    })
+}
+
+fn extract_url_ext_for_migration(url: &str) -> String {
+    let no_query = url.split(['?', '#']).next().unwrap_or(url);
+    let last_seg = no_query.rsplit('/').next().unwrap_or("");
+    if let Some((_, ext)) = last_seg.rsplit_once('.') {
+        let lower = ext.trim().to_ascii_lowercase();
+        if !lower.is_empty() && lower.len() <= 5 && lower.bytes().all(|b| b.is_ascii_alphanumeric())
+        {
+            return lower;
+        }
+    }
+    "mp4".to_string()
+}
+
+fn migrate_legacy_m3u_vod_from_channels(conn: &mut Connection) -> AppResult<()> {
+    let candidates: Vec<(String, String, String, String, String, Vec<u8>, String, String, String)> = {
+        let mut stmt = conn.prepare(
+            "SELECT c.id, c.source_id, c.group_title, c.provider_name, c.stream_id,
+                    c.stream_url_dpapi, c.logo_url, c.user_agent, c.http_referrer
+             FROM channels c
+             JOIN sources s ON s.id = c.source_id
+             WHERE s.source_type = 'm3u' AND c.stream_url_dpapi IS NOT NULL",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+                r.get(6)?,
+                r.get(7)?,
+                r.get(8)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        out
+    };
+
+    if candidates.is_empty() {
+        return Ok(());
+    }
+
+    let mut to_move = Vec::new();
+    for (ch_id, source_id, group_title, provider_name, stream_id, blob, logo_url, ua, rf) in candidates
+    {
+        let Ok(dec) = vault::decrypt_db_secret(&blob) else {
+            continue;
+        };
+        let url = String::from_utf8_lossy(&dec).into_owned();
+        let kind = classify_m3u_entry(&url, &group_title, &provider_name);
+        if matches!(kind, M3uMediaKind::Movie | M3uMediaKind::Series) {
+            to_move.push((
+                ch_id,
+                source_id,
+                group_title,
+                provider_name,
+                stream_id,
+                blob,
+                logo_url,
+                ua,
+                rf,
+                url,
+                kind,
+            ));
+        }
+    }
+
+    if to_move.is_empty() {
+        return Ok(());
+    }
+
+    let tx = conn.transaction()?;
+    {
+        let mut ins = tx.prepare(
+            r#"
+            INSERT OR REPLACE INTO vod_items (
+                id, source_id, kind, category_id, category_name, title,
+                series_name, season_num, episode_num, poster_url, year, ext,
+                stream_url_enc, user_agent, http_referrer
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+            "#,
+        )?;
+        let mut del = tx.prepare("DELETE FROM channels WHERE id = ?1")?;
+
+        for (
+            ch_id,
+            source_id,
+            group_title,
+            provider_name,
+            stream_id,
+            blob,
+            logo_url,
+            ua,
+            rf,
+            url,
+            kind,
+        ) in to_move
+        {
+            let vod_id = make_m3u_vod_id(&source_id, &stream_id, &url);
+            let kind_str = if kind == M3uMediaKind::Series {
+                "series"
+            } else {
+                "movie"
+            };
+            let cat_id = m3u_group_id(&source_id, &group_title);
+            let ext = extract_url_ext_for_migration(&url);
+            let (series_name, season_num, episode_num) = if kind == M3uMediaKind::Series {
+                (provider_name.as_str(), 1i32, 1i32)
+            } else {
+                ("", 0i32, 0i32)
+            };
+            ins.execute(params![
+                vod_id,
+                source_id,
+                kind_str,
+                cat_id,
+                group_title,
+                provider_name,
+                series_name,
+                season_num,
+                episode_num,
+                logo_url,
+                "",
+                ext,
+                blob.as_slice(),
+                ua,
+                rf,
+            ])?;
+            del.execute(params![ch_id])?;
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+fn map_source_summary_row(r: &rusqlite::Row) -> rusqlite::Result<SourceSummary> {
+    let st: String = r.get(2)?;
+    let cnt: i64 = r.get(15)?;
+    let vod_cnt: i64 = r.get(16)?;
+    Ok(SourceSummary {
+        id: r.get(0)?,
+        name: r.get(1)?,
+        source_type: SourceType::from_str_lossy(&st),
+        display_host: r.get(3)?,
+        slot: r.get(4)?,
+        is_active: r.get::<_, i32>(5)? != 0,
+        is_primary: r.get::<_, i32>(6)? != 0,
+        epg_offset_minutes: r.get(7)?,
+        user_agent: r.get(8)?,
+        referrer: r.get(9)?,
+        last_sync_ms: r.get(10)?,
+        expiry_epoch: r.get(11)?,
+        max_connections: r.get(12)?,
+        server_offset_sec: r.get(13)?,
+        has_epg_url: r.get::<_, i32>(14)? != 0,
+        channel_count: cnt.max(0) as usize,
+        vod_count: vod_cnt.max(0) as usize,
+    })
+}
+
+fn encrypt_channel_urls(channels: &[ChannelInsert]) -> AppResult<Vec<Option<Vec<u8>>>> {
+    let mut encrypted_urls = Vec::with_capacity(channels.len());
+    for ch in channels {
+        if let Some(ref raw) = ch.raw_m3u_url {
+            encrypted_urls.push(Some(vault::encrypt_db_secret(raw.as_bytes())?));
+        } else {
+            encrypted_urls.push(None);
+        }
+    }
+    Ok(encrypted_urls)
+}
+
+fn map_watch_progress_row(r: &rusqlite::Row) -> rusqlite::Result<VodResumeEntry> {
+    Ok(VodResumeEntry {
+        item_key: r.get(0)?,
+        source_id: r.get(1)?,
+        kind: r.get(2)?,
+        stream_id: r.get(3)?,
+        ext: r.get(4)?,
+        title: r.get(5)?,
+        subtitle: r.get(6)?,
+        poster_url: r.get(7)?,
+        position_sec: r.get(8)?,
+        duration_sec: r.get(9)?,
+        updated_at_ms: r.get(10)?,
+        finished: r.get::<_, i32>(11)? != 0,
+        series_id: r.get(12)?,
+        season: r.get(13)?,
+        episode: r.get(14)?,
+    })
+}
+
+fn sort_vod_titles(items: &mut [(i32, VodTitle)], sort_by: &str) {
+    fn parse_year(y: &str) -> Option<i32> {
+        let trimmed = y.trim();
+        if trimmed.len() >= 4 {
+            trimmed[..4].parse::<i32>().ok().filter(|&v| v > 1800)
+        } else {
+            trimmed.parse::<i32>().ok().filter(|&v| v > 1800)
+        }
+    }
+    fn parse_rating(r: &str) -> Option<f64> {
+        r.trim().parse::<f64>().ok().filter(|v| v.is_finite() && *v > 0.0)
+    }
+    fn parse_added(a: &str) -> Option<i64> {
+        a.trim().parse::<i64>().ok().filter(|&v| v > 0)
+    }
+
+    match sort_by {
+        "az" => items.sort_by(|a, b| {
+            a.1.name
+                .to_lowercase()
+                .cmp(&b.1.name.to_lowercase())
+                .then_with(|| a.0.cmp(&b.0))
+        }),
+        "za" => items.sort_by(|a, b| {
+            b.1.name
+                .to_lowercase()
+                .cmp(&a.1.name.to_lowercase())
+                .then_with(|| a.0.cmp(&b.0))
+        }),
+        "year_desc" => items.sort_by(|a, b| {
+            let ay = parse_year(&a.1.year);
+            let by = parse_year(&b.1.year);
+            (ay.is_none(), std::cmp::Reverse(ay.unwrap_or(0)), a.0).cmp(&(
+                by.is_none(),
+                std::cmp::Reverse(by.unwrap_or(0)),
+                b.0,
+            ))
+        }),
+        "year_asc" => items.sort_by(|a, b| {
+            let ay = parse_year(&a.1.year);
+            let by = parse_year(&b.1.year);
+            (ay.is_none(), ay.unwrap_or(i32::MAX), a.0).cmp(&(
+                by.is_none(),
+                by.unwrap_or(i32::MAX),
+                b.0,
+            ))
+        }),
+        "rating_desc" => items.sort_by(|a, b| {
+            let ar = parse_rating(&a.1.rating);
+            let br = parse_rating(&b.1.rating);
+            ar.is_none()
+                .cmp(&br.is_none())
+                .then_with(|| br.unwrap_or(0.0).total_cmp(&ar.unwrap_or(0.0)))
+                .then_with(|| a.0.cmp(&b.0))
+        }),
+        "recent" => items.sort_by(|a, b| {
+            let aa = parse_added(&a.1.added);
+            let ba = parse_added(&b.1.added);
+            (aa.is_none(), std::cmp::Reverse(aa.unwrap_or(0)), a.0).cmp(&(
+                ba.is_none(),
+                std::cmp::Reverse(ba.unwrap_or(0)),
+                b.0,
+            ))
+        }),
+        _ => items.sort_by_key(|(ord, _)| *ord),
+    }
+}
+
+fn rebuild_channels_fts_tx(tx: &rusqlite::Transaction<'_>) -> AppResult<()> {
+    tx.execute("DELETE FROM channels_fts", [])?;
+    let name_cleanup: NameCleanupConfig = tx
+        .query_row(
+            "SELECT value_json FROM app_settings WHERE key = 'name_cleanup'",
+            [],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?
+        .and_then(|j| serde_json::from_str(&j).ok())
+        .unwrap_or_default();
+
+    let mut custom_names: HashMap<String, String> = HashMap::new();
+    {
+        let mut estmt = tx.prepare_cached(
+            "SELECT channel_ref, custom_name FROM channel_edits WHERE custom_name IS NOT NULL",
+        )?;
+        let erows = estmt.query_map([], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        for r in erows {
+            let (cref, cname) = r?;
+            if !cname.trim().is_empty() {
+                custom_names.insert(cref, cname.trim().to_string());
+            }
+        }
+    }
+
+    let mut cstmt = tx.prepare_cached(
+        "SELECT c.id, c.source_id, c.group_title, c.provider_name, c.stream_id, c.tvg_id, s.source_type, s.display_host
+         FROM channels c
+         JOIN sources s ON s.id = c.source_id",
+    )?;
+    let crows = cstmt.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
+            r.get::<_, String>(4)?,
+            r.get::<_, String>(5)?,
+            r.get::<_, String>(6)?,
+            r.get::<_, String>(7)?,
+        ))
+    })?;
+
+    let mut fts_stmt = tx.prepare_cached(
+        "INSERT INTO channels_fts (channel_id, source_id, display_name, provider_name, group_title)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+    )?;
+    for r in crows {
+        let (id, source_id, group_title, provider_name, stream_id, tvg_id, st_str, host) = r?;
+        let ch_ref = make_channel_ref(
+            &SourceType::from_str_lossy(&st_str),
+            &host,
+            &stream_id,
+            &tvg_id,
+            &provider_name,
+        );
+        let display_name = match custom_names.get(&ch_ref) {
+            Some(cn) => cn.clone(),
+            None => cleanup::clean_name(
+                &provider_name,
+                name_cleanup.country_prefixes,
+                &name_cleanup.prefixes,
+            ),
+        };
+        fts_stmt.execute(params![
+            id,
+            source_id,
+            display_name,
+            provider_name,
+            group_title
+        ])?;
+    }
+    Ok(())
+}
+
+fn rebuild_all_fts_tx(conn: &mut Connection) -> AppResult<()> {
+    let tx = conn.transaction()?;
+    rebuild_channels_fts_tx(&tx)?;
+    tx.execute_batch(
+        "DELETE FROM vod_fts;
+         INSERT INTO vod_fts (item_id, source_id, kind, category_id, origin, title, category_name)
+         SELECT id, source_id, 'movie', category_id, 'm3u', title, category_name
+         FROM vod_items WHERE kind = 'movie';
+         INSERT INTO vod_fts (item_id, source_id, kind, category_id, origin, title, category_name)
+         SELECT series_name, source_id, 'series', MAX(category_id), 'm3u', series_name, MAX(category_name)
+         FROM vod_items WHERE kind = 'series' AND series_name != ''
+         GROUP BY source_id, series_name;
+         INSERT INTO vod_fts (item_id, source_id, kind, category_id, origin, title, category_name)
+         SELECT t.id, t.source_id,
+                CASE WHEN t.is_series != 0 THEN 'series' ELSE 'movie' END,
+                t.category_id, 'xtream', t.name, COALESCE(c.name, '')
+         FROM xtream_vod_titles t
+         LEFT JOIN xtream_vod_categories c
+             ON c.source_id = t.source_id AND c.is_series = t.is_series AND c.id = t.category_id;
+         DELETE FROM epg_fts;
+         INSERT INTO epg_fts (program_id, source_id, channel_tvg_id, title, description)
+         SELECT id, source_id, channel_tvg_id, title, description FROM epg_programs;",
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn insert_groups_and_channels_tx(
+    tx: &rusqlite::Transaction<'_>,
+    source_id: &str,
+    groups: &[GroupInsert],
+    channels: &[ChannelInsert],
+    encrypted_urls: &[Option<Vec<u8>>],
+    prev_group_hidden: &HashMap<String, bool>,
+    prev_hls_fallback: &HashSet<String>,
+) -> AppResult<()> {
+    tx.execute("DELETE FROM channels_fts WHERE source_id = ?1", params![source_id])?;
+    tx.execute("DELETE FROM channels WHERE source_id = ?1", params![source_id])?;
+    tx.execute("DELETE FROM groups WHERE source_id = ?1", params![source_id])?;
+
+    {
+        let mut g_stmt = tx.prepare_cached(
+            "INSERT OR REPLACE INTO groups (id, source_id, raw_id, name, order_index, is_hidden) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        )?;
+        for g in groups {
+            let hidden = prev_group_hidden.get(&g.id).copied().unwrap_or(false);
+            g_stmt.execute(params![
+                g.id,
+                g.source_id,
+                g.raw_id,
+                g.name,
+                g.order_index,
+                hidden as i32
+            ])?;
+        }
+    }
+
+    let (source_type_str, display_host): (String, String) = tx
+        .query_row(
+            "SELECT source_type, display_host FROM sources WHERE id = ?1",
+            params![source_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?
+        .unwrap_or_else(|| ("xtream".to_string(), String::new()));
+    let source_type = SourceType::from_str_lossy(&source_type_str);
+
+    let name_cleanup: NameCleanupConfig = tx
+        .query_row(
+            "SELECT value_json FROM app_settings WHERE key = 'name_cleanup'",
+            [],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?
+        .and_then(|j| serde_json::from_str(&j).ok())
+        .unwrap_or_default();
+
+    let mut custom_names: HashMap<String, String> = HashMap::new();
+    {
+        let mut estmt = tx.prepare_cached(
+            "SELECT channel_ref, custom_name FROM channel_edits WHERE custom_name IS NOT NULL",
+        )?;
+        let erows = estmt.query_map([], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        for r in erows {
+            let (cref, cname) = r?;
+            if !cname.trim().is_empty() {
+                custom_names.insert(cref, cname.trim().to_string());
+            }
+        }
+    }
+
+    {
+        let mut c_stmt = tx.prepare_cached(
+            r#"
+            INSERT OR REPLACE INTO channels (
+                id, source_id, group_id, group_title, provider_name, stream_id,
+                stream_url_dpapi, logo_url, tvg_id, tvg_name, channel_number,
+                user_agent, http_referrer, catchup_type, catchup_days, catchup_source,
+                tvg_shift_minutes, hls_audio_fallback
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
+            "#,
+        )?;
+        let mut fts_stmt = tx.prepare_cached(
+            "INSERT INTO channels_fts (channel_id, source_id, display_name, provider_name, group_title)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+        )?;
+        for (ch, enc) in channels.iter().zip(encrypted_urls.iter()) {
+            let hls = prev_hls_fallback.contains(&ch.id);
+            c_stmt.execute(params![
+                ch.id,
+                ch.source_id,
+                ch.group_id,
+                ch.group_title,
+                ch.provider_name,
+                ch.stream_id,
+                enc.as_deref(),
+                ch.logo_url,
+                ch.tvg_id,
+                ch.tvg_name,
+                ch.channel_number,
+                ch.user_agent,
+                ch.http_referrer,
+                ch.catchup_type,
+                ch.catchup_days,
+                ch.catchup_source,
+                ch.tvg_shift_minutes,
+                hls as i32,
+            ])?;
+            let ch_ref = make_channel_ref(
+                &source_type,
+                &display_host,
+                &ch.stream_id,
+                &ch.tvg_id,
+                &ch.provider_name,
+            );
+            let display_name = match custom_names.get(&ch_ref) {
+                Some(cn) => cn.clone(),
+                None => cleanup::clean_name(
+                    &ch.provider_name,
+                    name_cleanup.country_prefixes,
+                    &name_cleanup.prefixes,
+                ),
+            };
+            fts_stmt.execute(params![
+                ch.id,
+                ch.source_id,
+                display_name,
+                ch.provider_name,
+                ch.group_title,
+            ])?;
+        }
+    }
+    Ok(())
+}
+
+fn insert_m3u_vod_items_tx(
+    tx: &rusqlite::Transaction<'_>,
+    source_id: &str,
+    items: &[ParsedM3uVodItem],
+    encrypted_urls: &[Vec<u8>],
+) -> AppResult<()> {
+    tx.execute(
+        "DELETE FROM vod_fts WHERE source_id = ?1 AND origin = 'm3u'",
+        params![source_id],
+    )?;
+    tx.execute("DELETE FROM vod_items WHERE source_id = ?1", params![source_id])?;
+    let mut stmt = tx.prepare_cached(
+        r#"
+        INSERT OR REPLACE INTO vod_items (
+            id, source_id, kind, category_id, category_name, title,
+            series_name, season_num, episode_num, poster_url, year, quality, codec, language, ext,
+            stream_url_enc, user_agent, http_referrer
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
+        "#,
+    )?;
+    let mut fts_stmt = tx.prepare_cached(
+        "INSERT INTO vod_fts (item_id, source_id, kind, category_id, origin, title, category_name)
+         VALUES (?1, ?2, ?3, ?4, 'm3u', ?5, ?6)",
+    )?;
+    let mut seen_series: HashSet<String> = HashSet::new();
+    for (item, enc) in items.iter().zip(encrypted_urls.iter()) {
+        let id = make_m3u_vod_id(source_id, &item.stream_id, &item.url);
+        let kind = match item.kind {
+            M3uMediaKind::Series => "series",
+            _ => "movie",
+        };
+        let cat_id = m3u_group_id(source_id, &item.group);
+        let stored_title = if !item.clean_title.trim().is_empty() {
+            item.clean_title.as_str()
+        } else {
+            item.title.as_str()
+        };
+        stmt.execute(params![
+            id,
+            source_id,
+            kind,
+            cat_id,
+            item.group,
+            stored_title,
+            item.series_name,
+            item.season_num,
+            item.episode_num,
+            item.logo,
+            item.year,
+            item.quality,
+            item.codec,
+            item.language,
+            item.ext,
+            enc.as_slice(),
+            item.user_agent,
+            item.referrer,
+        ])?;
+        if kind == "series" {
+            if !item.series_name.is_empty() && seen_series.insert(item.series_name.clone()) {
+                fts_stmt.execute(params![
+                    item.series_name,
+                    source_id,
+                    "series",
+                    cat_id,
+                    item.series_name,
+                    item.group,
+                ])?;
+            }
+        } else {
+            fts_stmt.execute(params![
+                id,
+                source_id,
+                "movie",
+                cat_id,
+                stored_title,
+                item.group,
+            ])?;
+        }
+    }
+    Ok(())
+}
+
+fn insert_epg_programs_tx(tx: &rusqlite::Transaction<'_>, programs: &[EpgProgram]) -> AppResult<()> {
+    let mut stmt = tx.prepare_cached(
+        r#"
+        INSERT OR REPLACE INTO epg_programs
+        (id, source_id, channel_tvg_id, title, description, start_utc_ms, stop_utc_ms, category, episode, poster_url)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+        "#,
+    )?;
+    let mut fts_stmt = tx.prepare_cached(
+        "INSERT INTO epg_fts (program_id, source_id, channel_tvg_id, title, description)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+    )?;
+    for p in programs {
+        stmt.execute(params![
+            p.id,
+            p.source_id,
+            p.channel_tvg_id,
+            p.title,
+            p.description,
+            p.start_utc_ms,
+            p.stop_utc_ms,
+            p.category,
+            p.episode,
+            p.poster_url,
+        ])?;
+        fts_stmt.execute(params![
+            p.id,
+            p.source_id,
+            p.channel_tvg_id,
+            p.title,
+            p.description,
+        ])?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1166,6 +4535,7 @@ mod tests {
             server_offset_sec: 0,
             has_epg_url: true,
             channel_count: 0,
+            vod_count: 0,
         };
         db.upsert_source(&src).unwrap();
         db.replace_catalog(
@@ -1202,7 +4572,1150 @@ mod tests {
 
         let channels = db.list_channels(true).unwrap();
         assert_eq!(channels.len(), 1);
-        assert_eq!(channels[0].display_name, "CNN");
+        assert_eq!(channels[0].display_name, "US| CNN");
         assert_eq!(channels[0].channel_ref, "x:tv.example:8080|s:123");
+
+        db.set_setting(
+            "name_cleanup",
+            &NameCleanupConfig {
+                country_prefixes: true,
+                prefixes: vec![],
+            },
+        )
+        .unwrap();
+        let channels_clean = db.list_channels(true).unwrap();
+        assert_eq!(channels_clean.len(), 1);
+        assert_eq!(channels_clean[0].display_name, "CNN");
+    }
+
+    #[test]
+    fn wal_file_backed_pool_concurrent_read_write_and_schema() {
+        let dir = std::env::temp_dir().join(format!("echostream_wal_test_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("test.db");
+
+        let db = std::sync::Arc::new(Database::open(&db_path).unwrap());
+        assert_eq!(db.readers.len(), crate::db::DB_READ_POOL_SIZE);
+
+        let src = SourceSummary {
+            id: "s1".into(),
+            name: "Test Source".into(),
+            source_type: SourceType::Xtream,
+            display_host: "host.local:8080".into(),
+            slot: 0,
+            is_active: true,
+            is_primary: true,
+            epg_offset_minutes: 0,
+            user_agent: String::new(),
+            referrer: String::new(),
+            last_sync_ms: 100,
+            expiry_epoch: None,
+            max_connections: Some(2),
+            server_offset_sec: 0,
+            has_epg_url: false,
+            channel_count: 0,
+            vod_count: 0,
+        };
+        db.upsert_source(&src).unwrap();
+        db.replace_catalog(
+            "s1",
+            &[GroupInsert {
+                id: "s1|10".into(),
+                source_id: "s1".into(),
+                raw_id: "10".into(),
+                name: "Sports".into(),
+                order_index: 0,
+            }],
+            &[ChannelInsert {
+                id: "s1:999".into(),
+                source_id: "s1".into(),
+                group_id: "s1|10".into(),
+                group_title: "Sports".into(),
+                provider_name: "ESPN".into(),
+                stream_id: "999".into(),
+                raw_m3u_url: None,
+                logo_url: String::new(),
+                tvg_id: "espn.us".into(),
+                tvg_name: "ESPN".into(),
+                channel_number: 1,
+                user_agent: String::new(),
+                http_referrer: String::new(),
+                catchup_type: String::new(),
+                catchup_days: 0,
+                catchup_source: String::new(),
+                tvg_shift_minutes: 0,
+            }],
+            200,
+        )
+        .unwrap();
+
+        let got_src = db.get_source_by_id("s1").unwrap().expect("source exists");
+        assert_eq!(got_src.channel_count, 1);
+
+        let got_ch = db.get_channel_by_id("s1:999").unwrap().expect("channel exists");
+        assert_eq!(got_ch.provider_name, "ESPN");
+
+        // Verify user_version == 2 and expected tables/indexes exist
+        {
+            let conn = db.read_conn();
+            let uv: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+            assert_eq!(uv, 4);
+            let mut tbl_stmt = conn
+                .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
+                .unwrap();
+            let tbls: HashSet<String> = tbl_stmt
+                .query_map([], |r| r.get(0))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect();
+            assert!(tbls.contains("channels_fts"));
+            assert!(tbls.contains("vod_fts"));
+            assert!(tbls.contains("epg_fts"));
+            assert!(tbls.contains("vod_details_cache"));
+            assert!(tbls.contains("watch_progress"));
+
+            let mut idx_stmt = conn
+                .prepare("SELECT name FROM sqlite_master WHERE type = 'index'")
+                .unwrap();
+            let idxs: HashSet<String> = idx_stmt
+                .query_map([], |r| r.get(0))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect();
+            assert!(idxs.contains("idx_epg_source"));
+            assert!(idxs.contains("idx_groups_source"));
+            assert!(idxs.contains("idx_epg_lower_stop"));
+            assert!(idxs.contains("idx_xtream_vod_cat"));
+            assert!(idxs.contains("idx_vod_details_source"));
+            assert!(idxs.contains("idx_watch_progress_updated"));
+            assert!(idxs.contains("idx_watch_progress_series"));
+            assert!(!idxs.contains("idx_epg_lookup"));
+            assert!(!idxs.contains("idx_vod_items_source"));
+        }
+
+        // Concurrent reader + writer
+        let db_r = db.clone();
+        let db_w = db.clone();
+        let r_handle = std::thread::spawn(move || {
+            for _ in 0..20 {
+                let _ = db_r.get_channel_by_id("s1:999").unwrap();
+                let _ = db_r.list_groups(Some("s1")).unwrap();
+                let _ = db_r.get_source_by_id("s1").unwrap();
+            }
+        });
+        let w_handle = std::thread::spawn(move || {
+            for i in 0..20 {
+                db_w.record_recent_channel("s1:999", 1000 + i).unwrap();
+            }
+        });
+        r_handle.join().unwrap();
+        w_handle.join().unwrap();
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn m3u_vod_persistence_and_legacy_migration() {
+        let dir = std::env::temp_dir().join(format!("echostream_m3u_vod_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("vod.db");
+
+        // 1. Atomic replace_m3u_catalog_and_vod + deterministic vod_items.id across re-ordering
+        {
+            let db = Database::open(&db_path).unwrap();
+            let src = SourceSummary {
+                id: "m1".into(),
+                name: "M3U".into(),
+                source_type: SourceType::M3u,
+                display_host: "m3u.local".into(),
+                slot: 0,
+                is_active: true,
+                is_primary: true,
+                epg_offset_minutes: 0,
+                user_agent: String::new(),
+                referrer: String::new(),
+                last_sync_ms: 0,
+                expiry_epoch: None,
+                max_connections: None,
+                server_offset_sec: 0,
+                has_epg_url: false,
+                channel_count: 0,
+                vod_count: 0,
+            };
+            db.upsert_source(&src).unwrap();
+
+            let vod_a = ParsedM3uVodItem {
+                title: "Movie A".into(),
+                clean_title: "Movie A".into(),
+                group: "Movies".into(),
+                logo: String::new(),
+                url: "http://example.com/movie/a.mp4".into(),
+                stream_id: "101".into(),
+                kind: M3uMediaKind::Movie,
+                series_name: String::new(),
+                season_num: 0,
+                episode_num: 0,
+                year: "2024".into(),
+                quality: String::new(),
+                codec: String::new(),
+                language: String::new(),
+                ext: "mp4".into(),
+                user_agent: String::new(),
+                referrer: String::new(),
+            };
+            let vod_b = ParsedM3uVodItem {
+                title: "Movie B".into(),
+                clean_title: "Movie B".into(),
+                group: "Movies".into(),
+                logo: String::new(),
+                url: "http://example.com/movie/b.mkv".into(),
+                stream_id: "102".into(),
+                kind: M3uMediaKind::Movie,
+                series_name: String::new(),
+                season_num: 0,
+                episode_num: 0,
+                year: "2023".into(),
+                quality: String::new(),
+                codec: String::new(),
+                language: String::new(),
+                ext: "mkv".into(),
+                user_agent: String::new(),
+                referrer: String::new(),
+            };
+
+            db.replace_m3u_catalog_and_vod("m1", &[], &[], &[vod_a.clone()], 1000, true)
+                .unwrap();
+            let titles1 = db.list_m3u_vod_titles("m1", "all", false).unwrap();
+            assert_eq!(titles1.len(), 1);
+            let id_a_before = titles1[0].id.clone();
+
+            // Re-sync with a new item inserted BEFORE vod_a
+            db.replace_m3u_catalog_and_vod("m1", &[], &[], &[vod_b, vod_a], 2000, true)
+                .unwrap();
+            let titles2 = db.list_m3u_vod_titles("m1", "all", false).unwrap();
+            assert_eq!(titles2.len(), 2);
+            assert!(titles2.iter().any(|t| t.id == id_a_before));
+            let src_after = db.get_source_by_id("m1").unwrap().unwrap();
+            assert!(src_after.has_epg_url);
+            assert_eq!(src_after.vod_count, 2);
+        }
+
+        // 2. Simulate legacy DB (user_version = 0) with an M3U VOD item in `channels`
+        {
+            let db = Database::open(&db_path).unwrap();
+            {
+                let conn = db.writer.lock().unwrap();
+                let enc = vault::encrypt_db_secret(b"http://example.com/movie/legacy.mp4").unwrap();
+                conn.execute(
+                    "INSERT INTO channels (id, source_id, group_id, group_title, provider_name, stream_id, stream_url_dpapi)
+                     VALUES ('m1:leg1', 'm1', 'm1|g', 'Movies', 'Legacy Movie', '555', ?1)",
+                    params![enc.as_slice()],
+                )
+                .unwrap();
+                conn.execute_batch("PRAGMA user_version = 0;").unwrap();
+            }
+            drop(db);
+
+            // Re-open triggers user_version < 1 migration
+            let db2 = Database::open(&db_path).unwrap();
+            assert!(db2.get_channel_by_id("m1:leg1").unwrap().is_none());
+            let expected_id = make_m3u_vod_id("m1", "555", "http://example.com/movie/legacy.mp4");
+            let detail = db2.get_m3u_movie_detail("m1", &expected_id).unwrap();
+            assert!(detail.is_some());
+            assert_eq!(detail.unwrap().name, "Legacy Movie");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn make_test_source(id: &str) -> SourceSummary {
+        SourceSummary {
+            id: id.into(),
+            name: format!("Source {id}"),
+            source_type: SourceType::Xtream,
+            display_host: "tv.test:8080".into(),
+            slot: 0,
+            is_active: true,
+            is_primary: true,
+            epg_offset_minutes: 0,
+            user_agent: String::new(),
+            referrer: String::new(),
+            last_sync_ms: 1000,
+            expiry_epoch: None,
+            max_connections: Some(2),
+            server_offset_sec: 0,
+            has_epg_url: false,
+            channel_count: 0,
+            vod_count: 0,
+        }
+    }
+
+    fn make_test_channel(
+        id: &str,
+        source_id: &str,
+        group_id: &str,
+        group_title: &str,
+        provider_name: &str,
+        stream_id: &str,
+        tvg_id: &str,
+    ) -> ChannelInsert {
+        ChannelInsert {
+            id: id.into(),
+            source_id: source_id.into(),
+            group_id: group_id.into(),
+            group_title: group_title.into(),
+            provider_name: provider_name.into(),
+            stream_id: stream_id.into(),
+            raw_m3u_url: None,
+            logo_url: String::new(),
+            tvg_id: tvg_id.into(),
+            tvg_name: provider_name.into(),
+            channel_number: 1,
+            user_agent: String::new(),
+            http_referrer: String::new(),
+            catchup_type: String::new(),
+            catchup_days: 0,
+            catchup_source: String::new(),
+            tvg_shift_minutes: 0,
+        }
+    }
+
+    #[test]
+    fn favorites_survive_hidden_parent_group() {
+        let db = Database::open_in_memory().unwrap();
+        db.upsert_source(&make_test_source("s1")).unwrap();
+        db.replace_catalog(
+            "s1",
+            &[GroupInsert {
+                id: "s1|hidden_grp".into(),
+                source_id: "s1".into(),
+                raw_id: "hidden_grp".into(),
+                name: "Hidden Group".into(),
+                order_index: 0,
+            }],
+            &[
+                make_test_channel("s1:1", "s1", "s1|hidden_grp", "Hidden Group", "Fav Channel", "1", "fav.1"),
+                make_test_channel("s1:2", "s1", "s1|hidden_grp", "Hidden Group", "Other Channel", "2", "oth.2"),
+            ],
+            1000,
+        )
+        .unwrap();
+
+        db.set_group_hidden("s1|hidden_grp", true).unwrap();
+        let fav_ref = make_channel_ref(&SourceType::Xtream, "tv.test:8080", "1", "fav.1", "Fav Channel");
+        db.upsert_channel_edit(&ChannelEditInput {
+            channel_ref: fav_ref,
+            is_favorite: Some(true),
+            favorite_order: None,
+            is_hidden: None,
+            custom_name: None,
+            group_order: None,
+            is_locked: None,
+        })
+        .unwrap();
+
+        let visible = db.list_channels(false).unwrap();
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].id, "s1:1");
+        assert!(visible[0].is_favorite);
+    }
+
+    #[test]
+    fn bulk_update_channel_orders_preserves_edits_and_sorts_group() {
+        let db = Database::open_in_memory().unwrap();
+        db.upsert_source(&make_test_source("s1")).unwrap();
+        db.replace_catalog(
+            "s1",
+            &[GroupInsert {
+                id: "s1|g1".into(),
+                source_id: "s1".into(),
+                raw_id: "g1".into(),
+                name: "News".into(),
+                order_index: 0,
+            }],
+            &[
+                make_test_channel("s1:10", "s1", "s1|g1", "News", "Alpha", "10", ""),
+                make_test_channel("s1:20", "s1", "s1|g1", "News", "Beta", "20", ""),
+                make_test_channel("s1:30", "s1", "s1|g1", "News", "Gamma", "30", ""),
+            ],
+            1000,
+        )
+        .unwrap();
+
+        let ref1 = make_channel_ref(&SourceType::Xtream, "tv.test:8080", "10", "", "Alpha");
+        let ref2 = make_channel_ref(&SourceType::Xtream, "tv.test:8080", "20", "", "Beta");
+        let ref3 = make_channel_ref(&SourceType::Xtream, "tv.test:8080", "30", "", "Gamma");
+
+        db.upsert_channel_edit(&ChannelEditInput {
+            channel_ref: ref3.clone(),
+            is_favorite: Some(true),
+            favorite_order: None,
+            is_hidden: None,
+            custom_name: Some("Gamma Custom".into()),
+            group_order: None,
+            is_locked: None,
+        })
+        .unwrap();
+
+        db.bulk_update_channel_orders("group", &[ref3.clone(), ref1.clone(), ref2.clone()])
+            .unwrap();
+        db.bulk_update_channel_orders("favorite", &[ref2.clone(), ref3.clone()])
+            .unwrap();
+
+        let chs = db.list_channels(true).unwrap();
+        let ids: Vec<&str> = chs.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(ids, vec!["s1:30", "s1:10", "s1:20"]);
+        assert!(chs[0].is_favorite);
+        assert_eq!(chs[0].custom_name.as_deref(), Some("Gamma Custom"));
+        assert_eq!(chs[0].group_order, Some(0));
+        assert_eq!(chs[0].favorite_order, Some(1));
+        assert_eq!(chs[2].favorite_order, Some(0));
+    }
+
+    #[test]
+    fn unified_search_fts5_all_entities_and_epg_guide_shift() {
+        let db = Database::open_in_memory().unwrap();
+        let mut src = make_test_source("s1");
+        src.epg_offset_minutes = 60; // +1h GuideShift
+        db.upsert_source(&src).unwrap();
+
+        db.replace_catalog(
+            "s1",
+            &[
+                GroupInsert {
+                    id: "s1|g1".into(),
+                    source_id: "s1".into(),
+                    raw_id: "g1".into(),
+                    name: "Sports Hub".into(),
+                    order_index: 0,
+                },
+                GroupInsert {
+                    id: "s1|g2".into(),
+                    source_id: "s1".into(),
+                    raw_id: "g2".into(),
+                    name: "Hidden Sports".into(),
+                    order_index: 1,
+                },
+            ],
+            &[
+                make_test_channel("s1:1", "s1", "s1|g1", "Sports Hub", "US| SportsNet", "1", "spn.1"),
+                make_test_channel("s1:2", "s1", "s1|g1", "Sports Hub", "ProvSports", "2", "spn.2"),
+            ],
+            1000,
+        )
+        .unwrap();
+        db.set_group_hidden("s1|g2", true).unwrap();
+
+        // Hide s1:2 individually, rename display_name via custom_name
+        let ref2 = make_channel_ref(&SourceType::Xtream, "tv.test:8080", "2", "spn.2", "ProvSports");
+        db.upsert_channel_edit(&ChannelEditInput {
+            channel_ref: ref2,
+            is_favorite: None,
+            favorite_order: None,
+            is_hidden: Some(true),
+            custom_name: Some("Sports Custom".into()),
+            group_order: None,
+            is_locked: None,
+        })
+        .unwrap();
+
+        // VOD Movies & Series
+        db.begin_xtream_vod_replace(
+            "s1",
+            false,
+            &[VodCategory {
+                id: "c1".into(),
+                name: "EN | Sports Docs".into(),
+            }],
+        )
+        .unwrap();
+        db.insert_xtream_vod_title_batch(
+            "s1",
+            false,
+            &[VodTitle {
+                id: "m1".into(),
+                name: "Sports Legend".into(),
+                category_id: "c1".into(),
+                year: "2024".into(),
+                ..Default::default()
+            }],
+            0,
+        )
+        .unwrap();
+        db.begin_xtream_vod_replace(
+            "s1",
+            true,
+            &[VodCategory {
+                id: "c2".into(),
+                name: "EN | Series".into(),
+            }],
+        )
+        .unwrap();
+        db.insert_xtream_vod_title_batch(
+            "s1",
+            true,
+            &[VodTitle {
+                id: "sr1".into(),
+                name: "Sports Tonight".into(),
+                category_id: "c2".into(),
+                year: "2025".into(),
+                ..Default::default()
+            }],
+            0,
+        )
+        .unwrap();
+
+        // EPG programs: raw times shifted by +60 min (3_600_000 ms)
+        let now_ms = 1_700_000_000_000_i64;
+        db.replace_epg_for_source(
+            "s1",
+            &[
+                // Past after +1h shift
+                EpgProgram {
+                    id: "p_past".into(),
+                    source_id: "s1".into(),
+                    channel_tvg_id: "spn.1".into(),
+                    title: "Sports Recap".into(),
+                    description: String::new(),
+                    start_utc_ms: now_ms - 7_200_000,
+                    stop_utc_ms: now_ms - 5_400_000,
+                    category: String::new(),
+                    episode: String::new(),
+                    poster_url: String::new(),
+                },
+                // Now after +1h shift (raw was [-90m, -30m] -> shifted [-30m, +30m])
+                EpgProgram {
+                    id: "p_now".into(),
+                    source_id: "s1".into(),
+                    channel_tvg_id: "spn.1".into(),
+                    title: "Sports Live".into(),
+                    description: String::new(),
+                    start_utc_ms: now_ms - 5_400_000,
+                    stop_utc_ms: now_ms - 1_800_000,
+                    category: String::new(),
+                    episode: String::new(),
+                    poster_url: String::new(),
+                },
+                // Later after +1h shift
+                EpgProgram {
+                    id: "p_later".into(),
+                    source_id: "s1".into(),
+                    channel_tvg_id: "spn.1".into(),
+                    title: "Sports Preview".into(),
+                    description: String::new(),
+                    start_utc_ms: now_ms + 3_600_000,
+                    stop_utc_ms: now_ms + 7_200_000,
+                    category: String::new(),
+                    episode: String::new(),
+                    poster_url: String::new(),
+                },
+            ],
+        )
+        .unwrap();
+
+        let res = db.unified_search("sports", &[], now_ms, 20).unwrap();
+        assert!(res.elapsed_ms < 50.0, "search took {}ms", res.elapsed_ms);
+        assert_eq!(res.channels.len(), 1);
+        assert_eq!(res.channels[0].channel.id, "s1:1");
+        assert!(res.channels.iter().all(|h| h.channel.id != "s1:2"));
+        assert_eq!(res.groups.len(), 1);
+        assert_eq!(res.groups[0].group.name, "Sports Hub");
+        assert_eq!(res.movies.len(), 1);
+        assert_eq!(res.movies[0].item.name, "Sports Legend");
+        assert_eq!(res.series.len(), 1);
+        assert_eq!(res.series[0].item.name, "Sports Tonight");
+        assert_eq!(res.programs.len(), 3);
+        let epg_order: Vec<&str> = res.programs.iter().map(|p| p.when_kind.as_str()).collect();
+        assert_eq!(epg_order, vec!["now", "later", "past"]);
+    }
+
+    #[test]
+    fn vod_details_cache_and_watch_progress_crud() {
+        let db = Database::open_in_memory().unwrap();
+        db.upsert_source(&make_test_source("s1")).unwrap();
+
+        let ttl_7d = 7 * 86_400_000_i64;
+        let now_ms = 1_700_000_000_000_i64;
+        let detail = VodMovieDetail {
+            id: "m42".into(),
+            name: "Cached Movie".into(),
+            duration_secs: 5400,
+            ..Default::default()
+        };
+        db.put_cached_vod_detail("s1:movie:m42", "s1", "movie", "m42", &detail, now_ms)
+            .unwrap();
+
+        let hit: Option<VodMovieDetail> = db
+            .get_cached_vod_detail("s1:movie:m42", now_ms + 1000, ttl_7d)
+            .unwrap();
+        assert_eq!(hit.unwrap().name, "Cached Movie");
+
+        let expired: Option<VodMovieDetail> = db
+            .get_cached_vod_detail("s1:movie:m42", now_ms + ttl_7d + 1, ttl_7d)
+            .unwrap();
+        assert!(expired.is_none());
+
+        // Watch progress: Continue Watching (>= 30s, !finished) vs History vs Delete
+        db.save_vod_resume(&VodResumeEntry {
+            item_key: "s1:movie:1".into(),
+            source_id: "s1".into(),
+            kind: "movie".into(),
+            stream_id: "1".into(),
+            ext: "mp4".into(),
+            title: "Too Short".into(),
+            position_sec: 15.0,
+            duration_sec: 1200.0,
+            updated_at_ms: 100,
+            finished: false,
+            ..Default::default()
+        })
+        .unwrap();
+        db.save_vod_resume(&VodResumeEntry {
+            item_key: "s1:movie:2".into(),
+            source_id: "s1".into(),
+            kind: "movie".into(),
+            stream_id: "2".into(),
+            ext: "mp4".into(),
+            title: "In Progress".into(),
+            position_sec: 120.0,
+            duration_sec: 1200.0,
+            updated_at_ms: 200,
+            finished: false,
+            ..Default::default()
+        })
+        .unwrap();
+        db.save_vod_resume(&VodResumeEntry {
+            item_key: "s1:series:9:s1e2".into(),
+            source_id: "s1".into(),
+            kind: "series".into(),
+            stream_id: "902".into(),
+            ext: "mkv".into(),
+            title: "Finished Ep".into(),
+            position_sec: 2400.0,
+            duration_sec: 2450.0,
+            updated_at_ms: 300,
+            finished: true,
+            series_id: "9".into(),
+            season: 1,
+            episode: 2,
+            ..Default::default()
+        })
+        .unwrap();
+
+        let cw = db.list_watch_progress(true, 20).unwrap();
+        assert_eq!(cw.len(), 1);
+        assert_eq!(cw[0].item_key, "s1:movie:2");
+
+        let history = db.list_watch_progress(false, 20).unwrap();
+        assert_eq!(history.len(), 3);
+
+        let ep_prog = db.list_series_progress("s1", "9").unwrap();
+        assert_eq!(ep_prog.len(), 1);
+        assert!(ep_prog[0].finished);
+
+        db.delete_watch_progress("s1:movie:2").unwrap();
+        assert!(db.get_vod_resume("s1:movie:2").unwrap().is_none());
+    }
+
+    #[test]
+    fn mark_reminder_fired_and_query_epg_window_shifted() {
+        let db = Database::open_in_memory().unwrap();
+        let mut src = make_test_source("s1");
+        src.epg_offset_minutes = 60;
+        db.upsert_source(&src).unwrap();
+        db.replace_catalog(
+            "s1",
+            &[GroupInsert {
+                id: "s1|g1".into(),
+                source_id: "s1".into(),
+                raw_id: "g1".into(),
+                name: "News".into(),
+                order_index: 0,
+            }],
+            &[make_test_channel("s1:1", "s1", "s1|g1", "News", "CNN", "1", "cnn.us")],
+            1000,
+        )
+        .unwrap();
+
+        db.add_reminder(&ReminderItem {
+            id: "rem1".into(),
+            channel_id: "s1:1".into(),
+            channel_ref: "ref1".into(),
+            channel_name: "CNN".into(),
+            title: "Evening News".into(),
+            start_utc_ms: 10_000,
+            stop_utc_ms: 20_000,
+            fired: false,
+        })
+        .unwrap();
+        assert!(!db.list_reminders().unwrap()[0].fired);
+        db.mark_reminder_fired("rem1").unwrap();
+        assert!(db.list_reminders().unwrap()[0].fired);
+
+        let base = 1_700_000_000_000_i64;
+        db.replace_epg_for_source(
+            "s1",
+            &[EpgProgram {
+                id: "ep1".into(),
+                source_id: "s1".into(),
+                channel_tvg_id: "cnn.us".into(),
+                title: "Shifted Show".into(),
+                description: String::new(),
+                start_utc_ms: base - 3_600_000,
+                stop_utc_ms: base - 1_800_000,
+                category: String::new(),
+                episode: String::new(),
+                poster_url: String::new(),
+            }],
+        )
+        .unwrap();
+
+        let margin = db.max_guide_shift_margin_ms().unwrap();
+        assert_eq!(margin, 3_600_000);
+        let unshifted = db
+            .query_epg_window(&["cnn.us".into()], base, base + 3_600_000)
+            .unwrap();
+        assert!(unshifted.is_empty());
+
+        let shifted = db
+            .query_epg_window_shifted(&["cnn.us".into()], base, base + 3_600_000, margin)
+            .unwrap();
+        assert_eq!(shifted.len(), 1);
+        assert_eq!(shifted[0].id, "ep1");
+    }
+
+    #[test]
+    fn recordings_crud_lifecycle() {
+        let db = Database::open_in_memory().unwrap();
+        let rec = crate::recording::RecordingItem {
+            id: "rec1".into(),
+            channel_id: "s1:1".into(),
+            source_id: "s1".into(),
+            channel_name: "CNN".into(),
+            title: "Morning Brief".into(),
+            start_utc_ms: 1_700_000_000_000,
+            stop_utc_ms: 1_700_003_600_000,
+            state: "scheduled".into(),
+            file_path: "C:\\rec\\morning.ts".into(),
+            bytes_written: 0,
+            note: String::new(),
+            position_ms: 0,
+            stream_url: "http://tv.test/live/1.ts".into(),
+            user_agent: String::new(),
+            referrer: String::new(),
+        };
+        db.upsert_recording(&rec).unwrap();
+
+        let list = db.list_recordings().unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].state, "scheduled");
+
+        db.update_recording_progress("rec1", "recording", 1024 * 1024, "active")
+            .unwrap();
+        let got = db.get_recording("rec1").unwrap().unwrap();
+        assert_eq!(got.state, "recording");
+        assert_eq!(got.bytes_written, 1024 * 1024);
+        assert_eq!(got.note, "active");
+
+        db.delete_recording("rec1").unwrap();
+        assert!(db.get_recording("rec1").unwrap().is_none());
+    }
+
+    #[test]
+    fn android_compatible_m3u_make_channel_ref() {
+        assert_eq!(
+            make_channel_ref(&SourceType::Xtream, "tv.test:8080", "12345", "espn.us", "ESPN"),
+            "x:tv.test:8080|s:12345"
+        );
+        assert_eq!(
+            make_channel_ref(&SourceType::Xtream, "tv.test:8080", "abc", "espn.us", "ESPN"),
+            "x:tv.test:8080|t:espn.us|ESPN"
+        );
+        // M3U always uses |t:{tvg_id}|{provider_name} even when stream_id is numeric
+        assert_eq!(
+            make_channel_ref(&SourceType::M3u, "m3u.local", "12345", "espn.us", "ESPN"),
+            "m:m3u.local|t:espn.us|ESPN"
+        );
+    }
+
+    #[test]
+    fn group_name_disambiguation_single_multi_and_duplicate_sources() {
+        let db = Database::open_in_memory().unwrap();
+        let mut s1 = make_test_source("s1");
+        s1.name = "AlphaTV".into();
+        s1.slot = 0;
+        s1.is_primary = true;
+        db.upsert_source(&s1).unwrap();
+        db.replace_catalog(
+            "s1",
+            &[GroupInsert {
+                id: "s1|g1".into(),
+                source_id: "s1".into(),
+                raw_id: "g1".into(),
+                name: "Sports".into(),
+                order_index: 0,
+            }],
+            &[],
+            1000,
+        )
+        .unwrap();
+
+        // 1 active source -> no suffix
+        let g1 = db.list_groups(None).unwrap();
+        assert_eq!(g1.len(), 1);
+        assert_eq!(g1[0].name, "Sports");
+        assert_eq!(g1[0].display_name, "Sports");
+
+        // Add second active source with different name
+        let mut s2 = make_test_source("s2");
+        s2.name = "BetaTV".into();
+        s2.slot = 1;
+        s2.is_primary = false;
+        db.upsert_source(&s2).unwrap();
+        db.replace_catalog(
+            "s2",
+            &[GroupInsert {
+                id: "s2|g1".into(),
+                source_id: "s2".into(),
+                raw_id: "g1".into(),
+                name: "Sports".into(),
+                order_index: 0,
+            }],
+            &[],
+            1000,
+        )
+        .unwrap();
+
+        let g2 = db.list_groups(None).unwrap();
+        assert_eq!(g2.len(), 2);
+        assert_eq!(g2[0].name, "Sports");
+        assert_eq!(g2[0].display_name, "Sports · AlphaTV");
+        assert_eq!(g2[1].name, "Sports");
+        assert_eq!(g2[1].display_name, "Sports · BetaTV");
+
+        // list_groups(Some(_)) never appends disambiguation suffix
+        let g_single = db.list_groups(Some("s2")).unwrap();
+        assert_eq!(g_single[0].display_name, "Sports");
+
+        // unified_search populates display_name identically
+        let search_res = db.unified_search("Sports", &[], 1_700_000_000_000, 10).unwrap();
+        assert_eq!(search_res.groups.len(), 2);
+        let disp_names: HashSet<String> = search_res
+            .groups
+            .iter()
+            .map(|h| h.group.display_name.clone())
+            .collect();
+        assert!(disp_names.contains("Sports · AlphaTV"));
+        assert!(disp_names.contains("Sports · BetaTV"));
+
+        // Duplicate case-insensitive source names get " 2", " 3"
+        let mut s3 = make_test_source("s3");
+        s3.name = "alphatv".into();
+        s3.slot = 2;
+        s3.is_primary = false;
+        db.upsert_source(&s3).unwrap();
+        db.replace_catalog(
+            "s3",
+            &[GroupInsert {
+                id: "s3|g1".into(),
+                source_id: "s3".into(),
+                raw_id: "g1".into(),
+                name: "Sports".into(),
+                order_index: 0,
+            }],
+            &[],
+            1000,
+        )
+        .unwrap();
+
+        let g3 = db.list_groups(None).unwrap();
+        assert_eq!(g3.len(), 3);
+        assert_eq!(g3[0].display_name, "Sports · AlphaTV");
+        assert_eq!(g3[1].display_name, "Sports · BetaTV");
+        assert_eq!(g3[2].display_name, "Sports · alphatv 2");
+    }
+
+    #[test]
+    fn last_active_source_cannot_be_disabled() {
+        let db = Database::open_in_memory().unwrap();
+        let s1 = make_test_source("s1");
+        db.upsert_source(&s1).unwrap();
+
+        let err = db.set_source_active("s1", false).unwrap_err();
+        assert!(matches!(err, crate::error::AppError::Invalid(_)));
+
+        // Adding a second active source allows disabling s1, but not both
+        let mut s2 = make_test_source("s2");
+        s2.is_primary = false;
+        s2.slot = 1;
+        db.upsert_source(&s2).unwrap();
+
+        db.set_source_active("s1", false).unwrap();
+        assert!(!db.get_source_by_id("s1").unwrap().unwrap().is_active);
+        let err2 = db.set_source_active("s2", false).unwrap_err();
+        assert!(matches!(err2, crate::error::AppError::Invalid(_)));
+    }
+
+    #[test]
+    fn clear_all_channel_locks_and_prune_expired_reminders() {
+        let db = Database::open_in_memory().unwrap();
+        db.upsert_source(&make_test_source("s1")).unwrap();
+        for ch_ref in ["x:tv.test:8080|s:1", "x:tv.test:8080|s:2"] {
+            db.upsert_channel_edit(&ChannelEditInput {
+                channel_ref: ch_ref.into(),
+                is_favorite: None,
+                favorite_order: None,
+                is_hidden: None,
+                custom_name: None,
+                group_order: None,
+                is_locked: Some(true),
+            })
+            .unwrap();
+        }
+        assert_eq!(db.clear_all_channel_locks().unwrap(), 2);
+        assert_eq!(db.clear_all_channel_locks().unwrap(), 0);
+        let edits = db.list_all_channel_edits().unwrap();
+        assert!(edits.iter().all(|e| e.is_locked == Some(false)));
+
+        db.add_reminder(&ReminderItem {
+            id: "old".into(),
+            channel_id: "s1:1".into(),
+            channel_ref: "r1".into(),
+            channel_name: "CNN".into(),
+            title: "Past".into(),
+            start_utc_ms: 1000,
+            stop_utc_ms: 2000,
+            fired: true,
+        })
+        .unwrap();
+        db.add_reminder(&ReminderItem {
+            id: "future".into(),
+            channel_id: "s1:2".into(),
+            channel_ref: "r2".into(),
+            channel_name: "BBC".into(),
+            title: "Upcoming".into(),
+            start_utc_ms: 5000,
+            stop_utc_ms: 6000,
+            fired: false,
+        })
+        .unwrap();
+        assert_eq!(db.prune_expired_reminders(2000).unwrap(), 1);
+        let remaining = db.list_reminders().unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id, "future");
+    }
+
+    #[test]
+    fn move_channel_in_group_up_down_top() {
+        let db = Database::open_in_memory().unwrap();
+        db.upsert_source(&make_test_source("s1")).unwrap();
+        db.replace_catalog(
+            "s1",
+            &[GroupInsert {
+                id: "s1|g1".into(),
+                source_id: "s1".into(),
+                raw_id: "g1".into(),
+                name: "News".into(),
+                order_index: 0,
+            }],
+            &[
+                make_test_channel("s1:10", "s1", "s1|g1", "News", "Alpha", "10", ""),
+                make_test_channel("s1:20", "s1", "s1|g1", "News", "Beta", "20", ""),
+                make_test_channel("s1:30", "s1", "s1|g1", "News", "Gamma", "30", ""),
+            ],
+            1000,
+        )
+        .unwrap();
+
+        let ref1 = make_channel_ref(&SourceType::Xtream, "tv.test:8080", "10", "", "Alpha");
+        let ref2 = make_channel_ref(&SourceType::Xtream, "tv.test:8080", "20", "", "Beta");
+        let ref3 = make_channel_ref(&SourceType::Xtream, "tv.test:8080", "30", "", "Gamma");
+
+        // Move Alpha down -> [Beta, Alpha, Gamma]
+        assert!(db.move_channel_in_group(&ref1, "down").unwrap());
+        let ids: Vec<String> = db.list_all_channels_for_snapshot().unwrap().into_iter().map(|c| c.id).collect();
+        assert_eq!(ids, vec!["s1:20", "s1:10", "s1:30"]);
+
+        // Move Gamma top -> [Gamma, Beta, Alpha]
+        assert!(db.move_channel_in_group(&ref3, "top").unwrap());
+        let ids: Vec<String> = db.list_all_channels_for_snapshot().unwrap().into_iter().map(|c| c.id).collect();
+        assert_eq!(ids, vec!["s1:30", "s1:20", "s1:10"]);
+
+        // Move Beta up -> [Beta, Gamma, Alpha]
+        assert!(db.move_channel_in_group(&ref2, "up").unwrap());
+        let ids: Vec<String> = db.list_all_channels_for_snapshot().unwrap().into_iter().map(|c| c.id).collect();
+        assert_eq!(ids, vec!["s1:20", "s1:30", "s1:10"]);
+
+        // Boundary no-ops return false
+        assert!(!db.move_channel_in_group(&ref2, "up").unwrap());
+        assert!(!db.move_channel_in_group(&ref1, "down").unwrap());
+    }
+
+    #[test]
+    fn test_settings_persist_across_wal_checkpoint_reopen() {
+        let unique = format!(
+            "echostream_wal_test_{}_{}.db",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        );
+        let db_path = std::env::temp_dir().join(&unique);
+        let wal_path = std::env::temp_dir().join(format!("{unique}-wal"));
+        let shm_path = std::env::temp_dir().join(format!("{unique}-shm"));
+
+        let mut pb = PlaybackSettings::default();
+        pb.hwdec = "no".into();
+        pb.buffer_size_mb = 128;
+        pb.auto_reconnect = false;
+
+        let mut disp = DisplaySettings::default();
+        disp.text_scale = 1.25;
+        disp.high_contrast = true;
+        disp.hud_timeout_sec = 12;
+
+        let ui_prefs = serde_json::json!({
+            "activeGroupPreset": "us",
+            "liveSortMode": "az",
+            "vodSortMode": "year_desc",
+            "vodLang": "EN",
+            "vodSourceId": "src_1",
+            "selectedGroupId": "favorites"
+        });
+
+        {
+            let db = Database::open(&db_path).unwrap();
+            db.set_setting("playback", &pb).unwrap();
+            db.set_setting("display", &disp).unwrap();
+            db.set_setting("active_group_preset", &"us").unwrap();
+            db.set_setting("ui_prefs", &ui_prefs).unwrap();
+            db.checkpoint_wal().unwrap();
+        }
+
+        {
+            let db = Database::open(&db_path).unwrap();
+            let got_pb = db.get_playback_settings().unwrap();
+            assert_eq!(got_pb.hwdec, "no");
+            assert_eq!(got_pb.buffer_size_mb, 128);
+            assert!(!got_pb.auto_reconnect);
+
+            let got_disp = db.get_display_settings().unwrap();
+            assert!((got_disp.text_scale - 1.25).abs() < f32::EPSILON);
+            assert!(got_disp.high_contrast);
+            assert_eq!(got_disp.hud_timeout_sec, 12);
+
+            let got_preset = db.get_setting::<String>("active_group_preset").unwrap();
+            assert_eq!(got_preset.as_deref(), Some("us"));
+
+            let got_ui = db.get_setting::<serde_json::Value>("ui_prefs").unwrap();
+            assert_eq!(got_ui, Some(ui_prefs));
+        }
+
+        let _ = std::fs::remove_file(&db_path);
+        let _ = std::fs::remove_file(&wal_path);
+        let _ = std::fs::remove_file(&shm_path);
+    }
+
+    #[test]
+    fn catalog_stats_includes_xtream_vod_and_clear_m3u_vod() {
+        let db = Database::open_in_memory().unwrap();
+        assert_eq!(PlaybackSettings::default().hwdec, "d3d11va-copy,auto-safe,no");
+
+        db.upsert_source(&SourceSummary {
+            id: "s1".into(),
+            name: "Src 1".into(),
+            source_type: SourceType::Xtream,
+            display_host: "tv.example:80".into(),
+            slot: 0,
+            is_active: true,
+            is_primary: true,
+            epg_offset_minutes: 0,
+            user_agent: String::new(),
+            referrer: String::new(),
+            last_sync_ms: 1000,
+            expiry_epoch: None,
+            max_connections: None,
+            server_offset_sec: 0,
+            has_epg_url: true,
+            channel_count: 0,
+            vod_count: 0,
+        })
+        .unwrap();
+
+        db.begin_xtream_vod_replace(
+            "s1",
+            false,
+            &[VodCategory {
+                id: "c1".into(),
+                name: "Action".into(),
+            }],
+        )
+        .unwrap();
+        db.insert_xtream_vod_title_batch(
+            "s1",
+            false,
+            &[VodTitle {
+                id: "m1".into(),
+                name: "Movie 1".into(),
+                category_id: "c1".into(),
+                ..Default::default()
+            }],
+            0,
+        )
+        .unwrap();
+        db.begin_xtream_vod_replace(
+            "s1",
+            true,
+            &[VodCategory {
+                id: "c2".into(),
+                name: "Drama".into(),
+            }],
+        )
+        .unwrap();
+        db.insert_xtream_vod_title_batch(
+            "s1",
+            true,
+            &[VodTitle {
+                id: "ser1".into(),
+                name: "Series 1".into(),
+                category_id: "c2".into(),
+                is_series: true,
+                ..Default::default()
+            }],
+            0,
+        )
+        .unwrap();
+
+        db.replace_m3u_vod_items(
+            "s1",
+            &[ParsedM3uVodItem {
+                title: "Legacy M3U Movie".into(),
+                clean_title: "Legacy M3U Movie".into(),
+                group: "Movies".into(),
+                logo: String::new(),
+                url: "http://tv.example/movie.mp4".into(),
+                stream_id: "99".into(),
+                kind: M3uMediaKind::Movie,
+                series_name: String::new(),
+                season_num: 0,
+                episode_num: 0,
+                year: String::new(),
+                quality: String::new(),
+                codec: String::new(),
+                language: String::new(),
+                ext: "mp4".into(),
+                user_agent: String::new(),
+                referrer: String::new(),
+            }],
+        )
+        .unwrap();
+
+        let stats = db.get_catalog_stats().unwrap();
+        assert_eq!(stats.vod_movie_count, 2);
+        assert_eq!(stats.vod_series_count, 1);
+
+        db.clear_m3u_vod_items("s1").unwrap();
+        let stats_after = db.get_catalog_stats().unwrap();
+        assert_eq!(stats_after.vod_movie_count, 1);
+        assert_eq!(stats_after.vod_series_count, 1);
     }
 }

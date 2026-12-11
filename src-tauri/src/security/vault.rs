@@ -190,6 +190,47 @@ mod win_impl {
 
 pub use win_impl::{delete_secret, dpapi_decrypt, dpapi_encrypt, load_secret, store_secret};
 
+pub struct ZeroizingSourceCredentials(SourceCredentials);
+
+impl ZeroizingSourceCredentials {
+    pub fn new(creds: SourceCredentials) -> Self {
+        Self(creds)
+    }
+
+    pub fn clone_inner(&self) -> SourceCredentials {
+        self.0.clone()
+    }
+}
+
+fn zeroize_string(s: &mut String) {
+    // SAFETY: Overwriting UTF-8 bytes with 0x00 preserves valid UTF-8, and we clear() immediately.
+    unsafe {
+        let bytes = s.as_bytes_mut();
+        for b in bytes.iter_mut() {
+            std::ptr::write_volatile(b, 0u8);
+        }
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    s.clear();
+}
+
+impl Drop for ZeroizingSourceCredentials {
+    fn drop(&mut self) {
+        match &mut self.0 {
+            SourceCredentials::Xtream(x) => {
+                zeroize_string(&mut x.server);
+                zeroize_string(&mut x.username);
+                zeroize_string(&mut x.password);
+                zeroize_string(&mut x.epg_url);
+            }
+            SourceCredentials::M3u(m) => {
+                zeroize_string(&mut m.playlist_url);
+                zeroize_string(&mut m.epg_url);
+            }
+        }
+    }
+}
+
 pub fn store_source_credentials(source_id: &str, creds: &SourceCredentials) -> AppResult<()> {
     let json = serde_json::to_vec(creds)?;
     store_secret(&format!("source/{source_id}"), &json)
@@ -214,6 +255,87 @@ pub fn store_m3u_credentials(source_id: &str, creds: &M3uCredentials) -> AppResu
     store_source_credentials(source_id, &SourceCredentials::M3u(creds.clone()))
 }
 
+const DB_SECRET_PREFIX: &[u8; 3] = b"AE1";
+static DB_AES_KEY: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
+static DB_AES_CIPHER: std::sync::OnceLock<aes_gcm::Aes256Gcm> = std::sync::OnceLock::new();
+static DB_AES_INIT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn get_db_aes_key() -> AppResult<&'static [u8; 32]> {
+    if let Some(k) = DB_AES_KEY.get() {
+        return Ok(k);
+    }
+    let _guard = DB_AES_INIT_LOCK.lock().unwrap();
+    if let Some(k) = DB_AES_KEY.get() {
+        return Ok(k);
+    }
+    let key = match load_secret("db_aes_key")? {
+        Some(bytes) if bytes.len() == 32 => {
+            let mut arr = [0u8; 32];
+            arr.copy_from_slice(&bytes);
+            arr
+        }
+        _ => {
+            let mut arr = [0u8; 32];
+            rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut arr);
+            store_secret("db_aes_key", &arr)?;
+            arr
+        }
+    };
+    let _ = DB_AES_KEY.set(key);
+    Ok(DB_AES_KEY.get().expect("DB_AES_KEY initialized"))
+}
+
+fn get_db_aes_cipher() -> AppResult<&'static aes_gcm::Aes256Gcm> {
+    use aes_gcm::{aead::KeyInit, Aes256Gcm};
+    if let Some(c) = DB_AES_CIPHER.get() {
+        return Ok(c);
+    }
+    let key = get_db_aes_key()?;
+    let cipher = Aes256Gcm::new_from_slice(key)
+        .map_err(|e| AppError::Security(format!("AES key init failed: {e}")))?;
+    let _ = DB_AES_CIPHER.set(cipher);
+    Ok(DB_AES_CIPHER.get().expect("DB_AES_CIPHER initialized"))
+}
+
+pub fn encrypt_db_secret(plaintext: &[u8]) -> AppResult<Vec<u8>> {
+    use aes_gcm::{aead::Aead, Nonce};
+    if plaintext.is_empty() {
+        return Ok(Vec::new());
+    }
+    let cipher = get_db_aes_cipher()?;
+    let mut nonce_bytes = [0u8; 12];
+    rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut nonce_bytes);
+    let nonce = Nonce::from_slice(&nonce_bytes);
+    let ct = cipher
+        .encrypt(nonce, plaintext)
+        .map_err(|e| AppError::Security(format!("AES encrypt failed: {e}")))?;
+    let mut out = Vec::with_capacity(DB_SECRET_PREFIX.len() + nonce_bytes.len() + ct.len());
+    out.extend_from_slice(DB_SECRET_PREFIX);
+    out.extend_from_slice(&nonce_bytes);
+    out.extend_from_slice(&ct);
+    Ok(out)
+}
+
+pub fn decrypt_db_secret(blob: &[u8]) -> AppResult<Vec<u8>> {
+    use aes_gcm::{aead::Aead, Nonce};
+    if blob.is_empty() {
+        return Ok(Vec::new());
+    }
+    if blob.starts_with(DB_SECRET_PREFIX) {
+        if blob.len() < DB_SECRET_PREFIX.len() + 12 {
+            return Err(AppError::Security("Corrupt AES-256-GCM db secret blob".into()));
+        }
+        let cipher = get_db_aes_cipher()?;
+        let nonce = Nonce::from_slice(&blob[DB_SECRET_PREFIX.len()..DB_SECRET_PREFIX.len() + 12]);
+        let ct = &blob[DB_SECRET_PREFIX.len() + 12..];
+        cipher
+            .decrypt(nonce, ct)
+            .map_err(|e| AppError::Security(format!("AES decrypt failed: {e}")))
+    } else {
+        dpapi_decrypt(blob)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -227,5 +349,55 @@ mod tests {
         assert_eq!(loaded, payload);
         delete_secret(key).expect("delete_secret");
         assert!(load_secret(key).expect("load after delete").is_none());
+    }
+
+    #[test]
+    fn db_secret_envelope_and_dpapi_fallback_roundtrip() {
+        let payload = b"http://stream.example.com/live/user/pass/1234.ts";
+        let enc = encrypt_db_secret(payload).expect("encrypt_db_secret");
+        assert!(enc.starts_with(b"AE1"));
+        let dec = decrypt_db_secret(&enc).expect("decrypt_db_secret AE1");
+        assert_eq!(dec, payload);
+
+        // Legacy DPAPI blob fallback
+        let legacy = dpapi_encrypt(payload).expect("dpapi_encrypt");
+        let dec_legacy = decrypt_db_secret(&legacy).expect("decrypt_db_secret legacy");
+        assert_eq!(dec_legacy, payload);
+    }
+
+    #[test]
+    fn zeroizing_source_credentials_roundtrip_and_drop() {
+        let xtream = SourceCredentials::Xtream(XtreamCredentials {
+            server: "https://example.com:8080".into(),
+            username: "alice".into(),
+            password: "secret_password".into(),
+            epg_url: String::new(),
+        });
+        {
+            let z = ZeroizingSourceCredentials::new(xtream);
+            match z.clone_inner() {
+                SourceCredentials::Xtream(c) => {
+                    assert_eq!(c.server, "https://example.com:8080");
+                    assert_eq!(c.username, "alice");
+                    assert_eq!(c.password, "secret_password");
+                }
+                _ => panic!("expected Xtream"),
+            }
+        }
+
+        let m3u = SourceCredentials::M3u(M3uCredentials {
+            playlist_url: "https://example.com/list.m3u".into(),
+            epg_url: "https://example.com/epg.xml".into(),
+        });
+        {
+            let z = ZeroizingSourceCredentials::new(m3u);
+            match z.clone_inner() {
+                SourceCredentials::M3u(c) => {
+                    assert_eq!(c.playlist_url, "https://example.com/list.m3u");
+                    assert_eq!(c.epg_url, "https://example.com/epg.xml");
+                }
+                _ => panic!("expected M3u"),
+            }
+        }
     }
 }

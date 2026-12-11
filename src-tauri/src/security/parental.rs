@@ -1,3 +1,6 @@
+use std::collections::HashSet;
+use std::sync::{Mutex, OnceLock};
+
 use base64::{engine::general_purpose::STANDARD, Engine};
 use hmac::Hmac;
 use pbkdf2::pbkdf2;
@@ -13,6 +16,94 @@ pub const PIN_LENGTH: usize = 6;
 pub const MAX_TRIES: u32 = 5;
 pub const LOCKOUT_SECONDS: i64 = 300;
 const PBKDF2_ROUNDS: u32 = 120_000;
+
+#[derive(Default)]
+struct ParentalSessionState {
+    unlocked_scopes: HashSet<String>,
+    unlocked_channels: HashSet<String>,
+    watching_grace_channel_id: Option<String>,
+}
+
+static SESSION: OnceLock<Mutex<ParentalSessionState>> = OnceLock::new();
+
+fn session() -> std::sync::MutexGuard<'static, ParentalSessionState> {
+    SESSION
+        .get_or_init(|| Mutex::new(ParentalSessionState::default()))
+        .lock()
+        .unwrap()
+}
+
+pub fn is_pin_set() -> AppResult<bool> {
+    Ok(load_record()?.is_some())
+}
+
+pub fn mark_unlocked(scope: Option<&str>, channel_id: Option<&str>) {
+    let mut st = session();
+    if let Some(s) = scope {
+        st.unlocked_scopes.insert(s.to_string());
+        if s == "settings" {
+            st.unlocked_scopes.insert("lock_toggle".to_string());
+        }
+    }
+    if let Some(cid) = channel_id {
+        st.unlocked_channels.insert(cid.to_string());
+    }
+}
+
+pub fn is_channel_unlocked(channel_id: &str) -> bool {
+    let st = session();
+    st.unlocked_channels.contains(channel_id)
+        || st.watching_grace_channel_id.as_deref() == Some(channel_id)
+}
+
+pub fn is_scope_unlocked(scope: &str) -> bool {
+    session().unlocked_scopes.contains(scope)
+}
+
+pub fn set_watching_grace(channel_id: Option<&str>) {
+    session().watching_grace_channel_id = channel_id.map(|s| s.to_string());
+}
+
+pub fn update_active_watching_channel(channel_id: Option<&str>) {
+    let mut st = session();
+    if st.watching_grace_channel_id.as_deref() != channel_id {
+        st.watching_grace_channel_id = None;
+    }
+}
+
+pub fn reset_session_unlocks() {
+    let mut st = session();
+    st.unlocked_scopes.clear();
+    st.unlocked_channels.clear();
+    st.watching_grace_channel_id = None;
+}
+
+pub fn require_channel_access(channel_id: &str, is_locked: bool) -> AppResult<()> {
+    if is_locked && is_pin_set()? && !is_channel_unlocked(channel_id) {
+        return Err(AppError::Security(
+            "PIN_REQUIRED: Channel is locked behind Parental PIN.".into(),
+        ));
+    }
+    Ok(())
+}
+
+pub fn require_vod_access(item_key: &str, is_locked: bool) -> AppResult<()> {
+    if is_locked && is_pin_set()? && !is_channel_unlocked(item_key) {
+        return Err(AppError::Security(
+            "PIN_REQUIRED: Title is locked behind Parental PIN.".into(),
+        ));
+    }
+    Ok(())
+}
+
+pub fn require_scope_access(scope: &str) -> AppResult<()> {
+    if is_pin_set()? && !is_scope_unlocked(scope) {
+        return Err(AppError::Security(
+            "PIN_REQUIRED: Parental PIN verification required.".into(),
+        ));
+    }
+    Ok(())
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
@@ -129,7 +220,30 @@ pub fn set_pin(new_pin: &str, current_pin: Option<&str>, now_epoch: i64) -> AppR
         failed_tries: 0,
         locked_until_epoch: 0,
     };
-    save_record(&rec)
+    save_record(&rec)?;
+    reset_session_unlocks();
+    Ok(())
+}
+
+pub fn set_pin_confirmed(
+    new_pin: &str,
+    confirm_pin: &str,
+    current_pin: Option<&str>,
+    now_epoch: i64,
+) -> AppResult<()> {
+    if !is_valid_new_pin(new_pin) {
+        return Err(AppError::Invalid(
+            "Parental PIN must be exactly 6 digits (0-9).".into(),
+        ));
+    }
+    if new_pin != confirm_pin {
+        return Err(AppError::Invalid(
+            "PIN confirmation does not match.".into(),
+        ));
+    }
+    set_pin(new_pin, current_pin, now_epoch)?;
+    reset_session_unlocks();
+    Ok(())
 }
 
 pub fn clear_pin(current_pin: &str, now_epoch: i64) -> AppResult<()> {
@@ -137,7 +251,9 @@ pub fn clear_pin(current_pin: &str, now_epoch: i64) -> AppResult<()> {
     if !res.ok {
         return Err(AppError::Security("Current PIN is incorrect.".into()));
     }
-    vault::delete_secret(PIN_VAULT_KEY)
+    vault::delete_secret(PIN_VAULT_KEY)?;
+    reset_session_unlocks();
+    Ok(())
 }
 
 pub fn verify_pin(pin: &str, now_epoch: i64) -> AppResult<PinVerifyResult> {
@@ -208,16 +324,151 @@ pub fn verify_pin(pin: &str, now_epoch: i64) -> AppResult<PinVerifyResult> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
+
+    static VAULT_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct NewPinCase {
+        pin: String,
+        valid: bool,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct ParentalPinSpec {
+        length: usize,
+        max_tries: u32,
+        lockout_seconds: i64,
+        new_pin_cases: Vec<NewPinCase>,
+    }
 
     #[test]
     fn parental_pin_spec_cases() {
-        let valid = ["123456", "000000"];
-        let invalid = ["1234", "12345", "1234567", "12345678", "12a456", " 12345", ""];
-        for p in valid {
-            assert!(is_valid_new_pin(p), "expected valid: {p}");
+        let spec_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("EchoStreamTV")
+            .join("specs")
+            .join("parental_pin.json");
+        let raw = std::fs::read_to_string(&spec_path)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", spec_path.display()));
+        let spec: ParentalPinSpec = serde_json::from_str(&raw).expect("parse parental_pin.json");
+
+        assert_eq!(PIN_LENGTH, spec.length);
+        assert_eq!(MAX_TRIES, spec.max_tries);
+        assert_eq!(LOCKOUT_SECONDS, spec.lockout_seconds);
+
+        for case in &spec.new_pin_cases {
+            assert_eq!(
+                is_valid_new_pin(&case.pin),
+                case.valid,
+                "case pin={:?} expected valid={}",
+                case.pin,
+                case.valid
+            );
         }
-        for p in invalid {
-            assert!(!is_valid_new_pin(p), "expected invalid: {p}");
+    }
+
+    #[test]
+    fn set_pin_confirmed_rejects_mismatch() {
+        let _guard = VAULT_TEST_LOCK.lock().unwrap();
+        let err = set_pin_confirmed("123456", "654321", None, 1_000).unwrap_err();
+        match err {
+            AppError::Invalid(msg) => assert!(msg.contains("match"), "unexpected msg: {msg}"),
+            other => panic!("expected Invalid error, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn session_unlock_cache_and_watching_grace() {
+        let _guard = VAULT_TEST_LOCK.lock().unwrap();
+        reset_session_unlocks();
+        assert!(!is_scope_unlocked("settings"));
+        assert!(!is_scope_unlocked("lock_toggle"));
+        assert!(!is_channel_unlocked("ch1"));
+
+        mark_unlocked(Some("settings"), None);
+        assert!(is_scope_unlocked("settings"));
+        assert!(is_scope_unlocked("lock_toggle"));
+
+        mark_unlocked(None, Some("ch1"));
+        assert!(is_channel_unlocked("ch1"));
+        assert!(!is_channel_unlocked("ch2"));
+
+        set_watching_grace(Some("ch2"));
+        assert!(is_channel_unlocked("ch2"));
+        update_active_watching_channel(Some("ch2"));
+        assert!(is_channel_unlocked("ch2"));
+
+        // Switching to a different channel clears the watching grace
+        update_active_watching_channel(Some("ch3"));
+        assert!(!is_channel_unlocked("ch2"));
+
+        // Stopping playback (None) also clears watching grace
+        set_watching_grace(Some("ch4"));
+        assert!(is_channel_unlocked("ch4"));
+        update_active_watching_channel(None);
+        assert!(!is_channel_unlocked("ch4"));
+
+        reset_session_unlocks();
+        assert!(!is_scope_unlocked("settings"));
+        assert!(!is_channel_unlocked("ch1"));
+    }
+
+    #[test]
+    fn lockout_countdown_and_reset_on_pin_change() {
+        let _guard = VAULT_TEST_LOCK.lock().unwrap();
+        let _ = vault::delete_secret(PIN_VAULT_KEY);
+        reset_session_unlocks();
+
+        let t0 = 10_000;
+        set_pin_confirmed("123456", "123456", None, t0).expect("set_pin_confirmed");
+        assert!(is_pin_set().unwrap());
+
+        // Locked channel requires PIN until unlocked
+        assert!(require_channel_access("ch1", true).is_err());
+        assert!(require_channel_access("ch1", false).is_ok());
+        assert!(require_scope_access("settings").is_err());
+
+        for attempt in 1..MAX_TRIES {
+            let res = verify_pin("000000", t0 + attempt as i64).unwrap();
+            assert!(!res.ok);
+            assert!(!res.locked_out);
+            assert_eq!(res.remaining_tries, MAX_TRIES - attempt);
+        }
+
+        // 5th wrong try triggers 300s lockout
+        let lock_at = t0 + MAX_TRIES as i64;
+        let res = verify_pin("000000", lock_at).unwrap();
+        assert!(!res.ok);
+        assert!(res.locked_out);
+        assert_eq!(res.remaining_lockout_sec, LOCKOUT_SECONDS);
+        assert_eq!(res.remaining_tries, 0);
+
+        // Countdown at +100s
+        let mid = verify_pin("123456", lock_at + 100).unwrap();
+        assert!(!mid.ok);
+        assert!(mid.locked_out);
+        assert_eq!(mid.remaining_lockout_sec, LOCKOUT_SECONDS - 100);
+
+        // After lockout expires, correct PIN succeeds
+        let ok = verify_pin("123456", lock_at + LOCKOUT_SECONDS).unwrap();
+        assert!(ok.ok);
+        assert!(!ok.locked_out);
+
+        mark_unlocked(Some("settings"), Some("ch1"));
+        assert!(require_channel_access("ch1", true).is_ok());
+        assert!(require_scope_access("settings").is_ok());
+
+        // Changing or clearing PIN resets session unlocks
+        set_pin("654321", Some("123456"), lock_at + LOCKOUT_SECONDS + 1).unwrap();
+        assert!(!is_scope_unlocked("settings"));
+        assert!(!is_channel_unlocked("ch1"));
+
+        clear_pin("654321", lock_at + LOCKOUT_SECONDS + 2).unwrap();
+        assert!(!is_pin_set().unwrap());
+        reset_session_unlocks();
     }
 }
