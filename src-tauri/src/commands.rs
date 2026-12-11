@@ -48,42 +48,65 @@ pub struct AppState {
     pub creds_cache: Arc<RwLock<HashMap<String, ZeroizingSourceCredentials>>>,
 }
 
+type CredentialsCache = RwLock<HashMap<String, ZeroizingSourceCredentials>>;
+
+fn missing_credentials_error() -> AppError {
+    AppError::Security("Missing credentials in Windows Credential Manager".into())
+}
+
+/// Clones the cached credentials for `source_id`. The read guard is dropped before this returns.
+fn cached_credentials(cache: &CredentialsCache, source_id: &str) -> Option<SourceCredentials> {
+    let hit = cache.read().unwrap().get(source_id).map(ZeroizingSourceCredentials::clone_inner);
+    hit
+}
+
+fn store_cached_credentials(cache: &CredentialsCache, source_id: &str, creds: &SourceCredentials) {
+    cache
+        .write()
+        .unwrap()
+        .insert(source_id.to_string(), ZeroizingSourceCredentials::new(creds.clone()));
+}
+
+/// Returns the cached credentials for `source_id`, or loads them with `load` and caches them.
+///
+/// Always take the cache through this helper (or `cached_credentials`). Under Rust 2021 a guard
+/// created in an `if let` condition lives until the end of the whole statement, `else` block
+/// included, so `if let Some(c) = cache.read()..get(..) { .. } else { cache.write().. }` asks for
+/// the write lock while the same thread still holds the read lock and deadlocks on every cache
+/// miss (P1-34).
+fn cached_or_load(
+    cache: &CredentialsCache,
+    source_id: &str,
+    load: impl FnOnce() -> AppResult<Option<SourceCredentials>>,
+) -> AppResult<SourceCredentials> {
+    if let Some(creds) = cached_credentials(cache, source_id) {
+        return Ok(creds);
+    }
+    let creds = load()?.ok_or_else(missing_credentials_error)?;
+    store_cached_credentials(cache, source_id, &creds);
+    Ok(creds)
+}
+
 impl AppState {
     pub fn get_credentials(&self, source_id: &str) -> AppResult<SourceCredentials> {
-        if let Some(cached) = self.creds_cache.read().unwrap().get(source_id) {
-            return Ok(cached.clone_inner());
-        }
-        let creds = vault::load_source_credentials(source_id)?
-            .ok_or_else(|| AppError::Security("Missing credentials in Windows Credential Manager".into()))?;
-        self.creds_cache
-            .write()
-            .unwrap()
-            .insert(source_id.to_string(), ZeroizingSourceCredentials::new(creds.clone()));
-        Ok(creds)
+        cached_or_load(&self.creds_cache, source_id, || vault::load_source_credentials(source_id))
     }
 
     pub async fn get_credentials_async(&self, source_id: &str) -> AppResult<SourceCredentials> {
-        if let Some(cached) = self.creds_cache.read().unwrap().get(source_id) {
-            return Ok(cached.clone_inner());
+        if let Some(creds) = cached_credentials(&self.creds_cache, source_id) {
+            return Ok(creds);
         }
         let sid = source_id.to_string();
         let creds = run_blocking(move || {
-            vault::load_source_credentials(&sid)?
-                .ok_or_else(|| AppError::Security("Missing credentials in Windows Credential Manager".into()))
+            vault::load_source_credentials(&sid)?.ok_or_else(missing_credentials_error)
         })
         .await?;
-        self.creds_cache
-            .write()
-            .unwrap()
-            .insert(source_id.to_string(), ZeroizingSourceCredentials::new(creds.clone()));
+        store_cached_credentials(&self.creds_cache, source_id, &creds);
         Ok(creds)
     }
 
     pub fn cache_credentials(&self, source_id: &str, creds: &SourceCredentials) {
-        self.creds_cache
-            .write()
-            .unwrap()
-            .insert(source_id.to_string(), ZeroizingSourceCredentials::new(creds.clone()));
+        store_cached_credentials(&self.creds_cache, source_id, creds);
     }
 
     pub fn invalidate_credentials(&self, source_id: &str) {
@@ -1359,26 +1382,16 @@ fn merge_headers(
 
 fn resolve_channel_stream(
     db: &Database,
-    creds_cache: &RwLock<HashMap<String, ZeroizingSourceCredentials>>,
+    creds_cache: &CredentialsCache,
     channel: &ChannelItem,
     default_format: &str,
 ) -> AppResult<ResolvedStream> {
     let src = db
         .get_source_by_id(&channel.source_id)?
         .ok_or_else(|| AppError::Invalid("Channel source missing".into()))?;
-    let creds = {
-        if let Some(cached) = creds_cache.read().unwrap().get(&channel.source_id) {
-            cached.clone_inner()
-        } else {
-            let loaded = vault::load_source_credentials(&channel.source_id)?
-                .ok_or_else(|| AppError::Security("Credentials missing".into()))?;
-            creds_cache.write().unwrap().insert(
-                channel.source_id.clone(),
-                ZeroizingSourceCredentials::new(loaded.clone()),
-            );
-            loaded
-        }
-    };
+    let creds = cached_or_load(creds_cache, &channel.source_id, || {
+        vault::load_source_credentials(&channel.source_id)
+    })?;
     let single_conn = src.max_connections == Some(1);
     let (ch_ua, ch_ref) = db.get_channel_headers(&channel.id).unwrap_or_default();
 
@@ -1576,19 +1589,9 @@ pub async fn play_catchup(
         let src = db
             .get_source_by_id(&ch.source_id)?
             .ok_or_else(|| AppError::Invalid("Source missing".into()))?;
-        let creds = {
-            if let Some(cached) = creds_cache.read().unwrap().get(&ch.source_id) {
-                cached.clone_inner()
-            } else {
-                let loaded = vault::load_source_credentials(&ch.source_id)?
-                    .ok_or_else(|| AppError::Security("Credentials missing".into()))?;
-                creds_cache.write().unwrap().insert(
-                    ch.source_id.clone(),
-                    ZeroizingSourceCredentials::new(loaded.clone()),
-                );
-                loaded
-            }
-        };
+        let creds = cached_or_load(&creds_cache, &ch.source_id, || {
+            vault::load_source_credentials(&ch.source_id)
+        })?;
 
         let global_min = db
             .get_display_settings()
@@ -3116,18 +3119,13 @@ fn validate_epg_url(epg_url: &str) -> AppResult<String> {
 
 fn update_source_epg_url_blocking(
     db: &Database,
-    creds_cache: &RwLock<HashMap<String, ZeroizingSourceCredentials>>,
+    creds_cache: &CredentialsCache,
     source_id: &str,
     epg_url: String,
 ) -> AppResult<SourceSummary> {
-    let creds = {
-        if let Some(cached) = creds_cache.read().unwrap().get(source_id) {
-            cached.clone_inner()
-        } else {
-            vault::load_source_credentials(source_id)?.ok_or_else(|| {
-                AppError::Security("Missing credentials in Windows Credential Manager".into())
-            })?
-        }
+    let creds = match cached_credentials(creds_cache, source_id) {
+        Some(cached) => cached,
+        None => vault::load_source_credentials(source_id)?.ok_or_else(missing_credentials_error)?,
     };
     let (new_creds, has_epg) = match creds {
         SourceCredentials::M3u(mut mc) => {
@@ -3318,4 +3316,101 @@ pub async fn list_audio_devices(
 #[tauri::command]
 pub async fn get_playback_log_path(state: State<'_, AppState>) -> AppResult<String> {
     Ok(state.player.log_file_path())
+}
+
+#[cfg(test)]
+mod credentials_cache_tests {
+    use super::*;
+    use crate::models::M3uCredentials;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    fn m3u(url: &str) -> SourceCredentials {
+        SourceCredentials::M3u(M3uCredentials {
+            playlist_url: url.into(),
+            epg_url: String::new(),
+        })
+    }
+
+    fn playlist_url(creds: &SourceCredentials) -> String {
+        match creds {
+            SourceCredentials::M3u(m) => m.playlist_url.clone(),
+            SourceCredentials::Xtream(_) => panic!("expected M3U credentials"),
+        }
+    }
+
+    /// Runs `f` on its own thread and fails the test if it has not returned within 1 s,
+    /// so a lock deadlock shows up as a failure instead of a hung test run.
+    fn within_one_second<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(f());
+        });
+        rx.recv_timeout(Duration::from_secs(1))
+            .expect("credentials cache call did not return within 1 s (lock deadlock?)")
+    }
+
+    #[test]
+    fn cold_cache_loads_once_then_serves_from_cache() {
+        let cache: Arc<CredentialsCache> = Arc::new(RwLock::new(HashMap::new()));
+        let loads = Arc::new(AtomicUsize::new(0));
+        let (worker_cache, worker_loads) = (Arc::clone(&cache), Arc::clone(&loads));
+
+        let (first, second) = within_one_second(move || {
+            let load = |url: &'static str| {
+                let counter = Arc::clone(&worker_loads);
+                move || {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    Ok(Some(m3u(url)))
+                }
+            };
+            let first = cached_or_load(&worker_cache, "src_a", load("http://127.0.0.1/a.m3u"));
+            let second = cached_or_load(&worker_cache, "src_a", load("http://127.0.0.1/other.m3u"));
+            (first, second)
+        });
+
+        assert_eq!(playlist_url(&first.unwrap()), "http://127.0.0.1/a.m3u");
+        assert_eq!(playlist_url(&second.unwrap()), "http://127.0.0.1/a.m3u");
+        assert_eq!(loads.load(Ordering::SeqCst), 1, "the loader must not run on a cache hit");
+        assert!(cache.read().unwrap().contains_key("src_a"));
+    }
+
+    #[test]
+    fn missing_or_failed_load_is_an_error_and_is_not_cached() {
+        let cache: Arc<CredentialsCache> = Arc::new(RwLock::new(HashMap::new()));
+        let worker_cache = Arc::clone(&cache);
+
+        let (missing, failed) = within_one_second(move || {
+            let missing = cached_or_load(&worker_cache, "src_a", || Ok(None));
+            let failed = cached_or_load(&worker_cache, "src_a", || {
+                Err(AppError::Invalid("vault unavailable".into()))
+            });
+            (missing, failed)
+        });
+
+        assert!(matches!(missing, Err(AppError::Security(_))));
+        assert!(matches!(failed, Err(AppError::Invalid(_))));
+        assert!(cache.read().unwrap().is_empty());
+    }
+
+    #[test]
+    fn cached_credentials_returns_without_holding_the_lock() {
+        let cache: Arc<CredentialsCache> = Arc::new(RwLock::new(HashMap::new()));
+        store_cached_credentials(&cache, "src_a", &m3u("http://127.0.0.1/a.m3u"));
+        let worker_cache = Arc::clone(&cache);
+
+        // The write inside the `if let` body must not wait on a guard from the condition.
+        let replaced = within_one_second(move || {
+            if let Some(old) = cached_credentials(&worker_cache, "src_a") {
+                store_cached_credentials(&worker_cache, "src_a", &m3u("http://127.0.0.1/b.m3u"));
+                Some(old)
+            } else {
+                None
+            }
+        });
+
+        assert_eq!(playlist_url(&replaced.unwrap()), "http://127.0.0.1/a.m3u");
+        assert_eq!(playlist_url(&cached_credentials(&cache, "src_a").unwrap()), "http://127.0.0.1/b.m3u");
+    }
 }
