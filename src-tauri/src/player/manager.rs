@@ -258,6 +258,32 @@ impl Default for TileRuntimeState {
     }
 }
 
+/// The primary player's mpv event-loop thread and the flag that tells it to exit (P1-02).
+///
+/// The loop otherwise exits only on app shutdown or mpv's SHUTDOWN event, and it holds its own
+/// `Arc<MpvInstance>`, so joining it without setting `stop` waits forever.
+struct EventLoop {
+    handle: JoinHandle<()>,
+    stop: Arc<AtomicBool>,
+}
+
+/// Telemetry states in which the watchdog runs no startup, stall or frozen-frame checks.
+fn watchdog_skips(state: &str) -> bool {
+    matches!(state, "idle" | "slot-wait" | "error" | "reconnecting" | "ended")
+}
+
+/// The state a metadata refresh (`video-params`, `audio-params`, `track-list`) should publish,
+/// or `None` to leave telemetry alone. Only `FILE_LOADED`/`PLAYBACK_RESTART` move a stream into
+/// `playing`; a track change after a stop or EOF must not (P1-07).
+fn metadata_refresh_state(current: &str) -> Option<&str> {
+    match current {
+        "ended" => None,
+        "paused" => Some("paused"),
+        "playing" => Some("playing"),
+        other => Some(other),
+    }
+}
+
 pub struct PlayerManager {
     app: AppHandle,
     db: Arc<Database>,
@@ -267,7 +293,7 @@ pub struct PlayerManager {
     generation: Arc<AtomicU64>,
     vo_fallback_level: Arc<AtomicU32>,
     primary_mpv: Mutex<Option<Arc<MpvInstance>>>,
-    event_thread: Mutex<Option<JoinHandle<()>>>,
+    event_thread: Mutex<Option<EventLoop>>,
     timeshift_feeder: Mutex<Option<TimeshiftFeeder>>,
     timeshift_buffer: Mutex<Option<Arc<TimeshiftBuffer>>>,
     timeshift_live_target: Mutex<Option<PlayTarget>>,
@@ -759,6 +785,9 @@ impl PlayerManager {
 
         let (mpv, spawned_new) = {
             let mut guard = self.primary_mpv.lock().unwrap();
+            if self.start_is_stale(gen) {
+                return Ok(());
+            }
             if let Some(ref existing) = *guard {
                 (Arc::clone(existing), false)
             } else {
@@ -770,12 +799,10 @@ impl PlayerManager {
         };
 
         if spawned_new {
-            let handle = Self::spawn_event_loop(Arc::clone(self), Arc::clone(&mpv), gen);
-            let prev = self.event_thread.lock().unwrap().replace(handle);
-            if let Some(old_h) = prev {
-                if old_h.thread().id() != std::thread::current().id() {
-                    let _ = old_h.join();
-                }
+            let new_loop = Self::spawn_event_loop(Arc::clone(self), Arc::clone(&mpv), gen);
+            let prev = self.event_thread.lock().unwrap().replace(new_loop);
+            if let Some(old) = prev {
+                Self::retire_event_loop(old);
             }
         }
 
@@ -853,122 +880,178 @@ impl PlayerManager {
             };
         }
 
+        if self.start_is_stale(gen) {
+            return Ok(());
+        }
         self.push_log(&format!("Opening stream: {effective_url}"));
         mpv.command_async(gen, &["loadfile", &effective_url, "replace"])?;
         let _ = mpv.set_property_flag("pause", false);
         Ok(())
     }
 
+    /// True when a playback start must not proceed: the app is shutting down or a newer
+    /// generation has started (a thread released late, e.g. during shutdown, must not open a stream).
+    fn start_is_stale(&self, gen: u64) -> bool {
+        self.shutting_down.load(Ordering::SeqCst) || self.generation.load(Ordering::SeqCst) != gen
+    }
+
+    /// Stops an event loop without blocking the caller. The loop sees `stop` within one
+    /// `wait_event` timeout (0.25 s), returns, and drops its `Arc<MpvInstance>`, which destroys
+    /// the core once no one else holds it. Called from the loop's own thread, the loop exits as
+    /// soon as the current handler returns. Never joins here: the caller may be the watchdog or
+    /// may hold player state (P1-02).
+    fn retire_event_loop(old: EventLoop) {
+        old.stop.store(true, Ordering::SeqCst);
+        if old.handle.thread().id() == std::thread::current().id() {
+            return;
+        }
+        let EventLoop { handle, .. } = old;
+        let _ = std::thread::Builder::new()
+            .name("mpv-loop-reaper".into())
+            .spawn(move || {
+                let _ = handle.join();
+            });
+    }
+
     fn spawn_event_loop(
         mgr: Arc<Self>,
         mpv: Arc<MpvInstance>,
         _initial_gen: u64,
-    ) -> JoinHandle<()> {
-        std::thread::spawn(move || loop {
-            if mgr.shutting_down.load(Ordering::SeqCst) {
-                break;
-            }
-            let ev = mpv.wait_event(0.25);
-            match ev.event_id {
-                MPV_EVENT_NONE => continue,
-                MPV_EVENT_SHUTDOWN => break,
-                MPV_EVENT_LOG_MESSAGE => {
-                    if let Some(info) = parse_log_message(&ev) {
-                        let line = format!("[{}:{}] {}", info.prefix, info.level, info.text.trim_end());
-                        mgr.push_log(&line);
+    ) -> EventLoop {
+        let stop = Arc::new(AtomicBool::new(false));
+        let loop_stop = Arc::clone(&stop);
+        let handle = std::thread::Builder::new()
+            .name("mpv-primary-events".into())
+            .spawn(move || loop {
+                if mgr.shutting_down.load(Ordering::SeqCst) || loop_stop.load(Ordering::SeqCst) {
+                    break;
+                }
+                let ev = mpv.wait_event(0.25);
+                match ev.event_id {
+                    MPV_EVENT_NONE => continue,
+                    MPV_EVENT_SHUTDOWN => break,
+                    MPV_EVENT_LOG_MESSAGE => {
+                        if let Some(info) = parse_log_message(&ev) {
+                            let line = format!("[{}:{}] {}", info.prefix, info.level, info.text.trim_end());
+                            mgr.push_log(&line);
 
-                        if let Some(code) = parse_http_status_from_mpv_log(&info.text) {
-                            let mut st = mgr.state.lock().unwrap();
-                            st.last_http_status = Some(code);
-                        }
-
-                        let lower = info.text.to_ascii_lowercase();
-                        if lower.contains("vo/gpu")
-                            || lower.contains("d3d11")
-                            || lower.contains("error opening/initializing the selected video_out")
-                            || lower.contains("could not initialize")
-                        {
-                            if info.level == "error" || info.level == "fatal" {
+                            if let Some(code) = parse_http_status_from_mpv_log(&info.text) {
                                 let mut st = mgr.state.lock().unwrap();
-                                st.vo_error_seen = true;
+                                st.last_http_status = Some(code);
+                            }
+
+                            let lower = info.text.to_ascii_lowercase();
+                            if lower.contains("vo/gpu")
+                                || lower.contains("d3d11")
+                                || lower.contains("error opening/initializing the selected video_out")
+                                || lower.contains("could not initialize")
+                            {
+                                if info.level == "error" || info.level == "fatal" {
+                                    let mut st = mgr.state.lock().unwrap();
+                                    st.vo_error_seen = true;
+                                }
                             }
                         }
                     }
-                }
-                MPV_EVENT_PROPERTY_CHANGE => {
-                    if let Some(prop) = parse_property_change(&ev) {
-                        mgr.handle_property_change(&mpv, prop.name, prop.value);
+                    MPV_EVENT_PROPERTY_CHANGE => {
+                        if let Some(prop) = parse_property_change(&ev) {
+                            mgr.handle_property_change(&mpv, prop.name, prop.value);
+                        }
                     }
-                }
-                MPV_EVENT_SEEK => {
-                    let mut st = mgr.state.lock().unwrap();
-                    st.seek_grace_until = Some(Instant::now() + Duration::from_secs(SEEK_GRACE_SEC));
-                }
-                MPV_EVENT_FILE_LOADED
-                | MPV_EVENT_VIDEO_RECONFIG
-                | MPV_EVENT_AUDIO_RECONFIG
-                | MPV_EVENT_PLAYBACK_RESTART => {
-                    {
+                    MPV_EVENT_SEEK => {
                         let mut st = mgr.state.lock().unwrap();
-                        st.last_progress_at = Some(Instant::now());
-                        st.frozen_since = None;
+                        st.seek_grace_until = Some(Instant::now() + Duration::from_secs(SEEK_GRACE_SEC));
                     }
-                    let vo_ok = mpv.get_property_flag("vo-configured").unwrap_or(false);
-                    mgr.host_pool.set_primary_visible(true);
-                    mgr.host_pool.sync_primary_to_parent();
-                    mgr.host_pool.set_primary_rendering_active(vo_ok);
-
-                    if !vo_ok {
-                        let v_codec = mpv.get_property_string("video-codec").unwrap_or_default();
-                        let a_codec = mpv.get_property_string("audio-codec-name").unwrap_or_default();
-                        if !v_codec.is_empty() && !a_codec.is_empty() && mgr.vo_fallback_level.load(Ordering::SeqCst) < 2 {
-                            mgr.state.lock().unwrap().vo_error_seen = true;
-                        }
-                    }
-
-                    mgr.refresh_telemetry_from_mpv(&mpv, "playing");
-                }
-                MPV_EVENT_END_FILE => {
-                    if mgr.shutting_down.load(Ordering::SeqCst) {
-                        break;
-                    }
-                    let end_info = parse_end_file(&ev);
-                    let reason = end_info.map(|e| e.reason).unwrap_or(MPV_END_FILE_REASON_STOP);
-                    match reason {
-                        MPV_END_FILE_REASON_STOP | MPV_END_FILE_REASON_QUIT | MPV_END_FILE_REASON_REDIRECT => {
-                            // Intentional stop/replace/redirect; never reconnect.
+                    MPV_EVENT_FILE_LOADED
+                    | MPV_EVENT_VIDEO_RECONFIG
+                    | MPV_EVENT_AUDIO_RECONFIG
+                    | MPV_EVENT_PLAYBACK_RESTART => {
+                        // Only a load or a playback restart starts playback. Output reconfigs
+                        // also fire while mpv unloads a finished file, so they must not turn
+                        // `ended` (or `loading`, `error`...) into `playing` (P1-07).
+                        let starts_playback =
+                            matches!(ev.event_id, MPV_EVENT_FILE_LOADED | MPV_EVENT_PLAYBACK_RESTART);
+                        let publish_state: Option<String> = if starts_playback {
+                            Some("playing".to_owned())
+                        } else {
+                            let cur_state = mgr.telemetry.lock().unwrap().state.clone();
+                            metadata_refresh_state(&cur_state).map(str::to_owned)
+                        };
+                        let Some(publish_state) = publish_state else {
                             continue;
+                        };
+                        {
+                            let mut st = mgr.state.lock().unwrap();
+                            st.last_progress_at = Some(Instant::now());
+                            st.frozen_since = None;
                         }
-                        MPV_END_FILE_REASON_EOF | MPV_END_FILE_REASON_ERROR => {
-                            let is_vod = {
-                                let st = mgr.state.lock().unwrap();
-                                st.target.as_ref().map(|t| !t.is_live).unwrap_or(false)
-                            };
-                            if is_vod && reason == MPV_END_FILE_REASON_EOF {
-                                mgr.push_log("VOD playback reached end of file");
-                                {
-                                    let mut tel = mgr.telemetry.lock().unwrap();
-                                    tel.state = "ended".into();
-                                    tel.paused = false;
-                                    Self::clear_problem_fields(&mut tel);
-                                }
-                                mgr.emit_telemetry();
+                        let vo_ok = mpv.get_property_flag("vo-configured").unwrap_or(false);
+                        mgr.host_pool.set_primary_visible(true);
+                        mgr.host_pool.sync_primary_to_parent();
+                        mgr.host_pool.set_primary_rendering_active(vo_ok);
+
+                        if !vo_ok {
+                            let v_codec = mpv.get_property_string("video-codec").unwrap_or_default();
+                            let a_codec = mpv.get_property_string("audio-codec-name").unwrap_or_default();
+                            if !v_codec.is_empty() && !a_codec.is_empty() && mgr.vo_fallback_level.load(Ordering::SeqCst) < 2 {
+                                mgr.state.lock().unwrap().vo_error_seen = true;
+                            }
+                        }
+
+                        mgr.refresh_telemetry_from_mpv(&mpv, &publish_state);
+                    }
+                    MPV_EVENT_END_FILE => {
+                        if mgr.shutting_down.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        let end_info = parse_end_file(&ev);
+                        let reason = end_info.map(|e| e.reason).unwrap_or(MPV_END_FILE_REASON_STOP);
+                        match reason {
+                            MPV_END_FILE_REASON_STOP | MPV_END_FILE_REASON_QUIT | MPV_END_FILE_REASON_REDIRECT => {
+                                // Intentional stop/replace/redirect; never reconnect.
                                 continue;
                             }
-                            let err_code = end_info.map(|e| e.error).unwrap_or(0);
-                            let reason_str = if reason == MPV_END_FILE_REASON_EOF {
-                                "Stream ended (EOF)"
-                            } else {
-                                "Stream playback error"
-                            };
-                            mgr.handle_stream_failure(reason_str, err_code);
+                            MPV_END_FILE_REASON_EOF | MPV_END_FILE_REASON_ERROR => {
+                                let is_vod = {
+                                    let st = mgr.state.lock().unwrap();
+                                    st.target.as_ref().map(|t| !t.is_live).unwrap_or(false)
+                                };
+                                if is_vod && reason == MPV_END_FILE_REASON_EOF {
+                                    mgr.push_log("VOD playback reached end of file");
+                                    {
+                                        // Terminal: nothing is loaded any more, so no startup, stall
+                                        // or frozen-frame timer may run (P1-07).
+                                        let mut st = mgr.state.lock().unwrap();
+                                        st.started_at = None;
+                                        st.last_progress_at = None;
+                                        st.frozen_since = None;
+                                        st.seek_grace_until = None;
+                                    }
+                                    {
+                                        let mut tel = mgr.telemetry.lock().unwrap();
+                                        tel.state = "ended".into();
+                                        tel.paused = false;
+                                        Self::clear_problem_fields(&mut tel);
+                                    }
+                                    mgr.emit_telemetry();
+                                    continue;
+                                }
+                                let err_code = end_info.map(|e| e.error).unwrap_or(0);
+                                let reason_str = if reason == MPV_END_FILE_REASON_EOF {
+                                    "Stream ended (EOF)"
+                                } else {
+                                    "Stream playback error"
+                                };
+                                mgr.handle_stream_failure(reason_str, err_code);
+                            }
+                            _ => continue,
                         }
-                        _ => continue,
                     }
+                    _ => {}
                 }
-                _ => {}
-            }
-        })
+            })
+            .expect("failed to spawn the mpv event-loop thread");
+        EventLoop { handle, stop }
     }
 
     fn handle_property_change(&self, mpv: &MpvInstance, name: String, value: PropertyChangeValue) {
@@ -1080,8 +1163,9 @@ impl PlayerManager {
             }
             "video-params" | "audio-params" | "track-list" => {
                 let cur_state = self.telemetry.lock().unwrap().state.clone();
-                let target_state = if cur_state == "paused" { "paused" } else { "playing" };
-                self.refresh_telemetry_from_mpv(mpv, target_state);
+                if let Some(target_state) = metadata_refresh_state(&cur_state) {
+                    self.refresh_telemetry_from_mpv(mpv, target_state);
+                }
             }
             _ => {}
         }
@@ -1246,7 +1330,7 @@ impl PlayerManager {
                     tel.vo_configured,
                 )
             };
-            if cur_state == "idle" || cur_state == "slot-wait" || cur_state == "error" || cur_state == "reconnecting" {
+            if watchdog_skips(&cur_state) {
                 continue;
             }
 
@@ -1376,12 +1460,14 @@ impl PlayerManager {
             let _ = m.command_async(0, &["stop"]);
             m.wakeup();
         }
-        if let Some(h) = self.event_thread.lock().unwrap().take() {
-            if h.thread().id() != std::thread::current().id() {
-                let _ = h.join();
-            }
+        let old_loop = self.event_thread.lock().unwrap().take();
+        if let Some(old) = old_loop {
+            Self::retire_event_loop(old);
         }
 
+        if self.start_is_stale(gen) {
+            return;
+        }
         if let Ok(settings) = self.db.get_playback_settings() {
             if let Some(hwnd) = self.host_pool.ensure_primary_hwnd() {
                 let _ = self.start_mpv_playback(gen, hwnd, &target, &settings);
@@ -2556,9 +2642,11 @@ impl PlayerManager {
             drop(mpv);
         }
 
-        if let Some(handle) = self.event_thread.lock().unwrap().take() {
-            if handle.thread().id() != std::thread::current().id() {
-                let _ = handle.join();
+        let old_loop = self.event_thread.lock().unwrap().take();
+        if let Some(old) = old_loop {
+            old.stop.store(true, Ordering::SeqCst);
+            if old.handle.thread().id() != std::thread::current().id() {
+                let _ = old.handle.join();
             }
         }
     }
@@ -2673,6 +2761,26 @@ mod tests {
             mpv.set_option_string("force-window", "no").unwrap();
             mpv.set_option_string("idle", "yes").unwrap();
             mpv.initialize().unwrap();
+        }
+    }
+
+    #[test]
+    fn watchdog_skips_terminal_and_waiting_states() {
+        for state in ["idle", "slot-wait", "error", "reconnecting", "ended"] {
+            assert!(watchdog_skips(state), "{state} must be skipped");
+        }
+        for state in ["loading", "playing", "paused"] {
+            assert!(!watchdog_skips(state), "{state} must be watched");
+        }
+    }
+
+    #[test]
+    fn metadata_refresh_never_revives_an_ended_or_waiting_stream() {
+        assert_eq!(metadata_refresh_state("ended"), None);
+        assert_eq!(metadata_refresh_state("playing"), Some("playing"));
+        assert_eq!(metadata_refresh_state("paused"), Some("paused"));
+        for state in ["loading", "reconnecting", "slot-wait", "error", "idle"] {
+            assert_eq!(metadata_refresh_state(state), Some(state));
         }
     }
 }
