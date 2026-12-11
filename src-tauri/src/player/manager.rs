@@ -351,6 +351,17 @@ impl PlayerManager {
         self.logs.lines()
     }
 
+    /// Sprint 0 repro hook (P1-02): runs the VO-fallback restart exactly as the
+    /// watchdog does, from a non-event thread. Debug builds only.
+    pub fn debug_force_vo_fallback(self: &Arc<Self>) {
+        if !cfg!(debug_assertions) {
+            return;
+        }
+        self.push_log("Debug: forcing VO fallback from a non-event thread");
+        self.trigger_vo_fallback_restart("Debug: forced VO fallback");
+        self.push_log("Debug: forced VO fallback returned");
+    }
+
     pub fn log_file_path(&self) -> String {
         self.logs.path().to_string_lossy().into_owned()
     }

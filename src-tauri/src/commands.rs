@@ -2090,6 +2090,21 @@ pub async fn get_player_logs(state: State<'_, AppState>) -> AppResult<Vec<String
     run_blocking_infallible(move || player.get_logs()).await
 }
 
+/// Sprint 0 repro hook (P1-02). Debug builds only; returns immediately and runs
+/// the fallback on its own named thread, like the watchdog would.
+#[tauri::command]
+pub async fn debug_force_vo_fallback(state: State<'_, AppState>) -> AppResult<()> {
+    if !cfg!(debug_assertions) {
+        return Err(AppError::Invalid("debug_force_vo_fallback is only available in debug builds".into()));
+    }
+    let player = Arc::clone(&state.player);
+    std::thread::Builder::new()
+        .name("debug-vo-fallback".into())
+        .spawn(move || player.debug_force_vo_fallback())
+        .map_err(|e| AppError::Invalid(format!("spawn failed: {e}")))?;
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn sync_video_bounds(state: State<'_, AppState>) -> AppResult<()> {
     let player = Arc::clone(&state.player);

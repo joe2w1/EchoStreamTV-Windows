@@ -259,6 +259,7 @@ pub fn run() {
             commands::select_track,
             commands::get_telemetry,
             commands::get_player_logs,
+            commands::debug_force_vo_fallback,
             commands::sync_video_bounds,
             commands::set_multiview_tile,
             commands::update_multiview_rects,
