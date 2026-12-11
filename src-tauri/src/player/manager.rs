@@ -284,6 +284,14 @@ fn metadata_refresh_state(current: &str) -> Option<&str> {
     }
 }
 
+/// Whether an output reconfig (`VIDEO_RECONFIG`/`AUDIO_RECONFIG`) counts as playback progress.
+/// Only once a stream is playing: during `loading` the reconfigs come from unloading the
+/// previous file and would otherwise start the frozen-frame timer for a stream that never
+/// loaded, stepping the VO fallback on a dead or slow channel.
+fn reconfig_counts_as_progress(state: &str) -> bool {
+    matches!(state, "playing" | "paused")
+}
+
 pub struct PlayerManager {
     app: AppHandle,
     db: Arc<Database>,
@@ -967,20 +975,23 @@ impl PlayerManager {
                     | MPV_EVENT_AUDIO_RECONFIG
                     | MPV_EVENT_PLAYBACK_RESTART => {
                         // Only a load or a playback restart starts playback. Output reconfigs
-                        // also fire while mpv unloads a finished file, so they must not turn
-                        // `ended` (or `loading`, `error`...) into `playing` (P1-07).
+                        // also fire while mpv unloads the previous or a finished file, so they
+                        // must not turn `ended` (or `loading`, `error`...) into `playing`, and
+                        // must not start the stall and frozen-frame timers for a stream that has
+                        // not loaded yet (P1-07).
                         let starts_playback =
                             matches!(ev.event_id, MPV_EVENT_FILE_LOADED | MPV_EVENT_PLAYBACK_RESTART);
-                        let publish_state: Option<String> = if starts_playback {
-                            Some("playing".to_owned())
+                        let cur_state = mgr.telemetry.lock().unwrap().state.clone();
+                        let publish_state = if starts_playback {
+                            "playing".to_owned()
                         } else {
-                            let cur_state = mgr.telemetry.lock().unwrap().state.clone();
-                            metadata_refresh_state(&cur_state).map(str::to_owned)
+                            match metadata_refresh_state(&cur_state) {
+                                Some(s) => s.to_owned(),
+                                None => continue,
+                            }
                         };
-                        let Some(publish_state) = publish_state else {
-                            continue;
-                        };
-                        {
+                        let counts_as_progress = starts_playback || reconfig_counts_as_progress(&cur_state);
+                        if counts_as_progress {
                             let mut st = mgr.state.lock().unwrap();
                             st.last_progress_at = Some(Instant::now());
                             st.frozen_since = None;
@@ -990,7 +1001,7 @@ impl PlayerManager {
                         mgr.host_pool.sync_primary_to_parent();
                         mgr.host_pool.set_primary_rendering_active(vo_ok);
 
-                        if !vo_ok {
+                        if !vo_ok && counts_as_progress {
                             let v_codec = mpv.get_property_string("video-codec").unwrap_or_default();
                             let a_codec = mpv.get_property_string("audio-codec-name").unwrap_or_default();
                             if !v_codec.is_empty() && !a_codec.is_empty() && mgr.vo_fallback_level.load(Ordering::SeqCst) < 2 {
@@ -2771,6 +2782,15 @@ mod tests {
         }
         for state in ["loading", "playing", "paused"] {
             assert!(!watchdog_skips(state), "{state} must be watched");
+        }
+    }
+
+    #[test]
+    fn reconfigs_count_as_progress_only_once_playing() {
+        assert!(reconfig_counts_as_progress("playing"));
+        assert!(reconfig_counts_as_progress("paused"));
+        for state in ["loading", "slot-wait", "reconnecting", "ended", "error", "idle"] {
+            assert!(!reconfig_counts_as_progress(state), "{state}");
         }
     }
 
