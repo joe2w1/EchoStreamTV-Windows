@@ -33,7 +33,13 @@ pub struct RecordingItem {
     pub bytes_written: u64,
     pub note: String,
     pub position_ms: i64,
+    /// Never sent over IPC (P1-23): an Xtream stream URL carries the account's password. Stored
+    /// encrypted in `recordings.stream_url_enc`.
+    #[serde(skip_serializing, default)]
     pub stream_url: String,
+    /// Whether a stream address is stored for this recording (what the UI may know).
+    #[serde(default)]
+    pub has_stream: bool,
     pub user_agent: String,
     pub referrer: String,
 }
