@@ -320,6 +320,16 @@ fn frozen_frame_symptom(v_codec: &str, vo_ok: bool, vf_fps: f64, vo_level: u32) 
     })
 }
 
+/// Problem kind for a busy-slot wait: when the provider reports every connection in use, say so
+/// ("another device is using your plan") instead of the generic busy-slot text (P1-14).
+fn busy_kind(provider_status: &str) -> &'static str {
+    if provider_status == "connectionLimit" {
+        "connectionLimit"
+    } else {
+        "busySlot"
+    }
+}
+
 /// Whether an output reconfig (`VIDEO_RECONFIG`/`AUDIO_RECONFIG`) counts as playback progress.
 /// Only once a stream is playing: during `loading` the reconfigs come from unloading the
 /// previous file and would otherwise start the frozen-frame timer for a stream that never
@@ -772,7 +782,9 @@ impl PlayerManager {
             if had_prev {
                 st.last_closed_at = Some(now);
             }
-            let single_conn = target.is_single_connection_source;
+            // The 1.5 s release gap is the "Single-Connection Slot Release" setting, which was
+            // shown in Settings but never read (P1-14).
+            let single_conn = target.is_single_connection_source && settings.single_connection_release;
             let gap_ms = if single_conn && had_prev {
                 CONNECTION_RELEASE_MS
             } else if single_conn {
@@ -1681,6 +1693,19 @@ impl PlayerManager {
             return;
         }
 
+        // HTTP 404/410: the channel does not exist (any more). Retrying cannot help, and a
+        // live reconnect loop would hammer the server for ever (P1-13).
+        if matches!(http_status, 404 | 410) {
+            self.push_log(&format!("{reason} (HTTP {http_status}); not retrying"));
+            self.set_problem_telemetry(
+                "error",
+                "channelRefused",
+                &format!("Server says this channel does not exist (HTTP {http_status})"),
+            );
+            self.emit_telemetry();
+            return;
+        }
+
         // HTTP 401/403/429 provider connection check & busy-slot retry
         if matches!(http_status, 401 | 403 | 429) {
             if let Some(ref source_id) = target.source_id {
@@ -1728,7 +1753,7 @@ impl PlayerManager {
                             }
                             SlotRetryDecision::Exhausted => {
                                 mgr.push_log("Busy-slot retries exhausted");
-                                mgr.set_problem_telemetry("error", "busySlot", &reason_owned);
+                                mgr.set_problem_telemetry("error", busy_kind(provider_status), &reason_owned);
                                 mgr.emit_telemetry();
                             }
                             SlotRetryDecision::RetryAfterSec {
@@ -1755,7 +1780,7 @@ impl PlayerManager {
                                 ));
                                 mgr.set_problem_telemetry(
                                     tel_state,
-                                    "busySlot",
+                                    busy_kind(provider_status),
                                     &format!("{reason_owned} — retrying in {delay_sec}s"),
                                 );
                                 mgr.emit_telemetry();
