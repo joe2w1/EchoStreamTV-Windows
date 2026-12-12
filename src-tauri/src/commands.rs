@@ -207,6 +207,7 @@ pub async fn add_xtream_source(
     password: String,
     make_primary: bool,
 ) -> AppResult<SourceSummary> {
+    require_settings_access_async(&state).await?;
     add_xtream_source_inner(&state, name, server, username, password, make_primary).await
 }
 
@@ -427,6 +428,7 @@ pub async fn add_m3u_source(
     epg_url: String,
     make_primary: bool,
 ) -> AppResult<SourceSummary> {
+    require_settings_access_async(&state).await?;
     add_m3u_source_inner(&state, name, playlist_url, epg_url, make_primary).await
 }
 
@@ -559,6 +561,7 @@ pub async fn update_source(
     user_agent: String,
     referrer: String,
 ) -> AppResult<SourceSummary> {
+    require_settings_access_async(&state).await?;
     let db = Arc::clone(&state.db);
     run_blocking(move || {
         let mut src = db
@@ -582,18 +585,21 @@ pub async fn toggle_source_active(
     source_id: String,
     active: bool,
 ) -> AppResult<()> {
+    require_settings_access_async(&state).await?;
     let db = Arc::clone(&state.db);
     run_blocking(move || db.set_source_active(&source_id, active)).await
 }
 
 #[tauri::command]
 pub async fn set_source_primary(state: State<'_, AppState>, source_id: String) -> AppResult<()> {
+    require_settings_access_async(&state).await?;
     let db = Arc::clone(&state.db);
     run_blocking(move || db.set_source_primary(&source_id)).await
 }
 
 #[tauri::command]
 pub async fn delete_source(state: State<'_, AppState>, source_id: String) -> AppResult<()> {
+    require_settings_access_async(&state).await?;
     state.invalidate_credentials(&source_id);
     let db = Arc::clone(&state.db);
     run_blocking(move || {
@@ -1136,6 +1142,7 @@ pub async fn set_group_hidden(
     group_id: String,
     hidden: bool,
 ) -> AppResult<()> {
+    require_settings_access_async(&state).await?;
     let db = Arc::clone(&state.db);
     run_blocking(move || {
         db.set_group_hidden(&group_id, hidden)?;
@@ -2831,11 +2838,18 @@ pub async fn get_settings_bundle(state: State<'_, AppState>) -> AppResult<Settin
     .await
 }
 
+/// `parental::require_settings_access` off the async runtime.
+async fn require_settings_access_async(state: &State<'_, AppState>) -> AppResult<()> {
+    let db = Arc::clone(&state.db);
+    run_blocking(move || parental::require_settings_access(&db)).await
+}
+
 #[tauri::command]
 pub async fn save_playback_settings(
     state: State<'_, AppState>,
     settings: PlaybackSettings,
 ) -> AppResult<()> {
+    require_settings_access_async(&state).await?;
     let db = Arc::clone(&state.db);
     let player = Arc::clone(&state.player);
     let cache = Arc::clone(&state.playback_settings);
@@ -2857,6 +2871,18 @@ pub async fn save_display_settings(
     run_blocking(move || {
         if parental::is_pin_set()? {
             let current = db.get_display_settings()?;
+            // The HUD's safe-zone toggle saves from outside the settings drawer; any other change
+            // is a settings change (P1-28).
+            let mut cur_v = serde_json::to_value(&current)?;
+            let mut new_v = serde_json::to_value(&settings)?;
+            for v in [&mut cur_v, &mut new_v] {
+                if let Some(o) = v.as_object_mut() {
+                    o.remove("safeZoneOverlay");
+                }
+            }
+            if cur_v != new_v {
+                parental::require_settings_access(&db)?;
+            }
             if (current.parental_lock_settings && !settings.parental_lock_settings)
                 || (current.parental_lock_vod && !settings.parental_lock_vod)
             {
@@ -2874,6 +2900,7 @@ pub async fn save_name_cleanup(
     state: State<'_, AppState>,
     config: NameCleanupConfig,
 ) -> AppResult<()> {
+    require_settings_access_async(&state).await?;
     let db = Arc::clone(&state.db);
     run_blocking(move || {
         db.set_setting("name_cleanup", &config)?;
@@ -2885,6 +2912,7 @@ pub async fn save_name_cleanup(
 
 #[tauri::command]
 pub async fn save_keybindings(state: State<'_, AppState>, keybindings: Value) -> AppResult<()> {
+    require_settings_access_async(&state).await?;
     let db = Arc::clone(&state.db);
     run_blocking(move || db.set_setting("keybindings", &keybindings)).await
 }
@@ -3011,6 +3039,7 @@ pub async fn set_vod_locked(
 
 #[tauri::command]
 pub async fn export_backup_v2_json(state: State<'_, AppState>) -> AppResult<String> {
+    require_settings_access_async(&state).await?;
     let db_list = Arc::clone(&state.db);
     let sources = run_blocking(move || db_list.list_sources()).await?;
     let mut creds = Vec::with_capacity(sources.len());
@@ -3032,6 +3061,7 @@ pub async fn import_backup_v2_json(
     state: State<'_, AppState>,
     json_text: String,
 ) -> AppResult<usize> {
+    require_settings_access_async(&state).await?;
     let db = Arc::clone(&state.db);
     let report = run_blocking(move || {
         backup::import_backup_v2(&db, &json_text, Utc::now().timestamp_millis())
@@ -3053,6 +3083,7 @@ pub async fn list_hidden_channels(state: State<'_, AppState>) -> AppResult<Vec<C
 
 #[tauri::command]
 pub async fn unhide_all_channels_and_groups(state: State<'_, AppState>) -> AppResult<usize> {
+    require_settings_access_async(&state).await?;
     let db = Arc::clone(&state.db);
     run_blocking(move || {
         let n = db.unhide_all_channels_and_groups()?;
@@ -3136,6 +3167,7 @@ pub async fn update_source_epg_url(
     source_id: String,
     epg_url: String,
 ) -> AppResult<SourceSummary> {
+    require_settings_access_async(&state).await?;
     let clean_url = validate_epg_url(&epg_url)?;
     let _ = state.get_credentials_async(&source_id).await?;
     let db = Arc::clone(&state.db);

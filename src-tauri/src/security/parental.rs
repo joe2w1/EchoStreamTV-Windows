@@ -108,6 +108,15 @@ pub fn require_vod_access(item_key: &str, is_locked: bool) -> AppResult<()> {
     Ok(())
 }
 
+/// The settings lock (P1-28): with "Lock settings" on and a PIN set, commands that change
+/// settings, sources or backups need the `settings` scope, whatever the UI did.
+pub fn require_settings_access(db: &crate::db::sqlite::Database) -> AppResult<()> {
+    if db.get_display_settings()?.parental_lock_settings && is_pin_set()? {
+        return require_scope_access("settings");
+    }
+    Ok(())
+}
+
 pub fn require_scope_access(scope: &str) -> AppResult<()> {
     if is_pin_set()? && !is_scope_unlocked(scope) {
         return Err(AppError::Security(
@@ -493,6 +502,36 @@ mod tests {
 
         clear_pin("654321", lock_at + LOCKOUT_SECONDS + 2).unwrap();
         assert!(!is_pin_set().unwrap());
+        reset_session_unlocks();
+    }
+
+    #[test]
+    fn settings_lock_requires_the_settings_scope() {
+        let _guard = VAULT_TEST_LOCK.lock();
+        let _ = vault::delete_secret(&pin_key_name());
+        reset_session_unlocks();
+        let db = crate::db::sqlite::Database::open_in_memory().unwrap();
+        let mut display = db.get_display_settings().unwrap();
+
+        // No PIN: open.
+        display.parental_lock_settings = true;
+        db.set_setting("display", &display).unwrap();
+        assert!(require_settings_access(&db).is_ok());
+
+        set_pin_confirmed("123456", "123456", None, 70_000).unwrap();
+        let err = require_settings_access(&db).unwrap_err();
+        assert!(err.to_string().contains("PIN_REQUIRED"), "{err}");
+        mark_unlocked(Some("settings"), None);
+        assert!(require_settings_access(&db).is_ok());
+        reset_session_unlocks();
+        assert!(require_settings_access(&db).is_err());
+
+        // Lock off: open even with a PIN.
+        display.parental_lock_settings = false;
+        db.set_setting("display", &display).unwrap();
+        assert!(require_settings_access(&db).is_ok());
+
+        let _ = vault::delete_secret(&pin_key_name());
         reset_session_unlocks();
     }
 
