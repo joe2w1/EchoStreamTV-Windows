@@ -34,12 +34,13 @@ if ((Test-Path $TargetDll) -and (-not $Force)) {
     $actualDllHash = (Get-FileHash -Path $TargetDll -Algorithm SHA256).Hash.ToUpperInvariant()
     if ($actualDllHash -eq $ExpectedDllSha256.ToUpperInvariant()) {
       Write-Output "libmpv-2.dll already exists at $TargetDll (SHA-256 verified: $actualDllHash)"
-    } else {
-      Write-Warning "libmpv-2.dll at $TargetDll has SHA-256 $actualDllHash (expected $($ExpectedDllSha256.ToUpperInvariant())). Run with -Force to re-fetch."
+      exit 0
     }
-  } else {
-    Write-Output "libmpv-2.dll already exists at $TargetDll"
+    # A DLL that is not the pinned build must never be bundled (P1-33): fail, don't warn.
+    [Console]::Error.WriteLine("ERROR: libmpv-2.dll at $TargetDll has SHA-256 $actualDllHash, expected $($ExpectedDllSha256.ToUpperInvariant()). Delete it or run with -Force to fetch and verify the pinned build.")
+    exit 1
   }
+  Write-Output "libmpv-2.dll already exists at $TargetDll (no SHA-256 given, not verified)"
   exit 0
 }
 

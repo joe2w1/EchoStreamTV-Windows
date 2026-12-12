@@ -620,6 +620,7 @@ mod tests {
             has_epg_url: false,
             channel_count: 0,
             vod_count: 0,
+            allow_insecure_tls: false,
         }
     }
 

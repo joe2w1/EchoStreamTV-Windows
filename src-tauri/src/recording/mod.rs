@@ -33,7 +33,13 @@ pub struct RecordingItem {
     pub bytes_written: u64,
     pub note: String,
     pub position_ms: i64,
+    /// Never sent over IPC (P1-23): an Xtream stream URL carries the account's password. Stored
+    /// encrypted in `recordings.stream_url_enc`.
+    #[serde(skip_serializing, default)]
     pub stream_url: String,
+    /// Whether a stream address is stored for this recording (what the UI may know).
+    #[serde(default)]
+    pub has_stream: bool,
     pub user_agent: String,
     pub referrer: String,
 }
@@ -157,12 +163,14 @@ impl DvrManager {
             let rec_id_progress = rec_id.clone();
             let mut last_db_sync = 0u64;
 
+            // The stored URL may carry playlist headers as a pipe suffix (P1-32).
+            let stream = crate::parsers::m3u::parse_pipe_headers(&item.stream_url);
             let res = record_stream_to_file(
                 rec_id.clone(),
-                item.stream_url.clone(),
+                stream.url,
                 item.user_agent.clone(),
                 item.referrer.clone(),
-                Vec::new(),
+                stream.extra_headers,
                 &file_path,
                 item.stop_utc_ms,
                 item.bytes_written,

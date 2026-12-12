@@ -214,21 +214,24 @@ export const api = {
   listWatchlist: () => invoke<VodWatchlistEntry[]>("list_watchlist"),
 
   startRelayPairing: () => invoke<PairingSessionInfo>("start_relay_pairing"),
-  pollRelayPairing: (baseUrl: string, pairingId: string, key: string) =>
-    invoke<PairingPollResponse>("poll_relay_pairing", { baseUrl, pairingId, key }),
+  pollRelayPairing: (handle: string) => invoke<PairingPollResponse>("poll_relay_pairing", { handle }),
+  cancelRelayPairing: (handle: string) => invoke<void>("cancel_relay_pairing", { handle }),
+  setSourceInsecureTls: (sourceId: string, allow: boolean) =>
+    invoke<void>("set_source_insecure_tls", { sourceId, allow }),
 
   startRemoteEditSession: () => invoke<EditSessionInfo>("start_remote_edit_session"),
-  pollRemoteEditChanges: (baseUrl: string, sessionId: string, key: string, tvToken: string, after: number) =>
-    invoke<ParsedEditBatch[]>("poll_remote_edit_changes", { baseUrl, sessionId, key, tvToken, after }),
-  ackRemoteEditChange: (baseUrl: string, sessionId: string, tvToken: string, n: number, outcome: string) =>
-    invoke<void>("ack_remote_edit_change", { baseUrl, sessionId, tvToken, n, outcome }),
-  endRemoteEditSession: (baseUrl: string, sessionId: string, tvToken: string) =>
-    invoke<void>("end_remote_edit_session", { baseUrl, sessionId, tvToken }),
-  uploadRemoteEditSnapshot: (baseUrl: string, sessionId: string, key: string, tvToken: string, rev: number) =>
-    invoke<void>("upload_remote_edit_snapshot", { baseUrl, sessionId, key, tvToken, rev }),
+  pollRemoteEditChanges: (handle: string, after: number) =>
+    invoke<ParsedEditBatch[]>("poll_remote_edit_changes", { handle, after }),
+  ackRemoteEditChange: (handle: string, n: number, outcome: string) =>
+    invoke<void>("ack_remote_edit_change", { handle, n, outcome }),
+  endRemoteEditSession: (handle: string) => invoke<void>("end_remote_edit_session", { handle }),
+  uploadRemoteEditSnapshot: (handle: string, rev: number) =>
+    invoke<void>("upload_remote_edit_snapshot", { handle, rev }),
   applyRemoteEditBatch: (ops: unknown[]) => invoke<number>("apply_remote_edit_batch", { ops }),
 
   getSettingsBundle: () => invoke<SettingsBundle>("get_settings_bundle"),
+  getVaultStatus: () => invoke<string | null>("get_vault_status"),
+  resetUnreadableVaultKey: () => invoke<void>("reset_unreadable_vault_key"),
   savePlaybackSettings: (settings: PlaybackSettings) =>
     invoke<void>("save_playback_settings", { settings }),
   saveDisplaySettings: (settings: DisplaySettings) =>
@@ -257,8 +260,9 @@ export const api = {
   exportBackupV2Json: () => invoke<string>("export_backup_v2_json"),
   importBackupV2Json: (jsonText: string) =>
     invoke<number>("import_backup_v2_json", { jsonText }),
-  writeExportFile: (path: string, contents: string) =>
-    invoke<void>("write_export_file", { path, contents }),
+  /** Opens the native save dialog in Rust and writes there; false if the user cancelled. */
+  exportFile: (kind: "diagnostics" | "backup", suggestedName: string, contents: string) =>
+    invoke<boolean>("export_file", { kind, suggestedName, contents }),
 
   onTelemetry: (cb: (t: PlayerTelemetry) => void): Promise<UnlistenFn> =>
     listen<PlayerTelemetry>("player-telemetry", (ev) => cb(ev.payload)),

@@ -1,4 +1,3 @@
-import { save } from "@tauri-apps/plugin-dialog";
 import logoHorizontal from "../assets/logo-horizontal.png";
 import { api } from "../api/tauri";
 import { defaultKeybindings, formatKeyCode, SHORTCUT_DEFS } from "../state/shortcuts";
@@ -116,14 +115,9 @@ export function createSettingsDrawer(): HTMLElement {
   };
 
   const exportDiagnostics = async () => {
-    const path = await save({
-      defaultPath: "echostream-diagnostics.txt",
-      filters: [{ name: "Text", extensions: ["txt", "log"] }],
-    });
-    if (!path) return;
     try {
       const text = await buildDiagnosticsText();
-      await api.writeExportFile(path, text);
+      if (!(await api.exportFile("diagnostics", "echostream-diagnostics.txt", text))) return;
       showToast("Diagnostics exported", "ok");
     } catch (err) {
       showToast(`Export failed: ${err}`, "error");
@@ -988,14 +982,9 @@ export function createSettingsDrawer(): HTMLElement {
 
     const expBtn = el("button", "btn-glass", "Export Backup v2");
     expBtn.onclick = async () => {
-      const path = await save({
-        defaultPath: "echostream-backup-v2.json",
-        filters: [{ name: "JSON", extensions: ["json"] }],
-      });
-      if (!path) return;
       try {
         const json = await api.exportBackupV2Json();
-        await api.writeExportFile(path, json);
+        if (!(await api.exportFile("backup", "echostream-backup-v2.json", json))) return;
         showToast("Backup v2 exported (no passwords included)", "ok");
       } catch (err) {
         showToast(`Export failed: ${err}`, "error");

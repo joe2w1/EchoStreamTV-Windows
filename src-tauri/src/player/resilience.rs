@@ -48,6 +48,9 @@ pub fn problem_hint_long(kind: &str) -> &'static str {
         "busySlot" => "Your provider still counts the previous stream: wait a moment, then try again",
         "networkOffline" => "Check the internet connection, then try again",
         "streamDropped" => "The stream stopped: try again, or try another channel",
+        "certUntrusted" => {
+            "The connection to this provider can't be verified. Use Trust anyway only for a provider you trust"
+        }
         _ => "",
     }
 }
@@ -64,6 +67,7 @@ pub const PROBLEM_KINDS: &[&str] = &[
     "busySlot",
     "networkOffline",
     "streamDropped",
+    "certUntrusted",
 ];
 
 /// Short actionable hint for one-line HUD banners from `specs/problem_hints.json`.
@@ -79,6 +83,7 @@ pub fn problem_hint_short(kind: &str) -> &'static str {
         "busySlot" => "previous stream still closing",
         "networkOffline" => "check the internet connection",
         "streamDropped" => "try again or another channel",
+        "certUntrusted" => "certificate not trusted",
         _ => "",
     }
 }
@@ -376,6 +381,18 @@ pub fn decide_busy_slot_retry(
 }
 
 /// Extracts an HTTP 3-digit status code (100..=599) from an mpv/ffmpeg log line.
+/// A certificate verification failure in an mpv/curl/ffmpeg log line (P1-31).
+pub fn is_tls_cert_error(text: &str) -> bool {
+    let l = text.to_ascii_lowercase();
+    l.contains("tls certificate verification failed")
+        || l.contains("ssl peer certificate or ssh remote key was not ok")
+        || l.contains("certificate verify failed")
+        || l.contains("sec_e_untrusted_root")
+        || l.contains("unable to get local issuer certificate")
+        || l.contains("self-signed certificate")
+        || l.contains("self signed certificate")
+}
+
 pub fn parse_http_status_from_mpv_log(text: &str) -> Option<u16> {
     let lower = text.to_ascii_lowercase();
     for marker in [
@@ -443,6 +460,19 @@ pub fn resolve_auto_format_url(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn certificate_failures_are_recognised() {
+        // Lines from the bundled libmpv's curl backend against a self-signed server.
+        assert!(is_tls_cert_error("error: SSL peer certificate or SSH remote key was not OK"));
+        assert!(is_tls_cert_error("TLS certificate verification failed."));
+        // ffmpeg/OpenSSL and Schannel wordings.
+        assert!(is_tls_cert_error("error:0A000086:SSL routines::certificate verify failed"));
+        assert!(is_tls_cert_error("schannel: SEC_E_UNTRUSTED_ROOT (0x80090325)"));
+        for benign in ["HTTP error 404 Not Found", "Opening done: https://example.com/a.ts", "tls: handshake ok", ""] {
+            assert!(!is_tls_cert_error(benign), "{benign}");
+        }
+    }
 
     #[test]
     fn every_problem_kind_the_player_reports_has_hints() {

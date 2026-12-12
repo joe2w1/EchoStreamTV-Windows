@@ -6,7 +6,7 @@ use chrono::Utc;
 use reqwest::Client;
 use serde::Serialize;
 use serde_json::Value;
-use tauri::State;
+use tauri::{Manager, State};
 use url::Url;
 use uuid::Uuid;
 
@@ -26,6 +26,7 @@ use crate::recording::{live_share::LiveShare, DvrManager, RecordingItem};
 use crate::relay::{
     pairing::{self, PairingPollResponse, PairingSessionInfo},
     remote_edit::{self, EditSessionInfo, ParsedEditBatch},
+    RelaySession, RelaySessions,
 };
 use crate::security::{
     parental::{self, ParentalStatus, PinVerifyResult},
@@ -47,6 +48,7 @@ pub struct AppState {
     pub installer_setup_mode: bool,
     pub playback_settings: Arc<RwLock<PlaybackSettings>>,
     pub creds_cache: Arc<RwLock<HashMap<String, ZeroizingSourceCredentials>>>,
+    pub relay_sessions: Arc<RelaySessions>,
 }
 
 type CredentialsCache = RwLock<HashMap<String, ZeroizingSourceCredentials>>;
@@ -207,6 +209,7 @@ pub async fn add_xtream_source(
     password: String,
     make_primary: bool,
 ) -> AppResult<SourceSummary> {
+    require_settings_access_async(&state).await?;
     add_xtream_source_inner(&state, name, server, username, password, make_primary).await
 }
 
@@ -400,6 +403,7 @@ async fn add_xtream_source_with_epg(
             has_epg_url: true,
             channel_count: 0,
             vod_count: 0,
+            allow_insecure_tls: false,
         };
         db.upsert_source(&summary)?;
         Ok(summary)
@@ -427,6 +431,7 @@ pub async fn add_m3u_source(
     epg_url: String,
     make_primary: bool,
 ) -> AppResult<SourceSummary> {
+    require_settings_access_async(&state).await?;
     add_m3u_source_inner(&state, name, playlist_url, epg_url, make_primary).await
 }
 
@@ -531,6 +536,7 @@ async fn add_m3u_source_inner(
             has_epg_url: !epg.is_empty(),
             channel_count: 0,
             vod_count: 0,
+            allow_insecure_tls: false,
         };
         db.upsert_source(&summary)?;
         Ok(summary)
@@ -559,6 +565,7 @@ pub async fn update_source(
     user_agent: String,
     referrer: String,
 ) -> AppResult<SourceSummary> {
+    require_settings_access_async(&state).await?;
     let db = Arc::clone(&state.db);
     run_blocking(move || {
         let mut src = db
@@ -582,18 +589,40 @@ pub async fn toggle_source_active(
     source_id: String,
     active: bool,
 ) -> AppResult<()> {
+    require_settings_access_async(&state).await?;
     let db = Arc::clone(&state.db);
     run_blocking(move || db.set_source_active(&source_id, active)).await
 }
 
 #[tauri::command]
 pub async fn set_source_primary(state: State<'_, AppState>, source_id: String) -> AppResult<()> {
+    require_settings_access_async(&state).await?;
     let db = Arc::clone(&state.db);
     run_blocking(move || db.set_source_primary(&source_id)).await
 }
 
+/// "Trust anyway" for a provider whose stream certificate is not trusted, or undo it (P1-31).
+/// A settings change, so it needs the settings unlock when the settings lock is on.
+#[tauri::command]
+pub async fn set_source_insecure_tls(
+    state: State<'_, AppState>,
+    source_id: String,
+    allow: bool,
+) -> AppResult<()> {
+    require_settings_access_async(&state).await?;
+    let db = Arc::clone(&state.db);
+    run_blocking(move || {
+        if !db.set_source_insecure_tls(&source_id, allow)? {
+            return Err(AppError::Invalid("Source missing".into()));
+        }
+        Ok(())
+    })
+    .await
+}
+
 #[tauri::command]
 pub async fn delete_source(state: State<'_, AppState>, source_id: String) -> AppResult<()> {
+    require_settings_access_async(&state).await?;
     state.invalidate_credentials(&source_id);
     let db = Arc::clone(&state.db);
     run_blocking(move || {
@@ -995,7 +1024,7 @@ async fn refresh_source_catalog_inner(
                         group_title: ch.group.clone(),
                         provider_name: ch.name.clone(),
                         stream_id: ch.stream_id.clone(),
-                        raw_m3u_url: Some(ch.url.clone()),
+                        raw_m3u_url: Some(m3u::with_header_suffix(&ch.url, &ch.header_suffix)),
                         logo_url: ch.logo.clone(),
                         tvg_id: ch.tvg_id.clone(),
                         tvg_name: ch.tvg_name.clone(),
@@ -1136,6 +1165,7 @@ pub async fn set_group_hidden(
     group_id: String,
     hidden: bool,
 ) -> AppResult<()> {
+    require_settings_access_async(&state).await?;
     let db = Arc::clone(&state.db);
     run_blocking(move || {
         db.set_group_hidden(&group_id, hidden)?;
@@ -1366,6 +1396,7 @@ struct ResolvedStream {
     user_agent: String,
     referrer: String,
     extra_headers: Vec<(String, String)>,
+    allow_insecure_tls: bool,
 }
 
 fn merge_headers(
@@ -1433,6 +1464,7 @@ fn resolve_channel_stream(
                         user_agent,
                         referrer,
                         extra_headers: parsed.extra_headers,
+                        allow_insecure_tls: src.allow_insecure_tls,
                     });
                 }
             }
@@ -1462,6 +1494,7 @@ fn resolve_channel_stream(
                 user_agent,
                 referrer,
                 extra_headers: Vec::new(),
+                allow_insecure_tls: src.allow_insecure_tls,
             })
         }
         SourceCredentials::M3u(mc) => {
@@ -1485,6 +1518,7 @@ fn resolve_channel_stream(
                     user_agent,
                     referrer,
                     extra_headers: parsed.extra_headers,
+                    allow_insecure_tls: src.allow_insecure_tls,
                 })
             } else if let Some(xc) = xtream::parse_xtream_from_url(&mc.playlist_url) {
                 let ts_url = xtream::build_live_stream_url(&xc, &channel.stream_id, "ts");
@@ -1513,6 +1547,7 @@ fn resolve_channel_stream(
                     user_agent,
                     referrer,
                     extra_headers: Vec::new(),
+                    allow_insecure_tls: src.allow_insecure_tls,
                 })
             } else {
                 Err(AppError::Invalid("Stream URL unavailable".into()))
@@ -1577,6 +1612,7 @@ pub async fn play_channel(state: State<'_, AppState>, channel_id: String) -> App
             start_position_sec: None,
             catchup: None,
             is_recording_channel,
+            allow_insecure_tls: resolved.allow_insecure_tls,
         })
     })
     .await;
@@ -1621,6 +1657,9 @@ pub async fn play_catchup(
         let start_sec = (start_utc_ms - shift_ms) / 1000;
         let stop_sec = (stop_utc_ms - shift_ms) / 1000;
         let now_sec = Utc::now().timestamp();
+        // The live stream's playlist headers, for a catch-up URL on the same origin (P1-32).
+        let mut live_url_for_headers = String::new();
+        let mut live_headers: Vec<(String, String)> = Vec::new();
 
         let (url, cu_ctx) = match creds {
             SourceCredentials::Xtream(xc) => {
@@ -1655,6 +1694,8 @@ pub async fn play_catchup(
                 let raw_live = db.get_channel_raw_m3u_url(&ch.id)?.unwrap_or_default();
                 let parsed_live = m3u::parse_pipe_headers(&raw_live);
                 let live = parsed_live.url;
+                live_url_for_headers = live.clone();
+                live_headers = parsed_live.extra_headers;
                 let cu_type = if ch.catchup_type.trim().is_empty()
                     && catchup::parse_xtream_live_url(&live).is_some()
                 {
@@ -1711,6 +1752,7 @@ pub async fn play_catchup(
             channel_ref: Some(ch.channel_ref),
             source_id: Some(ch.source_id),
             title: format!("{} · {}", ch.display_name, program_title),
+            extra_headers: m3u::pinned_headers(&live_url_for_headers, live_headers, &parsed.url, parsed.extra_headers),
             url: parsed.url,
             fallback_hls_url: None,
             fallback_ts_url: None,
@@ -1718,12 +1760,12 @@ pub async fn play_catchup(
             hls_audio_fallback: false,
             user_agent,
             referrer,
-            extra_headers: parsed.extra_headers,
             is_single_connection_source: src.max_connections == Some(1),
             is_live: false,
             start_position_sec: None,
             catchup: Some(cu_ctx),
             is_recording_channel: false,
+            allow_insecure_tls: src.allow_insecure_tls,
         })
     })
     .await;
@@ -1815,6 +1857,7 @@ pub async fn play_vod_movie(
             start_position_sec: resume_sec,
             catchup: None,
             is_recording_channel: false,
+            allow_insecure_tls: src.allow_insecure_tls,
         })
     })
     .await;
@@ -1854,11 +1897,24 @@ pub async fn play_vod_episode(
         if db.is_vod_locked(&ep_key)? {
             parental::require_vod_access(&ep_key, true)?;
         }
-        if let Some(ref sid) = series_id {
+        // The owning series is looked up here, not taken from the caller (P1-27): leaving out
+        // series_id used to skip the series lock. The argument only adds a candidate.
+        let found = db.episode_series_candidates(&source_id, &episode_id)?;
+        let mut candidates = found.clone();
+        if let Some(sid) = series_id.as_deref().filter(|s| !s.is_empty()) {
+            if !candidates.iter().any(|c| c == sid) {
+                candidates.push(sid.to_string());
+            }
+        }
+        for sid in &candidates {
             let ser_key = format!("series:{source_id}:{sid}");
             if db.is_vod_locked(&ser_key)? {
                 parental::require_vod_access(&ser_key, true)?;
             }
+        }
+        // Owner unknown and something on this source is locked: fail closed.
+        if found.is_empty() && db.source_has_locked_series(&source_id)? {
+            parental::require_scope_access("vod")?;
         }
         let src = db
             .get_source_by_id(&source_id)?
@@ -1914,6 +1970,7 @@ pub async fn play_vod_episode(
             start_position_sec: resume_sec,
             catchup: None,
             is_recording_channel: false,
+            allow_insecure_tls: src.allow_insecure_tls,
         })
     })
     .await;
@@ -1982,7 +2039,9 @@ pub async fn schedule_recording(
             bytes_written: 0,
             note: String::new(),
             position_ms: 0,
-            stream_url: resolved.url,
+            has_stream: !resolved.url.is_empty(),
+            // Playlist headers ride along as a pipe suffix in the encrypted URL (P1-32).
+            stream_url: m3u::with_header_suffix(&resolved.url, &m3u::header_suffix(&resolved.extra_headers)),
             user_agent: resolved.user_agent,
             referrer: resolved.referrer,
         };
@@ -2052,6 +2111,7 @@ pub async fn play_recording(state: State<'_, AppState>, id: String) -> AppResult
             start_position_sec: pos_sec,
             catchup: None,
             is_recording_channel: is_live_rec,
+            allow_insecure_tls: false,
         })
     })
     .await
@@ -2171,6 +2231,7 @@ pub async fn set_multiview_tile(
             resolved.user_agent,
             resolved.referrer,
             resolved.extra_headers,
+            resolved.allow_insecure_tls,
             locked_blocked,
         )
     })
@@ -2509,17 +2570,37 @@ pub async fn list_watchlist(state: State<'_, AppState>) -> AppResult<Vec<VodWatc
 
 #[tauri::command]
 pub async fn start_relay_pairing(state: State<'_, AppState>) -> AppResult<PairingSessionInfo> {
-    pairing::start_pairing(&state.http).await
+    let (mut info, secrets) = pairing::start_pairing(&state.http).await?;
+    info.handle = state.relay_sessions.insert(secrets);
+    Ok(info)
 }
 
 #[tauri::command]
 pub async fn poll_relay_pairing(
     state: State<'_, AppState>,
-    base_url: String,
-    pairing_id: String,
-    key: String,
+    handle: String,
 ) -> AppResult<PairingPollResponse> {
-    pairing::poll_pairing(&state.http, &base_url, &pairing_id, &key).await
+    let RelaySession::Pairing { base_url, pairing_id, key } = state.relay_sessions.get(&handle)? else {
+        return Err(AppError::Relay("Relay session not found or expired".into()));
+    };
+    let res = pairing::poll_pairing(&state.http, &base_url, &pairing_id, &key).await?;
+    if res.status != "waiting" {
+        state.relay_sessions.remove(&handle);
+    }
+    Ok(res)
+}
+
+#[tauri::command]
+pub async fn cancel_relay_pairing(state: State<'_, AppState>, handle: String) -> AppResult<()> {
+    state.relay_sessions.remove(&handle);
+    Ok(())
+}
+
+fn edit_session(state: &AppState, handle: &str) -> AppResult<(String, String, String, String)> {
+    match state.relay_sessions.get(handle)? {
+        RelaySession::Edit { base_url, session_id, key, tv_token } => Ok((base_url, session_id, key, tv_token)),
+        RelaySession::Pairing { .. } => Err(AppError::Relay("Relay session not found or expired".into())),
+    }
 }
 
 async fn gather_custom_epg_sources(state: &AppState) -> AppResult<HashSet<String>> {
@@ -2543,18 +2624,18 @@ pub async fn start_remote_edit_session(state: State<'_, AppState>) -> AppResult<
     let custom_epg_sources = gather_custom_epg_sources(&state).await?;
     let db = Arc::clone(&state.db);
     let snap_val = run_blocking(move || remote_edit::build_edit_snapshot(&db, &custom_epg_sources)).await?;
-    remote_edit::start_edit_session(&state.http, &snap_val).await
+    let (mut info, secrets) = remote_edit::start_edit_session(&state.http, &snap_val).await?;
+    info.handle = state.relay_sessions.insert(secrets);
+    Ok(info)
 }
 
 #[tauri::command]
 pub async fn upload_remote_edit_snapshot(
     state: State<'_, AppState>,
-    base_url: String,
-    session_id: String,
-    key: String,
-    tv_token: String,
+    handle: String,
     rev: u32,
 ) -> AppResult<()> {
+    let (base_url, session_id, key, tv_token) = edit_session(&state, &handle)?;
     let custom_epg_sources = gather_custom_epg_sources(&state).await?;
     let db = Arc::clone(&state.db);
     let snap_val = run_blocking(move || remote_edit::build_edit_snapshot(&db, &custom_epg_sources)).await?;
@@ -2564,34 +2645,28 @@ pub async fn upload_remote_edit_snapshot(
 #[tauri::command]
 pub async fn poll_remote_edit_changes(
     state: State<'_, AppState>,
-    base_url: String,
-    session_id: String,
-    key: String,
-    tv_token: String,
+    handle: String,
     after: u32,
 ) -> AppResult<Vec<ParsedEditBatch>> {
+    let (base_url, session_id, key, tv_token) = edit_session(&state, &handle)?;
     remote_edit::poll_edit_changes(&state.http, &base_url, &session_id, &key, &tv_token, after).await
 }
 
 #[tauri::command]
 pub async fn ack_remote_edit_change(
     state: State<'_, AppState>,
-    base_url: String,
-    session_id: String,
-    tv_token: String,
+    handle: String,
     n: u32,
     outcome: String,
 ) -> AppResult<()> {
+    let (base_url, session_id, _key, tv_token) = edit_session(&state, &handle)?;
     remote_edit::ack_edit_change(&state.http, &base_url, &session_id, &tv_token, n, &outcome).await
 }
 
 #[tauri::command]
-pub async fn end_remote_edit_session(
-    state: State<'_, AppState>,
-    base_url: String,
-    session_id: String,
-    tv_token: String,
-) -> AppResult<()> {
+pub async fn end_remote_edit_session(state: State<'_, AppState>, handle: String) -> AppResult<()> {
+    let (base_url, session_id, _key, tv_token) = edit_session(&state, &handle)?;
+    state.relay_sessions.remove(&handle);
     remote_edit::end_edit_session(&state.http, &base_url, &session_id, &tv_token).await
 }
 
@@ -2600,9 +2675,21 @@ pub async fn apply_remote_edit_batch(
     state: State<'_, AppState>,
     ops: Vec<Value>,
 ) -> AppResult<usize> {
-    let parsed = remote_edit::parse_change_list(0, &serde_json::json!({ "base": 0, "ops": &ops }));
+    use remote_edit::ValidOp;
+    // Only operations that parse into a ValidOp are applied (P1-25); the PIN requirement is
+    // decided from the same list, so nothing unvalidated can slip past it.
+    let mut typed = Vec::with_capacity(ops.len());
+    for op in &ops {
+        match remote_edit::parse_op(op) {
+            Ok(v) => typed.push(v),
+            Err(reason) => {
+                let kind = op.get("op").and_then(|v| v.as_str()).unwrap_or("?");
+                state.player.push_log(&format!("Remote edit: rejected a '{kind}' change ({reason})"));
+            }
+        }
+    }
+    let needs_pin = typed.iter().any(ValidOp::needs_pin);
     let db_pin = Arc::clone(&state.db);
-    let needs_pin = parsed.needs_pin;
     run_blocking(move || {
         let display = db_pin.get_display_settings()?;
         if (needs_pin || display.parental_lock_settings) && parental::is_pin_set()? {
@@ -2614,139 +2701,73 @@ pub async fn apply_remote_edit_batch(
     .await?;
 
     let mut applied = 0usize;
-    for op in ops {
-        let kind = op.get("op").and_then(|v| v.as_str()).unwrap_or("");
-        if kind == "addSource" {
-            let st = op.get("type").and_then(|v| v.as_str()).unwrap_or("");
-            let name = op.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
-            if st == "M3U" {
-                let url = op.get("url").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    for op in typed {
+        match op {
+            ValidOp::AddM3uSource { name, url } => {
                 let _ = add_m3u_source_inner(&state, name, url, String::new(), false).await;
                 applied += 1;
-            } else if st == "XTREAM" {
-                let srv = op.get("server").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                let usr = op.get("username").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                let pwd = op.get("password").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                let _ = add_xtream_source_inner(&state, name, srv, usr, pwd, false).await;
-                applied += 1;
+                continue;
             }
-            continue;
+            ValidOp::AddXtreamSource { name, server, username, password } => {
+                let _ = add_xtream_source_inner(&state, name, server, username, password, false).await;
+                applied += 1;
+                continue;
+            }
+            _ => {}
         }
 
         let db = Arc::clone(&state.db);
         let creds_cache = Arc::clone(&state.creds_cache);
-        let op_clone = op.clone();
+        let edit = |channel_ref: String| ChannelEditInput {
+            channel_ref,
+            is_favorite: None,
+            favorite_order: None,
+            is_hidden: None,
+            custom_name: None,
+            group_order: None,
+            is_locked: None,
+        };
         let did_apply = run_blocking(move || {
-            let kind = op_clone.get("op").and_then(|v| v.as_str()).unwrap_or("");
-            match kind {
-                "rename" => {
-                    let ch_ref = op_clone.get("ref").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                    let name = op_clone.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                    db.upsert_channel_edit(&ChannelEditInput {
-                        channel_ref: ch_ref,
-                        is_favorite: None,
-                        favorite_order: None,
-                        is_hidden: None,
-                        custom_name: Some(name),
-                        group_order: None,
-                        is_locked: None,
-                    })?;
+            let matches_key = |s: &SourceSummary, key: &str| {
+                make_source_key(&s.source_type, &s.display_host) == key || s.id == key
+            };
+            match op {
+                ValidOp::Rename { channel_ref, name } => {
+                    db.upsert_channel_edit(&ChannelEditInput { custom_name: Some(name), ..edit(channel_ref) })?;
                     Ok(true)
                 }
-                "favourite" => {
-                    let ch_ref = op_clone.get("ref").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                    let on = op_clone.get("on").and_then(|v| v.as_bool()).unwrap_or(false);
-                    db.upsert_channel_edit(&ChannelEditInput {
-                        channel_ref: ch_ref,
-                        is_favorite: Some(on),
-                        favorite_order: None,
-                        is_hidden: None,
-                        custom_name: None,
-                        group_order: None,
-                        is_locked: None,
-                    })?;
+                ValidOp::Favourite { channel_ref, on } => {
+                    db.upsert_channel_edit(&ChannelEditInput { is_favorite: Some(on), ..edit(channel_ref) })?;
                     Ok(true)
                 }
-                "favouriteOrder" => {
-                    let refs: Vec<String> = op_clone
-                        .get("refs")
-                        .and_then(|v| v.as_array())
-                        .map(|arr| {
-                            arr.iter()
-                                .filter_map(|x| x.as_str().map(String::from))
-                                .collect()
-                        })
-                        .unwrap_or_default();
+                ValidOp::FavouriteOrder { refs } => {
                     db.bulk_update_channel_orders("favorite", &refs)?;
                     Ok(true)
                 }
-                "move" => {
-                    let ch_ref = op_clone.get("ref").and_then(|v| v.as_str()).unwrap_or("");
-                    let to = op_clone.get("to").and_then(|v| v.as_str()).unwrap_or("");
-                    db.move_channel_in_group(ch_ref, to)
-                }
-                "hide" => {
-                    let ch_ref = op_clone.get("ref").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                    let on = op_clone.get("on").and_then(|v| v.as_bool()).unwrap_or(false);
-                    db.upsert_channel_edit(&ChannelEditInput {
-                        channel_ref: ch_ref,
-                        is_favorite: None,
-                        favorite_order: None,
-                        is_hidden: Some(on),
-                        custom_name: None,
-                        group_order: None,
-                        is_locked: None,
-                    })?;
+                ValidOp::Move { channel_ref, to } => db.move_channel_in_group(&channel_ref, &to),
+                ValidOp::Hide { channel_ref, on } => {
+                    db.upsert_channel_edit(&ChannelEditInput { is_hidden: Some(on), ..edit(channel_ref) })?;
                     Ok(true)
                 }
-                "lock" => {
-                    let ch_ref = op_clone.get("ref").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                    let on = op_clone.get("on").and_then(|v| v.as_bool()).unwrap_or(false);
-                    db.upsert_channel_edit(&ChannelEditInput {
-                        channel_ref: ch_ref,
-                        is_favorite: None,
-                        favorite_order: None,
-                        is_hidden: None,
-                        custom_name: None,
-                        group_order: None,
-                        is_locked: Some(on),
-                    })?;
+                ValidOp::Lock { channel_ref, on } => {
+                    db.upsert_channel_edit(&ChannelEditInput { is_locked: Some(on), ..edit(channel_ref) })?;
                     Ok(true)
                 }
-                "nameCleanup" => {
-                    let cp = op_clone.get("countryPrefixes").and_then(|v| v.as_bool()).unwrap_or(false);
-                    let prefixes: Vec<String> = op_clone
-                        .get("prefixes")
-                        .and_then(|v| v.as_array())
-                        .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
-                        .unwrap_or_default();
-                    db.set_setting(
-                        "name_cleanup",
-                        &NameCleanupConfig {
-                            country_prefixes: cp,
-                            prefixes,
-                        },
-                    )?;
+                ValidOp::NameCleanup { country_prefixes, prefixes } => {
+                    db.set_setting("name_cleanup", &NameCleanupConfig { country_prefixes, prefixes })?;
                     db.rebuild_channels_fts()?;
                     Ok(true)
                 }
-                "groups" => {
-                    let src_key = op_clone.get("source").and_then(|v| v.as_str()).unwrap_or("");
-                    let shown = op_clone.get("shown").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+                ValidOp::Groups { source, shown } => {
                     for s in db.list_sources()? {
-                        if make_source_key(&s.source_type, &s.display_host) == src_key || s.id == src_key {
+                        if matches_key(&s, &source) {
                             let groups = db.list_groups(Some(&s.id))?;
                             let updates: Vec<(String, bool)> = groups
                                 .into_iter()
                                 .map(|g| {
-                                    let is_shown = shown.iter().any(|sh| {
-                                        let sh_id = sh.get("id").and_then(|v| v.as_str()).unwrap_or("");
-                                        let sh_name = sh.get("name").and_then(|v| v.as_str()).unwrap_or("");
-                                        if !sh_id.is_empty() && !g.raw_id.is_empty() {
-                                            sh_id == g.raw_id
-                                        } else {
-                                            sh_name.eq_ignore_ascii_case(&g.name)
-                                        }
+                                    let is_shown = shown.iter().any(|(sh_id, sh_name)| match sh_id {
+                                        Some(id) if !id.is_empty() && !g.raw_id.is_empty() => *id == g.raw_id,
+                                        _ => sh_name.eq_ignore_ascii_case(&g.name),
                                     });
                                     (g.id, !is_shown)
                                 })
@@ -2756,12 +2777,10 @@ pub async fn apply_remote_edit_batch(
                     }
                     Ok(true)
                 }
-                "sourceOn" => {
-                    let key = op_clone.get("key").and_then(|v| v.as_str()).unwrap_or("");
-                    let on = op_clone.get("on").and_then(|v| v.as_bool()).unwrap_or(true);
+                ValidOp::SourceOn { key, on } => {
                     let mut changed = false;
                     for s in db.list_sources()? {
-                        if make_source_key(&s.source_type, &s.display_host) == key || s.id == key {
+                        if matches_key(&s, &key) {
                             match db.set_source_active(&s.id, on) {
                                 Ok(()) => changed = true,
                                 Err(AppError::Invalid(ref msg)) if msg.contains("last active source") => {}
@@ -2771,15 +2790,14 @@ pub async fn apply_remote_edit_batch(
                     }
                     Ok(changed)
                 }
-                "removeSource" => {
-                    let key = op_clone.get("key").and_then(|v| v.as_str()).unwrap_or("");
+                ValidOp::RemoveSource { key } => {
                     let sources = db.list_sources()?;
                     if sources.len() <= 1 {
                         return Ok(false);
                     }
                     let mut removed = false;
                     for s in sources {
-                        if make_source_key(&s.source_type, &s.display_host) == key || s.id == key {
+                        if matches_key(&s, &key) {
                             db.delete_source(&s.id)?;
                             let _ = vault::delete_source_credentials(&s.id);
                             creds_cache.write().remove(&s.id);
@@ -2789,51 +2807,34 @@ pub async fn apply_remote_edit_batch(
                     }
                     Ok(removed)
                 }
-                "guideAddress" => {
-                    let key = op_clone.get("key").and_then(|v| v.as_str()).unwrap_or("");
-                    let url_raw = op_clone.get("url").and_then(|v| v.as_str()).unwrap_or("");
-                    let clean_url = validate_epg_url(url_raw)?;
+                ValidOp::GuideAddress { key, url } => {
+                    let clean_url = validate_epg_url(&url)?;
                     let mut updated = false;
                     for s in db.list_sources()? {
-                        if make_source_key(&s.source_type, &s.display_host) == key || s.id == key {
+                        if matches_key(&s, &key) {
                             update_source_epg_url_blocking(&db, &creds_cache, &s.id, clean_url.clone())?;
                             updated = true;
                         }
                     }
                     Ok(updated)
                 }
-                "guideTime" => {
-                    let key = op_clone.get("key").and_then(|v| v.as_str()).unwrap_or("");
-                    let mins = op_clone
-                        .get("minutes")
-                        .and_then(|v| v.as_i64())
-                        .unwrap_or(0)
-                        .clamp(-1440, 1440) as i32;
+                ValidOp::GuideTime { key, minutes } => {
                     let mut updated = false;
                     for mut s in db.list_sources()? {
-                        if make_source_key(&s.source_type, &s.display_host) == key || s.id == key {
-                            s.epg_offset_minutes = mins;
+                        if matches_key(&s, &key) {
+                            s.epg_offset_minutes = minutes;
                             db.upsert_source(&s)?;
                             updated = true;
                         }
                     }
                     Ok(updated)
                 }
-                "headers" => {
-                    let key = op_clone.get("key").and_then(|v| v.as_str()).unwrap_or("");
-                    let ua = op_clone
-                        .get("userAgent")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .trim()
-                        .to_string();
-                    let rf_opt = op_clone
-                        .get("referrer")
-                        .and_then(|v| v.as_str())
-                        .map(|s| s.trim().to_string());
+                ValidOp::Headers { key, user_agent, referrer } => {
+                    let ua = user_agent.trim().to_string();
+                    let rf_opt = referrer.map(|s| s.trim().to_string());
                     let mut updated = false;
                     for mut s in db.list_sources()? {
-                        if make_source_key(&s.source_type, &s.display_host) == key || s.id == key {
+                        if matches_key(&s, &key) {
                             s.user_agent = ua.clone();
                             if let Some(ref rf) = rf_opt {
                                 s.referrer = rf.clone();
@@ -2844,7 +2845,7 @@ pub async fn apply_remote_edit_batch(
                     }
                     Ok(updated)
                 }
-                _ => Ok(false),
+                ValidOp::AddM3uSource { .. } | ValidOp::AddXtreamSource { .. } => Ok(false),
             }
         })
         .await?;
@@ -2853,6 +2854,20 @@ pub async fn apply_remote_edit_batch(
         }
     }
     Ok(applied)
+}
+
+/// `None` when saved stream addresses can be decrypted, otherwise the reason (P1-22).
+#[tauri::command]
+pub async fn get_vault_status() -> AppResult<Option<String>> {
+    run_blocking(|| Ok(crate::security::vault::db_key_status().err())).await
+}
+
+/// Replaces an unreadable database key after the user confirmed it; refuses while the key is
+/// readable. The caller refreshes every source afterwards so the stream addresses are encrypted
+/// again with the new key.
+#[tauri::command]
+pub async fn reset_unreadable_vault_key() -> AppResult<()> {
+    run_blocking(crate::security::vault::reset_unreadable_db_key).await
 }
 
 #[tauri::command]
@@ -2877,11 +2892,18 @@ pub async fn get_settings_bundle(state: State<'_, AppState>) -> AppResult<Settin
     .await
 }
 
+/// `parental::require_settings_access` off the async runtime.
+async fn require_settings_access_async(state: &State<'_, AppState>) -> AppResult<()> {
+    let db = Arc::clone(&state.db);
+    run_blocking(move || parental::require_settings_access(&db)).await
+}
+
 #[tauri::command]
 pub async fn save_playback_settings(
     state: State<'_, AppState>,
     settings: PlaybackSettings,
 ) -> AppResult<()> {
+    require_settings_access_async(&state).await?;
     let db = Arc::clone(&state.db);
     let player = Arc::clone(&state.player);
     let cache = Arc::clone(&state.playback_settings);
@@ -2903,6 +2925,18 @@ pub async fn save_display_settings(
     run_blocking(move || {
         if parental::is_pin_set()? {
             let current = db.get_display_settings()?;
+            // The HUD's safe-zone toggle saves from outside the settings drawer; any other change
+            // is a settings change (P1-28).
+            let mut cur_v = serde_json::to_value(&current)?;
+            let mut new_v = serde_json::to_value(&settings)?;
+            for v in [&mut cur_v, &mut new_v] {
+                if let Some(o) = v.as_object_mut() {
+                    o.remove("safeZoneOverlay");
+                }
+            }
+            if cur_v != new_v {
+                parental::require_settings_access(&db)?;
+            }
             if (current.parental_lock_settings && !settings.parental_lock_settings)
                 || (current.parental_lock_vod && !settings.parental_lock_vod)
             {
@@ -2920,6 +2954,7 @@ pub async fn save_name_cleanup(
     state: State<'_, AppState>,
     config: NameCleanupConfig,
 ) -> AppResult<()> {
+    require_settings_access_async(&state).await?;
     let db = Arc::clone(&state.db);
     run_blocking(move || {
         db.set_setting("name_cleanup", &config)?;
@@ -2931,6 +2966,7 @@ pub async fn save_name_cleanup(
 
 #[tauri::command]
 pub async fn save_keybindings(state: State<'_, AppState>, keybindings: Value) -> AppResult<()> {
+    require_settings_access_async(&state).await?;
     let db = Arc::clone(&state.db);
     run_blocking(move || db.set_setting("keybindings", &keybindings)).await
 }
@@ -3057,6 +3093,7 @@ pub async fn set_vod_locked(
 
 #[tauri::command]
 pub async fn export_backup_v2_json(state: State<'_, AppState>) -> AppResult<String> {
+    require_settings_access_async(&state).await?;
     let db_list = Arc::clone(&state.db);
     let sources = run_blocking(move || db_list.list_sources()).await?;
     let mut creds = Vec::with_capacity(sources.len());
@@ -3078,6 +3115,7 @@ pub async fn import_backup_v2_json(
     state: State<'_, AppState>,
     json_text: String,
 ) -> AppResult<usize> {
+    require_settings_access_async(&state).await?;
     let db = Arc::clone(&state.db);
     let report = run_blocking(move || {
         backup::import_backup_v2(&db, &json_text, Utc::now().timestamp_millis())
@@ -3099,6 +3137,7 @@ pub async fn list_hidden_channels(state: State<'_, AppState>) -> AppResult<Vec<C
 
 #[tauri::command]
 pub async fn unhide_all_channels_and_groups(state: State<'_, AppState>) -> AppResult<usize> {
+    require_settings_access_async(&state).await?;
     let db = Arc::clone(&state.db);
     run_blocking(move || {
         let n = db.unhide_all_channels_and_groups()?;
@@ -3114,21 +3153,54 @@ pub async fn get_catalog_stats(state: State<'_, AppState>) -> AppResult<CatalogS
     run_blocking(move || db.get_catalog_stats()).await
 }
 
+/// Only a file name from the caller is kept: no folders, no drive, no `..`.
+fn export_file_name(suggested: &str, fallback: &str) -> String {
+    std::path::Path::new(suggested.trim().replace('\\', "/").as_str())
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|n| n.trim().to_string())
+        .filter(|n| !n.is_empty() && n != "." && n != "..")
+        .unwrap_or_else(|| fallback.to_string())
+}
+
+/// Saves an export to a file the user picks in the native save dialog (P1-30). The UI never
+/// supplies a path: the only path written is the one the dialog returns. Returns false when the
+/// user cancels.
 #[tauri::command]
-pub async fn write_export_file(path: String, contents: String) -> AppResult<()> {
+pub async fn export_file(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    kind: String,
+    suggested_name: String,
+    contents: String,
+) -> AppResult<bool> {
+    use tauri_plugin_dialog::DialogExt;
+    let (filter, exts, fallback): (&str, &[&str], &str) = match kind.as_str() {
+        "diagnostics" => ("Text", &["txt", "log"], "echostream-diagnostics.txt"),
+        "backup" => {
+            require_settings_access_async(&state).await?;
+            ("JSON", &["json"], "echostream-backup-v2.json")
+        }
+        _ => return Err(AppError::Invalid(format!("Unknown export kind '{kind}'"))),
+    };
+    let name = export_file_name(&suggested_name, fallback);
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let mut dialog = app.dialog().file().set_file_name(name).add_filter(filter, exts);
+    if let Some(w) = app.get_webview_window("main") {
+        dialog = dialog.set_parent(&w);
+    }
+    dialog.save_file(move |picked| {
+        let _ = tx.send(picked);
+    });
+    let Some(picked) = rx.await.map_err(|_| AppError::Invalid("Save dialog closed unexpectedly".into()))? else {
+        return Ok(false);
+    };
+    let path = picked
+        .into_path()
+        .map_err(|e| AppError::Invalid(format!("Unusable save location: {e}")))?;
     run_blocking(move || {
-        let trimmed = path.trim();
-        if trimmed.is_empty() {
-            return Err(AppError::Invalid("Export file path cannot be empty".into()));
-        }
-        let p = std::path::Path::new(trimmed);
-        if let Some(parent) = p.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent)?;
-            }
-        }
-        std::fs::write(p, contents.as_bytes())?;
-        Ok(())
+        std::fs::write(&path, contents.as_bytes())?;
+        Ok(true)
     })
     .await
 }
@@ -3182,6 +3254,7 @@ pub async fn update_source_epg_url(
     source_id: String,
     epg_url: String,
 ) -> AppResult<SourceSummary> {
+    require_settings_access_async(&state).await?;
     let clean_url = validate_epg_url(&epg_url)?;
     let _ = state.get_credentials_async(&source_id).await?;
     let db = Arc::clone(&state.db);
@@ -3344,6 +3417,23 @@ pub async fn list_audio_devices(
 #[tauri::command]
 pub async fn get_playback_log_path(state: State<'_, AppState>) -> AppResult<String> {
     Ok(state.player.log_file_path())
+}
+
+#[cfg(test)]
+mod export_tests {
+    use super::export_file_name;
+
+    #[test]
+    fn export_names_keep_only_the_file_name() {
+        let fb = "fallback.txt";
+        assert_eq!(export_file_name("echostream-diagnostics.txt", fb), "echostream-diagnostics.txt");
+        assert_eq!(export_file_name(r"C:\Windows\System32\evil.dll", fb), "evil.dll");
+        assert_eq!(export_file_name("../../AppData/Roaming/x.json", fb), "x.json");
+        assert_eq!(export_file_name(r"\\server\share\y.json", fb), "y.json");
+        for bad in ["", "   ", "..", ".", "C:\\", "/"] {
+            assert_eq!(export_file_name(bad, fb), fb, "{bad:?}");
+        }
+    }
 }
 
 #[cfg(test)]

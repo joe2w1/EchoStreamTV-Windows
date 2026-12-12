@@ -3,7 +3,10 @@ $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent $PSScriptRoot
 $env:PATH = "$env:USERPROFILE\.cargo\bin;C:\Program Files\nodejs;" + $env:PATH
 
+# Verifies (or fetches) the pinned libmpv-2.dll. A script's `exit 1` does not throw here, so
+# check the exit code: a mismatched DLL must stop the build before anything is bundled (P1-33).
 & "$PSScriptRoot\fetch-libmpv.ps1"
+if ($LASTEXITCODE -ne 0) { throw "libmpv-2.dll is missing or does not match the pinned SHA-256 (fetch-libmpv.ps1 exit $LASTEXITCODE); the installer was not built." }
 
 $TauriConfPath = Join-Path $Root "src-tauri\tauri.conf.json"
 $TauriConf = Get-Content -Path $TauriConfPath -Raw | ConvertFrom-Json

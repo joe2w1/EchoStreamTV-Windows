@@ -129,6 +129,7 @@ pub fn run() {
                 installer_setup_mode,
                 playback_settings: Arc::clone(&playback_settings),
                 creds_cache: Arc::clone(&creds_cache),
+                relay_sessions: Arc::new(crate::relay::RelaySessions::default()),
             });
 
             let player_for_events = Arc::clone(&player);
@@ -275,6 +276,7 @@ pub fn run() {
             commands::toggle_source_active,
             commands::set_source_primary,
             commands::delete_source,
+            commands::set_source_insecure_tls,
             commands::refresh_source_catalog,
             commands::list_groups,
             commands::set_group_hidden,
@@ -317,6 +319,7 @@ pub fn run() {
             commands::list_watchlist,
             commands::start_relay_pairing,
             commands::poll_relay_pairing,
+            commands::cancel_relay_pairing,
             commands::start_remote_edit_session,
             commands::upload_remote_edit_snapshot,
             commands::poll_remote_edit_changes,
@@ -324,6 +327,8 @@ pub fn run() {
             commands::end_remote_edit_session,
             commands::apply_remote_edit_batch,
             commands::get_settings_bundle,
+            commands::get_vault_status,
+            commands::reset_unreadable_vault_key,
             commands::save_playback_settings,
             commands::save_display_settings,
             commands::save_name_cleanup,
@@ -342,7 +347,7 @@ pub fn run() {
             commands::list_hidden_channels,
             commands::unhide_all_channels_and_groups,
             commands::get_catalog_stats,
-            commands::write_export_file,
+            commands::export_file,
             commands::update_source_epg_url,
             commands::unified_search,
             commands::reorder_channels,

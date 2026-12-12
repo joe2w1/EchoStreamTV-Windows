@@ -188,7 +188,8 @@ impl Database {
                    s.last_sync_ms, s.expiry_epoch, s.max_connections, s.server_offset_sec,
                    s.has_epg_url,
                    COALESCE(cc.cnt, 0) AS ch_count,
-                   COALESCE(vc.cnt, 0) + COALESCE(xc.cnt, 0) AS vod_count
+                   COALESCE(vc.cnt, 0) + COALESCE(xc.cnt, 0) AS vod_count,
+                   s.allow_insecure_tls
             FROM sources s
             LEFT JOIN (SELECT source_id, COUNT(*) AS cnt FROM channels GROUP BY source_id) cc
                 ON cc.source_id = s.id
@@ -231,6 +232,17 @@ impl Database {
         Ok(())
     }
 
+    /// Per-source "Trust anyway" for an untrusted certificate (P1-31). Kept out of
+    /// `upsert_source`, so a refresh or edit never changes it.
+    pub fn set_source_insecure_tls(&self, source_id: &str, allow: bool) -> AppResult<bool> {
+        let conn = self.writer.lock();
+        let n = conn.execute(
+            "UPDATE sources SET allow_insecure_tls = ?2 WHERE id = ?1",
+            params![source_id, allow as i32],
+        )?;
+        Ok(n > 0)
+    }
+
     pub fn get_source_by_id(&self, source_id: &str) -> AppResult<Option<SourceSummary>> {
         let conn = self.read_conn();
         let mut stmt = conn.prepare_cached(
@@ -240,7 +252,8 @@ impl Database {
                    s.last_sync_ms, s.expiry_epoch, s.max_connections, s.server_offset_sec,
                    s.has_epg_url,
                    COALESCE(cc.cnt, 0) AS ch_count,
-                   COALESCE(vc.cnt, 0) + COALESCE(xc.cnt, 0) AS vod_count
+                   COALESCE(vc.cnt, 0) + COALESCE(xc.cnt, 0) AS vod_count,
+                   s.allow_insecure_tls
             FROM sources s
             LEFT JOIN (SELECT source_id, COUNT(*) AS cnt FROM channels GROUP BY source_id) cc
                 ON cc.source_id = s.id
@@ -373,7 +386,8 @@ impl Database {
         let encrypted_channel_urls = encrypt_channel_urls(channels)?;
         let mut encrypted_vod_urls = Vec::with_capacity(vod_items.len());
         for item in vod_items {
-            encrypted_vod_urls.push(vault::encrypt_db_secret(item.url.as_bytes())?);
+            let stored = crate::parsers::m3u::with_header_suffix(&item.url, &item.header_suffix);
+            encrypted_vod_urls.push(vault::encrypt_db_secret(stored.as_bytes())?);
         }
 
         let mut conn = self.writer.lock();
@@ -869,7 +883,9 @@ impl Database {
     ) -> AppResult<()> {
         let mut encrypted_urls = Vec::with_capacity(items.len());
         for item in items {
-            encrypted_urls.push(vault::encrypt_db_secret(item.url.as_bytes())?);
+            // With its header suffix (P1-32): the play path re-reads it with parse_pipe_headers.
+            let stored = crate::parsers::m3u::with_header_suffix(&item.url, &item.header_suffix);
+            encrypted_urls.push(vault::encrypt_db_secret(stored.as_bytes())?);
         }
 
         let mut conn = self.writer.lock();
@@ -1453,6 +1469,69 @@ impl Database {
             [],
         )?;
         Ok(count)
+    }
+
+    /// Series that an episode belongs to, from data the backend holds (P1-27): the M3U VOD row,
+    /// cached Xtream series details, and the episode's watch progress. Each is only used to add
+    /// lock checks, so a stale or extra entry can never make an episode easier to play.
+    pub fn episode_series_candidates(&self, source_id: &str, episode_id: &str) -> AppResult<Vec<String>> {
+        let conn = self.read_conn();
+        let mut out: Vec<String> = Vec::new();
+        let mut push = |s: String| {
+            if !s.is_empty() && !out.contains(&s) {
+                out.push(s);
+            }
+        };
+        if let Some(name) = conn
+            .query_row(
+                "SELECT series_name FROM vod_items WHERE id = ?1 AND source_id = ?2 AND kind = 'series'",
+                params![episode_id, source_id],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+        {
+            push(name);
+        }
+        let needle = format!("\"id\":{}", serde_json::to_string(episode_id)?);
+        let mut stmt = conn.prepare_cached(
+            "SELECT item_id, payload_json FROM vod_details_cache
+             WHERE source_id = ?1 AND kind = 'series' AND instr(payload_json, ?2) > 0",
+        )?;
+        let rows = stmt.query_map(params![source_id, needle], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        for row in rows {
+            let (series_id, payload) = row?;
+            if let Ok(detail) = serde_json::from_str::<VodSeriesDetail>(&payload) {
+                if detail.seasons.iter().flat_map(|s| s.episodes.iter()).any(|e| e.id == episode_id) {
+                    push(series_id);
+                }
+            }
+        }
+        let mut stmt = conn.prepare_cached(
+            "SELECT series_id FROM watch_progress
+             WHERE source_id = ?1 AND (item_key = ?2 OR stream_id = ?3) AND series_id <> ''",
+        )?;
+        let rows = stmt.query_map(
+            params![source_id, format!("episode:{source_id}:{episode_id}"), episode_id],
+            |r| r.get::<_, String>(0),
+        )?;
+        for sid in rows {
+            push(sid?);
+        }
+        Ok(out)
+    }
+
+    /// Whether any series of this source is locked.
+    pub fn source_has_locked_series(&self, source_id: &str) -> AppResult<bool> {
+        let conn = self.read_conn();
+        let prefix = format!("series:{source_id}:");
+        Ok(conn
+            .query_row(
+                "SELECT 1 FROM vod_locks WHERE substr(item_key, 1, length(?1)) = ?1 LIMIT 1",
+                params![prefix],
+                |_| Ok(true),
+            )
+            .optional()?
+            .unwrap_or(false))
     }
 
     pub fn is_vod_locked(&self, item_key: &str) -> AppResult<bool> {
@@ -3394,6 +3473,12 @@ impl Database {
     }
 
     pub fn upsert_recording(&self, item: &crate::recording::RecordingItem) -> AppResult<()> {
+        // Encrypted before taking the writer lock (P1-23); never stored in plain text.
+        let stream_url_enc: Option<Vec<u8>> = if item.stream_url.is_empty() {
+            None
+        } else {
+            Some(crate::security::vault::encrypt_db_secret(item.stream_url.as_bytes())?)
+        };
         let conn = self.writer.lock();
         let now_ms = chrono::Utc::now().timestamp_millis();
         conn.execute(
@@ -3401,8 +3486,8 @@ impl Database {
             INSERT INTO recordings (
                 id, channel_id, channel_ref, channel_name, source_id, title,
                 start_utc_ms, stop_utc_ms, status, file_path, bytes_written, note,
-                created_at_ms, position_ms, stream_url, user_agent, referrer
-            ) VALUES (?1, ?2, '', ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+                created_at_ms, position_ms, stream_url, user_agent, referrer, stream_url_enc
+            ) VALUES (?1, ?2, '', ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, '', ?15, ?16, ?14)
             ON CONFLICT(id) DO UPDATE SET
                 channel_id = excluded.channel_id,
                 channel_name = excluded.channel_name,
@@ -3415,7 +3500,9 @@ impl Database {
                 bytes_written = excluded.bytes_written,
                 note = excluded.note,
                 position_ms = excluded.position_ms,
-                stream_url = excluded.stream_url,
+                stream_url = '',
+                -- An item whose address could not be decrypted must not erase the stored one.
+                stream_url_enc = COALESCE(excluded.stream_url_enc, recordings.stream_url_enc),
                 user_agent = excluded.user_agent,
                 referrer = excluded.referrer
             "#,
@@ -3433,7 +3520,7 @@ impl Database {
                 item.note,
                 now_ms,
                 item.position_ms,
-                item.stream_url,
+                stream_url_enc,
                 item.user_agent,
                 item.referrer,
             ],
@@ -3445,7 +3532,8 @@ impl Database {
         let conn = self.read_conn();
         let mut stmt = conn.prepare_cached(
             "SELECT id, channel_id, source_id, channel_name, title, start_utc_ms, stop_utc_ms,
-                    status, file_path, bytes_written, note, position_ms, stream_url, user_agent, referrer
+                    status, file_path, bytes_written, note, position_ms, stream_url, user_agent, referrer,
+                    stream_url_enc
              FROM recordings
              ORDER BY start_utc_ms DESC",
         )?;
@@ -3462,7 +3550,8 @@ impl Database {
         let res = conn
             .query_row(
                 "SELECT id, channel_id, source_id, channel_name, title, start_utc_ms, stop_utc_ms,
-                        status, file_path, bytes_written, note, position_ms, stream_url, user_agent, referrer
+                        status, file_path, bytes_written, note, position_ms, stream_url, user_agent, referrer,
+                        stream_url_enc
                  FROM recordings
                  WHERE id = ?1",
                 params![id],
@@ -3609,7 +3698,8 @@ fn migrate_conn(conn: &mut Connection) -> AppResult<()> {
             expiry_epoch INTEGER,
             max_connections INTEGER,
             server_offset_sec INTEGER NOT NULL DEFAULT 0,
-            has_epg_url INTEGER NOT NULL DEFAULT 0
+            has_epg_url INTEGER NOT NULL DEFAULT 0,
+            allow_insecure_tls INTEGER NOT NULL DEFAULT 0
         );
 
         CREATE TABLE IF NOT EXISTS groups (
@@ -3927,10 +4017,74 @@ fn migrate_conn(conn: &mut Connection) -> AppResult<()> {
             PRAGMA user_version = 4;",
         )?;
     }
+    if user_version < 5 {
+        let has_col: bool = conn
+            .prepare("PRAGMA table_info(recordings)")?
+            .query_map([], |r| r.get::<_, String>(1))?
+            .filter_map(Result::ok)
+            .any(|c| c == "stream_url_enc");
+        if !has_col {
+            conn.execute_batch("ALTER TABLE recordings ADD COLUMN stream_url_enc BLOB;")?;
+        }
+        conn.execute_batch("PRAGMA user_version = 5;")?;
+    }
+    if user_version < 6 {
+        let has_col: bool = conn
+            .prepare("PRAGMA table_info(sources)")?
+            .query_map([], |r| r.get::<_, String>(1))?
+            .filter_map(Result::ok)
+            .any(|c| c == "allow_insecure_tls");
+        if !has_col {
+            conn.execute_batch("ALTER TABLE sources ADD COLUMN allow_insecure_tls INTEGER NOT NULL DEFAULT 0;")?;
+        }
+        conn.execute_batch("PRAGMA user_version = 6;")?;
+    }
+    // Needs the vault key, so it is not part of a versioned step: a key that cannot be read
+    // leaves the plain text in place until the next start instead of failing the open.
+    let _ = encrypt_plaintext_recording_urls(conn);
     Ok(())
 }
 
+/// Moves plain-text recording stream URLs (before P1-23) into `stream_url_enc` and blanks them.
+fn encrypt_plaintext_recording_urls(conn: &mut Connection) -> AppResult<usize> {
+    let rows: Vec<(String, String)> = conn
+        .prepare("SELECT id, stream_url FROM recordings WHERE stream_url <> ''")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    if rows.is_empty() {
+        return Ok(0);
+    }
+    let mut sealed = Vec::with_capacity(rows.len());
+    for (id, url) in rows {
+        sealed.push((id, crate::security::vault::encrypt_db_secret(url.as_bytes())?));
+    }
+    let tx = conn.transaction()?;
+    for (id, blob) in &sealed {
+        tx.execute(
+            "UPDATE recordings SET stream_url_enc = ?2, stream_url = '' WHERE id = ?1",
+            params![id, blob],
+        )?;
+    }
+    tx.commit()?;
+    Ok(sealed.len())
+}
+
 fn map_recording_row(r: &rusqlite::Row) -> rusqlite::Result<crate::recording::RecordingItem> {
+    let plain: String = r.get(12)?;
+    let enc: Option<Vec<u8>> = r.get(15)?;
+    let (stream_url, has_stream) = match enc {
+        Some(blob) if !blob.is_empty() => (
+            crate::security::vault::decrypt_db_secret(&blob)
+                .ok()
+                .and_then(|b| String::from_utf8(b).ok())
+                .unwrap_or_default(),
+            true,
+        ),
+        _ => {
+            let has = !plain.is_empty();
+            (plain, has)
+        }
+    };
     Ok(crate::recording::RecordingItem {
         id: r.get(0)?,
         channel_id: r.get(1)?,
@@ -3944,7 +4098,8 @@ fn map_recording_row(r: &rusqlite::Row) -> rusqlite::Result<crate::recording::Re
         bytes_written: r.get::<_, i64>(9)?.max(0) as u64,
         note: r.get(10)?,
         position_ms: r.get(11)?,
-        stream_url: r.get(12)?,
+        stream_url,
+        has_stream,
         user_agent: r.get(13)?,
         referrer: r.get(14)?,
     })
@@ -4111,6 +4266,7 @@ fn map_source_summary_row(r: &rusqlite::Row) -> rusqlite::Result<SourceSummary> 
         has_epg_url: r.get::<_, i32>(14)? != 0,
         channel_count: cnt.max(0) as usize,
         vod_count: vod_cnt.max(0) as usize,
+        allow_insecure_tls: r.get::<_, i32>(17)? != 0,
     })
 }
 
@@ -4657,6 +4813,7 @@ mod tests {
             has_epg_url: true,
             channel_count: 0,
             vod_count: 0,
+            allow_insecure_tls: false,
         };
         db.upsert_source(&src).unwrap();
         db.replace_catalog(
@@ -4736,6 +4893,7 @@ mod tests {
             has_epg_url: false,
             channel_count: 0,
             vod_count: 0,
+            allow_insecure_tls: false,
         };
         db.upsert_source(&src).unwrap();
         db.replace_catalog(
@@ -4776,11 +4934,11 @@ mod tests {
         let got_ch = db.get_channel_by_id("s1:999").unwrap().expect("channel exists");
         assert_eq!(got_ch.provider_name, "ESPN");
 
-        // Verify user_version == 2 and expected tables/indexes exist
+        // Verify the current user_version and expected tables/indexes exist
         {
             let conn = db.read_conn();
             let uv: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-            assert_eq!(uv, 4);
+            assert_eq!(uv, 6);
             let mut tbl_stmt = conn
                 .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
                 .unwrap();
@@ -4863,6 +5021,7 @@ mod tests {
                 has_epg_url: false,
                 channel_count: 0,
                 vod_count: 0,
+                allow_insecure_tls: false,
             };
             db.upsert_source(&src).unwrap();
 
@@ -4884,6 +5043,7 @@ mod tests {
                 ext: "mp4".into(),
                 user_agent: String::new(),
                 referrer: String::new(),
+                header_suffix: String::new(),
             };
             let vod_b = ParsedM3uVodItem {
                 title: "Movie B".into(),
@@ -4903,6 +5063,7 @@ mod tests {
                 ext: "mkv".into(),
                 user_agent: String::new(),
                 referrer: String::new(),
+                header_suffix: String::new(),
             };
 
             db.replace_m3u_catalog_and_vod("m1", &[], &[], &[vod_a.clone()], 1000, true)
@@ -4969,6 +5130,7 @@ mod tests {
             has_epg_url: false,
             channel_count: 0,
             vod_count: 0,
+            allow_insecure_tls: false,
         }
     }
 
@@ -5228,6 +5390,70 @@ mod tests {
     }
 
     #[test]
+    fn insecure_tls_flag_is_per_source_and_survives_refresh() {
+        let db = Database::open_in_memory().unwrap();
+        db.upsert_source(&make_test_source("s1")).unwrap();
+        db.upsert_source(&make_test_source("s2")).unwrap();
+        assert!(!db.get_source_by_id("s1").unwrap().unwrap().allow_insecure_tls, "off by default");
+        assert!(db.set_source_insecure_tls("s1", true).unwrap());
+        // A refresh or edit rewrites the row through upsert_source: the choice must stay.
+        db.upsert_source(&make_test_source("s1")).unwrap();
+        assert!(db.get_source_by_id("s1").unwrap().unwrap().allow_insecure_tls);
+        assert!(!db.get_source_by_id("s2").unwrap().unwrap().allow_insecure_tls, "other source untouched");
+        let listed = db.list_sources().unwrap();
+        assert_eq!(listed.iter().filter(|s| s.allow_insecure_tls).count(), 1);
+        assert!(db.set_source_insecure_tls("s1", false).unwrap());
+        assert!(!db.get_source_by_id("s1").unwrap().unwrap().allow_insecure_tls);
+        assert!(!db.set_source_insecure_tls("missing", true).unwrap());
+    }
+
+    #[test]
+    fn episode_series_is_found_from_backend_data() {
+        let db = Database::open_in_memory().unwrap();
+        db.upsert_source(&make_test_source("s1")).unwrap();
+        assert!(db.episode_series_candidates("s1", "ep77").unwrap().is_empty());
+        assert!(!db.source_has_locked_series("s1").unwrap());
+
+        // Cached Xtream series detail.
+        let detail = VodSeriesDetail {
+            id: "9".into(),
+            name: "Locked Show".into(),
+            seasons: vec![VodSeason {
+                season: 1,
+                episodes: vec![VodEpisode { id: "ep77".into(), title: "Pilot".into(), ..Default::default() }],
+            }],
+            ..Default::default()
+        };
+        db.put_cached_vod_detail("series:s1:9", "s1", "series", "9", &detail, 1).unwrap();
+        // A similar id must not match ("ep7" is a prefix of "ep77").
+        assert!(db.episode_series_candidates("s1", "ep7").unwrap().is_empty());
+        assert_eq!(db.episode_series_candidates("s1", "ep77").unwrap(), vec!["9".to_string()]);
+        // Another source never matches.
+        db.upsert_source(&make_test_source("s2")).unwrap();
+        assert!(db.episode_series_candidates("s2", "ep77").unwrap().is_empty());
+
+        // Watch progress adds a candidate (frontend key format).
+        db.save_vod_resume(&VodResumeEntry {
+            item_key: "episode:s1:ep88".into(),
+            source_id: "s1".into(),
+            kind: "episode".into(),
+            stream_id: "ep88".into(),
+            series_id: "12".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(db.episode_series_candidates("s1", "ep88").unwrap(), vec!["12".to_string()]);
+
+        db.set_vod_locked("series:s1:9", true).unwrap();
+        assert!(db.source_has_locked_series("s1").unwrap());
+        assert!(!db.source_has_locked_series("s2").unwrap());
+        // "s1" must not match a source whose id merely starts with it.
+        db.set_vod_locked("series:s10:3", true).unwrap();
+        db.set_vod_locked("series:s1:9", false).unwrap();
+        assert!(!db.source_has_locked_series("s1").unwrap());
+    }
+
+    #[test]
     fn vod_details_cache_and_watch_progress_crud() {
         let db = Database::open_in_memory().unwrap();
         db.upsert_source(&make_test_source("s1")).unwrap();
@@ -5383,6 +5609,36 @@ mod tests {
     }
 
     #[test]
+    fn plaintext_recording_urls_are_encrypted_on_open() {
+        let dir = std::env::temp_dir().join(format!("echostream-p123-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("legacy.db");
+        {
+            let db = Database::open(&path).unwrap();
+            let conn = db.writer.lock();
+            conn.execute(
+                "INSERT INTO recordings (id, channel_id, channel_ref, channel_name, source_id, title, start_utc_ms, stop_utc_ms, stream_url)
+                 VALUES ('old1', 's1:1', '', 'CNN', 's1', 'Old', 1, 2, 'http://tv.test/live/alice/s3cr3t/1.ts')",
+                [],
+            )
+            .unwrap();
+            conn.execute_batch("PRAGMA user_version = 4;").unwrap();
+        }
+        let db = Database::open(&path).unwrap();
+        let left: i64 = db
+            .read_conn()
+            .query_row("SELECT COUNT(*) FROM recordings WHERE stream_url <> ''", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(left, 0);
+        let got = db.get_recording("old1").unwrap().unwrap();
+        assert_eq!(got.stream_url, "http://tv.test/live/alice/s3cr3t/1.ts");
+        assert!(got.has_stream);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn recordings_crud_lifecycle() {
         let db = Database::open_in_memory().unwrap();
         let rec = crate::recording::RecordingItem {
@@ -5398,7 +5654,8 @@ mod tests {
             bytes_written: 0,
             note: String::new(),
             position_ms: 0,
-            stream_url: "http://tv.test/live/1.ts".into(),
+            stream_url: "http://tv.test/live/alice/s3cr3t/1.ts".into(),
+            has_stream: true,
             user_agent: String::new(),
             referrer: String::new(),
         };
@@ -5407,6 +5664,28 @@ mod tests {
         let list = db.list_recordings().unwrap();
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].state, "scheduled");
+        // P1-23: the address is stored encrypted, read back for the recorder, and never serialized.
+        assert_eq!(list[0].stream_url, "http://tv.test/live/alice/s3cr3t/1.ts");
+        assert!(list[0].has_stream);
+        {
+            let conn = db.read_conn();
+            let (plain, enc): (String, Option<Vec<u8>>) = conn
+                .query_row("SELECT stream_url, stream_url_enc FROM recordings WHERE id = 'rec1'", [], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })
+                .unwrap();
+            assert_eq!(plain, "");
+            let enc = enc.expect("stream_url_enc");
+            assert!(!String::from_utf8_lossy(&enc).contains("s3cr3t"));
+        }
+        let json = serde_json::to_string(&list[0]).unwrap();
+        assert!(!json.contains("s3cr3t") && !json.contains("streamUrl"), "{json}");
+        assert!(json.contains("\"hasStream\":true"), "{json}");
+        // An item whose address is empty (could not be decrypted) keeps the stored one.
+        let mut blank = list[0].clone();
+        blank.stream_url.clear();
+        db.upsert_recording(&blank).unwrap();
+        assert_eq!(db.get_recording("rec1").unwrap().unwrap().stream_url, "http://tv.test/live/alice/s3cr3t/1.ts");
 
         db.update_recording_progress("rec1", "recording", 1024 * 1024, "active")
             .unwrap();
@@ -5735,6 +6014,7 @@ mod tests {
             has_epg_url: true,
             channel_count: 0,
             vod_count: 0,
+            allow_insecure_tls: false,
         })
         .unwrap();
 
@@ -5778,6 +6058,7 @@ mod tests {
                 ext: "mp4".into(),
                 user_agent: String::new(),
                 referrer: String::new(),
+                header_suffix: String::new(),
             }],
         )
         .unwrap();

@@ -14,8 +14,15 @@ export function openAddAccountModal(initialMode: AccountModalMode = "xtream", on
   let pollTimer: number | null = null;
   let session: PairingSessionInfo | null = null;
 
+  // Drop the Rust-side pairing session the UI no longer polls.
+  const forgetSession = () => {
+    if (session) void api.cancelRelayPairing(session.handle).catch(() => {});
+    session = null;
+  };
+
   const close = () => {
     if (pollTimer !== null) window.clearInterval(pollTimer);
+    forgetSession();
     backdrop.remove();
     store.popModal("account");
   };
@@ -37,6 +44,7 @@ export function openAddAccountModal(initialMode: AccountModalMode = "xtream", on
       window.clearInterval(pollTimer);
       pollTimer = null;
     }
+    forgetSession();
     clear(tabs);
     clear(body);
 
@@ -167,6 +175,7 @@ export function openAddAccountModal(initialMode: AccountModalMode = "xtream", on
 
       const startQr = async () => {
         if (pollTimer !== null) window.clearInterval(pollTimer);
+        forgetSession();
         refreshBtn.disabled = true;
         clear(qrBox);
         linkBtn.classList.add("hidden");
@@ -193,7 +202,7 @@ export function openAddAccountModal(initialMode: AccountModalMode = "xtream", on
           pollTimer = window.setInterval(async () => {
             if (!session) return;
             try {
-              const res = await api.pollRelayPairing(session.baseUrl, session.pairingId, session.key);
+              const res = await api.pollRelayPairing(session.handle);
               if (res.status === "received" && res.account) {
                 if (pollTimer !== null) window.clearInterval(pollTimer);
                 close();
@@ -325,6 +334,13 @@ export function openEditSourceModal(src: SourceSummary, onDone: () => void): voi
     epgTouched = true;
   };
 
+  // Shown only once "Trust anyway" was chosen, so it can be undone here (P1-31).
+  const tlsRow = el("label", "panel-subtitle");
+  const tlsChk = el("input") as HTMLInputElement;
+  tlsChk.type = "checkbox";
+  tlsChk.checked = src.allowInsecureTls;
+  tlsRow.append(tlsChk, document.createTextNode(" Accept this provider's untrusted certificate (not secure)"));
+
   const row = el("div", "transport-controls");
   row.style.justifyContent = "flex-end";
   const cancelBtn = el("button", "btn-glass", "Cancel");
@@ -349,6 +365,9 @@ export function openEditSourceModal(src: SourceSummary, onDone: () => void): voi
       if (epgTouched) {
         await api.updateSourceEpgUrl(src.id, epgIn.value.trim());
       }
+      if (tlsChk.checked !== src.allowInsecureTls) {
+        await api.setSourceInsecureTls(src.id, tlsChk.checked);
+      }
       await store.reloadCatalogData();
       showToast("Source updated", "ok");
       close();
@@ -372,6 +391,7 @@ export function openEditSourceModal(src: SourceSummary, onDone: () => void): voi
     el("label", "panel-subtitle", "XMLTV EPG URL"),
     epgIn
   );
+  if (src.allowInsecureTls) card.appendChild(tlsRow);
   if (src.sourceType === "xtream") {
     const clearEpgBtn = el("button", "btn-glass", "Clear Custom EPG");
     clearEpgBtn.onclick = () => {
@@ -387,6 +407,53 @@ export function openEditSourceModal(src: SourceSummary, onDone: () => void): voi
     if (e.target === backdrop) close();
   };
   store.pushModal("edit-source", close);
+  document.body.appendChild(backdrop);
+}
+
+/// The database key in Windows Credential Manager could not be read (P1-22). Nothing has been
+/// overwritten; the user chooses whether to replace the key and refresh every source.
+export function openVaultKeyModal(reason: string, onReset: () => Promise<void>): void {
+  const backdrop = el("div", "modal-backdrop");
+  const card = el("div", "modal-card glass-panel");
+  const close = () => {
+    backdrop.remove();
+    store.popModal("vault-key");
+  };
+  card.append(
+    el("h3", "panel-title", "Saved stream addresses can't be opened"),
+    el(
+      "p",
+      "panel-subtitle",
+      "The encryption key EchoStreamTV keeps in Windows Credential Manager could not be read, so channels and movies will not play. Nothing has been changed."
+    ),
+    el(
+      "p",
+      "panel-subtitle",
+      "Create a new key to fix it: your accounts are kept, every source is downloaded again, and the old key is saved in a backup file."
+    ),
+    el("p", "panel-subtitle", `Details: ${reason}`)
+  );
+  const row = el("div", "transport-controls");
+  row.style.justifyContent = "flex-end";
+  const laterBtn = el("button", "btn-glass", "Not now");
+  const resetBtn = el("button", "btn-primary", "Create a new key");
+  laterBtn.onclick = close;
+  resetBtn.onclick = async () => {
+    resetBtn.disabled = true;
+    laterBtn.disabled = true;
+    try {
+      await onReset();
+      close();
+    } catch (err) {
+      resetBtn.disabled = false;
+      laterBtn.disabled = false;
+      showToast(`Could not create a new key: ${err}`, "error");
+    }
+  };
+  row.append(laterBtn, resetBtn);
+  card.appendChild(row);
+  backdrop.appendChild(card);
+  store.pushModal("vault-key", close);
   document.body.appendChild(backdrop);
 }
 

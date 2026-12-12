@@ -13,6 +13,18 @@ use crate::error::{AppError, AppResult};
 use crate::security::vault;
 
 const PIN_VAULT_KEY: &str = "parental_pin";
+
+/// Credential Manager entry of the PIN record. Debug builds can point it elsewhere with
+/// `ECHOSTREAM_DEBUG_PIN_KEY_NAME`, so app tests never set or clear the real PIN.
+fn pin_key_name() -> String {
+    #[cfg(debug_assertions)]
+    if let Ok(name) = std::env::var("ECHOSTREAM_DEBUG_PIN_KEY_NAME") {
+        if !name.is_empty() {
+            return name;
+        }
+    }
+    PIN_VAULT_KEY.to_string()
+}
 pub const PIN_LENGTH: usize = 6;
 pub const MAX_TRIES: u32 = 5;
 pub const LOCKOUT_SECONDS: i64 = 300;
@@ -96,6 +108,15 @@ pub fn require_vod_access(item_key: &str, is_locked: bool) -> AppResult<()> {
     Ok(())
 }
 
+/// The settings lock (P1-28): with "Lock settings" on and a PIN set, commands that change
+/// settings, sources or backups need the `settings` scope, whatever the UI did.
+pub fn require_settings_access(db: &crate::db::sqlite::Database) -> AppResult<()> {
+    if db.get_display_settings()?.parental_lock_settings && is_pin_set()? {
+        return require_scope_access("settings");
+    }
+    Ok(())
+}
+
 pub fn require_scope_access(scope: &str) -> AppResult<()> {
     if is_pin_set()? && !is_scope_unlocked(scope) {
         return Err(AppError::Security(
@@ -155,8 +176,12 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
+/// Held for every read-modify-write of the PIN record (P1-26). Without it, concurrent wrong-PIN
+/// calls each read the same `failed_tries` and the lockout never triggers.
+static PIN_RECORD_LOCK: Mutex<()> = Mutex::new(());
+
 fn load_record() -> AppResult<Option<PinRecord>> {
-    match vault::load_secret(PIN_VAULT_KEY)? {
+    match vault::load_secret(&pin_key_name())? {
         Some(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
         None => Ok(None),
     }
@@ -164,7 +189,7 @@ fn load_record() -> AppResult<Option<PinRecord>> {
 
 fn save_record(rec: &PinRecord) -> AppResult<()> {
     let bytes = serde_json::to_vec(rec)?;
-    vault::store_secret(PIN_VAULT_KEY, &bytes)
+    vault::store_secret(&pin_key_name(), &bytes)
 }
 
 pub fn get_status(now_epoch: i64) -> AppResult<ParentalStatus> {
@@ -199,6 +224,7 @@ pub fn set_pin(new_pin: &str, current_pin: Option<&str>, now_epoch: i64) -> AppR
             "Parental PIN must be exactly 6 digits (0-9).".into(),
         ));
     }
+    let _record = PIN_RECORD_LOCK.lock();
     if let Some(existing) = load_record()? {
         if existing.locked_until_epoch > now_epoch {
             return Err(AppError::Security(
@@ -206,7 +232,7 @@ pub fn set_pin(new_pin: &str, current_pin: Option<&str>, now_epoch: i64) -> AppR
             ));
         }
         let cur = current_pin.unwrap_or("");
-        let res = verify_pin(cur, now_epoch)?;
+        let res = verify_pin_locked(cur, now_epoch)?;
         if !res.ok {
             return Err(AppError::Security("Current PIN is incorrect.".into()));
         }
@@ -247,16 +273,23 @@ pub fn set_pin_confirmed(
 }
 
 pub fn clear_pin(current_pin: &str, now_epoch: i64) -> AppResult<()> {
-    let res = verify_pin(current_pin, now_epoch)?;
+    let _record = PIN_RECORD_LOCK.lock();
+    let res = verify_pin_locked(current_pin, now_epoch)?;
     if !res.ok {
         return Err(AppError::Security("Current PIN is incorrect.".into()));
     }
-    vault::delete_secret(PIN_VAULT_KEY)?;
+    vault::delete_secret(&pin_key_name())?;
     reset_session_unlocks();
     Ok(())
 }
 
 pub fn verify_pin(pin: &str, now_epoch: i64) -> AppResult<PinVerifyResult> {
+    let _record = PIN_RECORD_LOCK.lock();
+    verify_pin_locked(pin, now_epoch)
+}
+
+/// `verify_pin` for a caller that already holds `PIN_RECORD_LOCK`.
+fn verify_pin_locked(pin: &str, now_epoch: i64) -> AppResult<PinVerifyResult> {
     let Some(mut rec) = load_record()? else {
         return Ok(PinVerifyResult {
             ok: true,
@@ -469,6 +502,79 @@ mod tests {
 
         clear_pin("654321", lock_at + LOCKOUT_SECONDS + 2).unwrap();
         assert!(!is_pin_set().unwrap());
+        reset_session_unlocks();
+    }
+
+    #[test]
+    fn settings_lock_requires_the_settings_scope() {
+        let _guard = VAULT_TEST_LOCK.lock();
+        let _ = vault::delete_secret(&pin_key_name());
+        reset_session_unlocks();
+        let db = crate::db::sqlite::Database::open_in_memory().unwrap();
+        let mut display = db.get_display_settings().unwrap();
+
+        // No PIN: open.
+        display.parental_lock_settings = true;
+        db.set_setting("display", &display).unwrap();
+        assert!(require_settings_access(&db).is_ok());
+
+        set_pin_confirmed("123456", "123456", None, 70_000).unwrap();
+        let err = require_settings_access(&db).unwrap_err();
+        assert!(err.to_string().contains("PIN_REQUIRED"), "{err}");
+        mark_unlocked(Some("settings"), None);
+        assert!(require_settings_access(&db).is_ok());
+        reset_session_unlocks();
+        assert!(require_settings_access(&db).is_err());
+
+        // Lock off: open even with a PIN.
+        display.parental_lock_settings = false;
+        db.set_setting("display", &display).unwrap();
+        assert!(require_settings_access(&db).is_ok());
+
+        let _ = vault::delete_secret(&pin_key_name());
+        reset_session_unlocks();
+    }
+
+    #[test]
+    fn concurrent_wrong_pins_lock_out_exactly_at_the_fifth_attempt() {
+        let _guard = VAULT_TEST_LOCK.lock();
+        let _ = vault::delete_secret(PIN_VAULT_KEY);
+        reset_session_unlocks();
+        let t0 = 50_000;
+        set_pin_confirmed("123456", "123456", None, t0).expect("set_pin_confirmed");
+
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(20));
+        let handles: Vec<_> = (0..20)
+            .map(|_| {
+                let barrier = std::sync::Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    verify_pin("000000", t0 + 1).expect("verify_pin")
+                })
+            })
+            .collect();
+        let results: Vec<PinVerifyResult> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+
+        assert!(results.iter().all(|r| !r.ok));
+        let mut tries_left: Vec<u32> = results
+            .iter()
+            .filter(|r| !r.locked_out)
+            .map(|r| r.remaining_tries)
+            .collect();
+        tries_left.sort_unstable();
+        assert_eq!(tries_left, vec![1, 2, 3, 4], "attempts 1-4 count down once each");
+        let fresh_lockouts = results
+            .iter()
+            .filter(|r| r.locked_out && r.remaining_lockout_sec == LOCKOUT_SECONDS)
+            .count();
+        assert_eq!(results.iter().filter(|r| r.locked_out).count(), 16);
+        assert!(fresh_lockouts >= 1, "the fifth attempt starts the lockout");
+
+        let rec = load_record().unwrap().expect("record");
+        assert_eq!(rec.failed_tries, MAX_TRIES);
+        assert_eq!(rec.locked_until_epoch, t0 + 1 + LOCKOUT_SECONDS);
+
+        let _ = vault::delete_secret(PIN_VAULT_KEY);
         reset_session_unlocks();
     }
 }

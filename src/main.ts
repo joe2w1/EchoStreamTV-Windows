@@ -1,6 +1,6 @@
 import { isPermissionGranted, requestPermission, sendNotification } from "@tauri-apps/plugin-notification";
 import { api } from "./api/tauri";
-import { openAccountExpiryModal } from "./components/AccountModal";
+import { openAccountExpiryModal, openVaultKeyModal } from "./components/AccountModal";
 import { createBottomBanner } from "./components/BottomBanner";
 import { createEpgGrid } from "./components/EpgGrid";
 import { createLeftRail } from "./components/LeftRail";
@@ -257,6 +257,26 @@ async function boot(): Promise<void> {
 
   await store.reloadCatalogData();
   maybeWarnAccountExpiry();
+
+  // An unreadable database key is reported, never replaced silently (P1-22).
+  api
+    .getVaultStatus()
+    .then((reason) => {
+      if (!reason) return;
+      openVaultKeyModal(reason, async () => {
+        await api.resetUnreadableVaultKey();
+        for (const src of store.get().sources) {
+          try {
+            await api.refreshSourceCatalog(src.id);
+          } catch (err) {
+            showToast(`Refresh failed for ${src.name}: ${err}`, "error");
+          }
+        }
+        await store.reloadCatalogData();
+        showToast("New key created and sources refreshed", "ok");
+      });
+    })
+    .catch(() => {});
 
   let refreshInFlight = false;
   const runAutoRefreshIfNeeded = async (forceCheckInitial: boolean) => {

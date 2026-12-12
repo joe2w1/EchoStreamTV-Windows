@@ -18,6 +18,8 @@ export interface SourceSummary {
   hasEpgUrl: boolean;
   channelCount: number;
   vodCount: number;
+  /** "Trust anyway" was chosen for this provider's untrusted certificate. */
+  allowInsecureTls: boolean;
 }
 
 export interface ChannelGroup {
@@ -192,6 +194,7 @@ export interface PlayerTelemetry {
   problemKind: string;
   problemHint: string;
   problemHintShort: string;
+  problemSourceId: string;
   streamInfoLines: string[];
   videoBitrate: number;
   bandwidth: number;
@@ -324,9 +327,7 @@ export interface VodWatchlistEntry {
 }
 
 export interface PairingSessionInfo {
-  pairingId: string;
-  key: string;
-  baseUrl: string;
+  handle: string;
   linkUrl: string;
   qrSvg: string;
 }
@@ -345,11 +346,8 @@ export interface PairingPollResponse {
 }
 
 export interface EditSessionInfo {
+  handle: string;
   formattedCode: string;
-  sessionId: string;
-  key: string;
-  tvToken: string;
-  baseUrl: string;
   editUrl: string;
   qrSvg: string;
   rev: number;
@@ -475,7 +473,8 @@ export interface RecordingItem {
   bytesWritten: number;
   note: string;
   positionMs: number;
-  streamUrl: string;
+  /** Whether a stream address is stored; the address itself never reaches the UI (P1-23). */
+  hasStream: boolean;
   userAgent: string;
   referrer: string;
 }
