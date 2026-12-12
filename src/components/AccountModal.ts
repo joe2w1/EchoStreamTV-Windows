@@ -14,8 +14,15 @@ export function openAddAccountModal(initialMode: AccountModalMode = "xtream", on
   let pollTimer: number | null = null;
   let session: PairingSessionInfo | null = null;
 
+  // Drop the Rust-side pairing session the UI no longer polls.
+  const forgetSession = () => {
+    if (session) void api.cancelRelayPairing(session.handle).catch(() => {});
+    session = null;
+  };
+
   const close = () => {
     if (pollTimer !== null) window.clearInterval(pollTimer);
+    forgetSession();
     backdrop.remove();
     store.popModal("account");
   };
@@ -37,6 +44,7 @@ export function openAddAccountModal(initialMode: AccountModalMode = "xtream", on
       window.clearInterval(pollTimer);
       pollTimer = null;
     }
+    forgetSession();
     clear(tabs);
     clear(body);
 
@@ -167,6 +175,7 @@ export function openAddAccountModal(initialMode: AccountModalMode = "xtream", on
 
       const startQr = async () => {
         if (pollTimer !== null) window.clearInterval(pollTimer);
+        forgetSession();
         refreshBtn.disabled = true;
         clear(qrBox);
         linkBtn.classList.add("hidden");
@@ -193,7 +202,7 @@ export function openAddAccountModal(initialMode: AccountModalMode = "xtream", on
           pollTimer = window.setInterval(async () => {
             if (!session) return;
             try {
-              const res = await api.pollRelayPairing(session.baseUrl, session.pairingId, session.key);
+              const res = await api.pollRelayPairing(session.handle);
               if (res.status === "received" && res.account) {
                 if (pollTimer !== null) window.clearInterval(pollTimer);
                 close();

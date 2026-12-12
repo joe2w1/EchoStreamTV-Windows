@@ -16,6 +16,12 @@ export function createSetupWizard(
   let pollTimer: number | null = null;
   let session: PairingSessionInfo | null = null;
 
+  // Drop the Rust-side pairing session the UI no longer polls.
+  const forgetSession = () => {
+    if (session) void api.cancelRelayPairing(session.handle).catch(() => {});
+    session = null;
+  };
+
   const wizardBrand = el("div", "setup-brand");
   const iconImg = el("img", "setup-icon-img") as HTMLImageElement;
   iconImg.src = logoIcon;
@@ -44,6 +50,7 @@ export function createSetupWizard(
 
   const finish = async () => {
     if (pollTimer !== null) window.clearInterval(pollTimer);
+    forgetSession();
     if (isInstallerMode) {
       await api.finishInstallerSetup();
     } else {
@@ -58,6 +65,7 @@ export function createSetupWizard(
       window.clearInterval(pollTimer);
       pollTimer = null;
     }
+    forgetSession();
     clear(tabs);
     clear(body);
 
@@ -158,6 +166,7 @@ export function createSetupWizard(
 
       const startQr = async () => {
         if (pollTimer !== null) window.clearInterval(pollTimer);
+        forgetSession();
         newBtn.disabled = true;
         clear(qrBox);
         status.textContent = "Generating encrypted pairing session...";
@@ -168,7 +177,7 @@ export function createSetupWizard(
           pollTimer = window.setInterval(async () => {
             if (!session) return;
             try {
-              const res = await api.pollRelayPairing(session.baseUrl, session.pairingId, session.key);
+              const res = await api.pollRelayPairing(session.handle);
               if (res.status === "received" && res.account) {
                 if (pollTimer !== null) window.clearInterval(pollTimer);
                 const acc = res.account;

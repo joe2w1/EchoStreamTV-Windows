@@ -23,7 +23,7 @@ export function openRemoteEditModal(onApplied: () => void): void {
     if (pollTimer !== null) window.clearInterval(pollTimer);
     if (session) {
       try {
-        await api.endRemoteEditSession(session.baseUrl, session.sessionId, session.tvToken);
+        await api.endRemoteEditSession(session.handle);
       } catch {
         // ignore
       }
@@ -100,13 +100,7 @@ export function openRemoteEditModal(onApplied: () => void): void {
       if (!session) return;
       setBusy(true);
       try {
-        await api.ackRemoteEditChange(
-          session.baseUrl,
-          session.sessionId,
-          session.tvToken,
-          batch.n,
-          "discarded"
-        );
+        await api.ackRemoteEditChange(session.handle, batch.n, "discarded");
       } catch {
         // ignore ack failure on discard
       }
@@ -131,20 +125,8 @@ export function openRemoteEditModal(onApplied: () => void): void {
         }
         const count = await api.applyRemoteEditBatch(batch.validOps);
         currentRev += 1;
-        await api.uploadRemoteEditSnapshot(
-          session.baseUrl,
-          session.sessionId,
-          session.key,
-          session.tvToken,
-          currentRev
-        );
-        await api.ackRemoteEditChange(
-          session.baseUrl,
-          session.sessionId,
-          session.tvToken,
-          batch.n,
-          "applied"
-        );
+        await api.uploadRemoteEditSnapshot(session.handle, currentRev);
+        await api.ackRemoteEditChange(session.handle, batch.n, "applied");
         await store.reloadCatalogData();
         onApplied();
         activeBatch = null;
@@ -174,13 +156,7 @@ export function openRemoteEditModal(onApplied: () => void): void {
       pollTimer = window.setInterval(async () => {
         if (!session || closed) return;
         try {
-          const batches = await api.pollRemoteEditChanges(
-            session.baseUrl,
-            session.sessionId,
-            session.key,
-            session.tvToken,
-            lastSeenN
-          );
+          const batches = await api.pollRemoteEditChanges(session.handle, lastSeenN);
           if (!batches.length || closed) return;
 
           for (const b of batches) {
@@ -190,13 +166,7 @@ export function openRemoteEditModal(onApplied: () => void): void {
 
             if (!b.validOps.length) {
               try {
-                await api.ackRemoteEditChange(
-                  session.baseUrl,
-                  session.sessionId,
-                  session.tvToken,
-                  b.n,
-                  "discarded"
-                );
+                await api.ackRemoteEditChange(session.handle, b.n, "discarded");
               } catch {
                 // ignore
               }

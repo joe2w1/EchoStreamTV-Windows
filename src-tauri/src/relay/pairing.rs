@@ -6,14 +6,13 @@ use serde_json::Value;
 
 use crate::error::{AppError, AppResult};
 use crate::relay::crypto::{decrypt_v1, new_pairing, SealedBlob};
-use crate::relay::RELAY_BASE_URLS;
+use crate::relay::{ensure_allowed_base, relay_base_urls, RelaySession};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PairingSessionInfo {
-    pub pairing_id: String,
-    pub key: String,
-    pub base_url: String,
+    /// Opaque id for the session kept in Rust; the key and relay address never reach the UI.
+    pub handle: String,
     pub link_url: String,
     pub qr_svg: String,
 }
@@ -47,11 +46,11 @@ pub fn render_qr_svg(url: &str) -> AppResult<String> {
     Ok(svg_str)
 }
 
-pub async fn start_pairing(client: &Client) -> AppResult<PairingSessionInfo> {
+pub async fn start_pairing(client: &Client) -> AppResult<(PairingSessionInfo, RelaySession)> {
     let keys = new_pairing();
     let mut last_err = String::from("Could not reach Cloudflare relay");
 
-    for base in RELAY_BASE_URLS {
+    for base in relay_base_urls() {
         let url = format!("{base}/api/p");
         let resp = client
             .post(&url)
@@ -63,13 +62,14 @@ pub async fn start_pairing(client: &Client) -> AppResult<PairingSessionInfo> {
             Ok(r) if r.status().as_u16() == 201 => {
                 let link_url = format!("{base}/p/{}#k={}", keys.pairing_id, keys.key_b64u);
                 let qr_svg = render_qr_svg(&link_url)?;
-                return Ok(PairingSessionInfo {
-                    pairing_id: keys.pairing_id,
-                    key: keys.key_b64u,
-                    base_url: base.to_string(),
-                    link_url,
-                    qr_svg,
-                });
+                return Ok((
+                    PairingSessionInfo { handle: String::new(), link_url, qr_svg },
+                    RelaySession::Pairing {
+                        base_url: base.to_string(),
+                        pairing_id: keys.pairing_id,
+                        key: keys.key_b64u,
+                    },
+                ));
             }
             Ok(r) => {
                 last_err = format!("Relay {base} returned HTTP {}", r.status());
@@ -152,6 +152,7 @@ pub async fn poll_pairing(
     pairing_id: &str,
     key_b64u: &str,
 ) -> AppResult<PairingPollResponse> {
+    ensure_allowed_base(base_url)?;
     let url = format!("{base_url}/api/p/{pairing_id}");
     let resp = client.get(&url).send().await?;
     let code = resp.status().as_u16();

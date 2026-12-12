@@ -11,7 +11,7 @@ use crate::relay::crypto::{
     decrypt_v1, derive_edit_session, encrypt_v1, format_edit_code, new_edit_code, SealedBlob,
 };
 use crate::relay::pairing::render_qr_svg;
-use crate::relay::RELAY_BASE_URLS;
+use crate::relay::{ensure_allowed_base, relay_base_urls, RelaySession};
 
 const EDIT_PIECE_CHARS: usize = 60_000;
 const EDIT_MAX_PIECES: usize = 64;
@@ -19,11 +19,9 @@ const EDIT_MAX_PIECES: usize = 64;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EditSessionInfo {
+    /// Opaque id for the session kept in Rust; the key, token and relay address stay there.
+    pub handle: String,
     pub formatted_code: String,
-    pub session_id: String,
-    pub key: String,
-    pub tv_token: String,
-    pub base_url: String,
     pub edit_url: String,
     pub qr_svg: String,
     pub rev: u32,
@@ -42,12 +40,13 @@ pub struct ParsedEditBatch {
 pub async fn start_edit_session(
     client: &Client,
     snapshot_json: &Value,
-) -> AppResult<EditSessionInfo> {
+) -> AppResult<(EditSessionInfo, RelaySession)> {
     let code = new_edit_code();
     let (session_id, key) = derive_edit_session(&code);
     let mut last_err = String::from("Could not reach relay");
 
-    for base in RELAY_BASE_URLS {
+    for base in relay_base_urls() {
+        let base = base.as_str();
         let resp = client
             .post(format!("{base}/api/e"))
             .json(&serde_json::json!({ "sessionId": session_id }))
@@ -69,16 +68,10 @@ pub async fn start_edit_session(
                 let edit_url = format!("{base}/e#c={code}");
                 let qr_svg = render_qr_svg(&edit_url)?;
 
-                return Ok(EditSessionInfo {
-                    formatted_code,
-                    session_id,
-                    key,
-                    tv_token,
-                    base_url: base.to_string(),
-                    edit_url,
-                    qr_svg,
-                    rev: 1,
-                });
+                return Ok((
+                    EditSessionInfo { handle: String::new(), formatted_code, edit_url, qr_svg, rev: 1 },
+                    RelaySession::Edit { base_url: base.to_string(), session_id, key, tv_token },
+                ));
             }
             Ok(r) => last_err = format!("Relay {base} HTTP {}", r.status()),
             Err(e) => last_err = format!("Relay {base} error: {e}"),
@@ -122,6 +115,7 @@ pub async fn upload_snapshot(
     rev: u32,
     snapshot_json: &Value,
 ) -> AppResult<()> {
+    ensure_allowed_base(base)?;
     let envelope = serde_json::json!({
         "v": 1,
         "kind": "snapshot",
@@ -287,6 +281,7 @@ pub async fn poll_edit_changes(
     tv_token: &str,
     after: u32,
 ) -> AppResult<Vec<ParsedEditBatch>> {
+    ensure_allowed_base(base)?;
     let url = format!("{base}/api/e/{session_id}/changes?after={after}");
     let resp = client.get(&url).bearer_auth(tv_token).send().await?;
     if !resp.status().is_success() {
@@ -326,6 +321,7 @@ pub async fn ack_edit_change(
     n: u32,
     state: &str,
 ) -> AppResult<()> {
+    ensure_allowed_base(base)?;
     let url = format!("{base}/api/e/{session_id}/changes/{n}");
     let _ = client
         .post(&url)
@@ -342,6 +338,7 @@ pub async fn end_edit_session(
     session_id: &str,
     tv_token: &str,
 ) -> AppResult<()> {
+    ensure_allowed_base(base)?;
     let url = format!("{base}/api/e/{session_id}");
     let _ = client.delete(&url).bearer_auth(tv_token).send().await?;
     Ok(())

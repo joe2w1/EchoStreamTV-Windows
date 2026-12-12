@@ -324,9 +324,7 @@ export interface VodWatchlistEntry {
 }
 
 export interface PairingSessionInfo {
-  pairingId: string;
-  key: string;
-  baseUrl: string;
+  handle: string;
   linkUrl: string;
   qrSvg: string;
 }
@@ -345,11 +343,8 @@ export interface PairingPollResponse {
 }
 
 export interface EditSessionInfo {
+  handle: string;
   formattedCode: string;
-  sessionId: string;
-  key: string;
-  tvToken: string;
-  baseUrl: string;
   editUrl: string;
   qrSvg: string;
   rev: number;
