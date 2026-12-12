@@ -6,6 +6,30 @@ pub const CHANNEL_MEMORY_MAX: usize = 200;
 pub const CHANNEL_MEMORY_SETTINGS_KEY: &str = "channel_memory_v1";
 
 pub const BUSY_SLOT_DELAYS_SEC: [u64; 4] = [3, 6, 10, 15];
+
+/// Reconnect budget for one playback session, shared by stream drops and busy-slot waits (P1-12).
+pub const RECONNECT_MAX_ATTEMPTS: u32 = 6;
+pub const RECONNECT_DELAYS_SEC: [u64; RECONNECT_MAX_ATTEMPTS as usize] = [2, 4, 8, 16, 30, 30];
+
+/// Delay before reconnect attempt `attempt` (1-based), or `None` once the budget is spent.
+pub fn reconnect_delay_sec(attempt: u32) -> Option<u64> {
+    if attempt == 0 || attempt > RECONNECT_MAX_ATTEMPTS {
+        return None;
+    }
+    Some(RECONNECT_DELAYS_SEC[(attempt - 1) as usize])
+}
+
+/// A dropped stream is reconnected only if this session played and auto-reconnect is on; a
+/// stream that never started fails with a Retry action instead (P1-12).
+pub fn should_reconnect(has_played_this_session: bool, auto_reconnect: bool) -> bool {
+    has_played_this_session && auto_reconnect
+}
+
+/// A VOD "end of file" more than 15 s before the known duration is a dropped connection, not
+/// the end of the movie (P1-12).
+pub fn vod_eof_is_premature(last_pos_sec: f64, duration_sec: f64) -> bool {
+    duration_sec > 0.0 && last_pos_sec >= 0.0 && last_pos_sec < duration_sec - 15.0
+}
 pub const OWN_STREAM_RELEASE_SEC: u64 = 480;
 pub const OWN_STREAM_RETRY_MIN_SEC: u64 = 20;
 
@@ -441,6 +465,26 @@ mod tests {
         for kind in emitted {
             assert!(PROBLEM_KINDS.contains(&kind.as_str()), "{kind} is reported but not in PROBLEM_KINDS");
         }
+    }
+
+    #[test]
+    fn reconnect_budget_is_six_attempts_capped_at_30_s() {
+        let delays: Vec<u64> = (1..=6).map(|a| reconnect_delay_sec(a).unwrap()).collect();
+        assert_eq!(delays, vec![2, 4, 8, 16, 30, 30]);
+        assert_eq!(delays.iter().sum::<u64>(), 90);
+        assert_eq!(reconnect_delay_sec(0), None);
+        assert_eq!(reconnect_delay_sec(7), None);
+        assert!(should_reconnect(true, true));
+        assert!(!should_reconnect(false, true), "a first-load failure is terminal");
+        assert!(!should_reconnect(true, false));
+    }
+
+    #[test]
+    fn premature_vod_eof() {
+        assert!(vod_eof_is_premature(300.0, 600.0));
+        assert!(!vod_eof_is_premature(590.0, 600.0));
+        assert!(!vod_eof_is_premature(300.0, 0.0), "unknown duration: trust the EOF");
+        assert!(!vod_eof_is_premature(-1.0, 600.0));
     }
 
     #[test]

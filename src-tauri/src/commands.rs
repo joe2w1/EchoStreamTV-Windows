@@ -2044,6 +2044,13 @@ pub async fn play_recording(state: State<'_, AppState>, id: String) -> AppResult
     .await
 }
 
+/// The Retry action after a playback error: plays the last target again (P1-12).
+#[tauri::command]
+pub async fn retry_playback(state: State<'_, AppState>) -> AppResult<()> {
+    let player = Arc::clone(&state.player);
+    run_blocking(move || player.retry_primary()).await
+}
+
 #[tauri::command]
 pub async fn stop_playback(state: State<'_, AppState>) -> AppResult<()> {
     let player = Arc::clone(&state.player);

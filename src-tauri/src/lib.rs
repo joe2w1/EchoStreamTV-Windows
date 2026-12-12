@@ -292,6 +292,7 @@ pub fn run() {
             commands::play_vod_movie,
             commands::play_vod_episode,
             commands::stop_playback,
+            commands::retry_playback,
             commands::toggle_pause,
             commands::toggle_mute,
             commands::set_volume,

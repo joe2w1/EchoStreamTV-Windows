@@ -91,7 +91,10 @@ export function createTopHud(onToggleFullscreen: () => void): HTMLElement {
       dot.classList.add("error");
     }
 
-    statusText.textContent = t.state.toUpperCase();
+    statusText.textContent =
+      t.state === "reconnecting" && t.reconnectAttempt > 0
+        ? `RECONNECTING… ATTEMPT ${t.reconnectAttempt} OF ${t.reconnectMax}`
+        : t.state.toUpperCase();
     if (t.state === "error" && t.problemHintShort) {
       codecText.textContent = t.problemHintShort;
     } else {

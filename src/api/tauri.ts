@@ -134,6 +134,7 @@ export const api = {
       seriesId: seriesId ?? null,
     }),
   stopPlayback: () => invoke<void>("stop_playback"),
+  retryPlayback: () => invoke<void>("retry_playback"),
   togglePause: () => invoke<boolean>("toggle_pause"),
   toggleMute: () => invoke<boolean>("toggle_mute"),
   setVolume: (volume: number) => invoke<void>("set_volume", { volume }),
