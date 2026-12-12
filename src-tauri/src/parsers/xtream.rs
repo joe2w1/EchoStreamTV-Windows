@@ -142,6 +142,11 @@ pub fn summarize_provider_status(http_code: i32, body: &str) -> &'static str {
     if max_cons > 0 && active_cons >= max_cons {
         return "connectionLimit";
     }
+    // Login works, the plan is active and a connection is free: the refusal was about the
+    // channel, not the account. Unknown limits (0 or missing) stay "" (P1-14).
+    if max_cons > 0 && status_str.eq_ignore_ascii_case("Active") {
+        return "free";
+    }
     ""
 }
 
@@ -287,7 +292,8 @@ pub async fn test_xtream_connection_with_headers(
                         };
 
                         return ConnectionTestResult {
-                            status: if st.is_empty() { "ok".into() } else { st.into() },
+                            // "free" (P1-14) is a healthy account with a connection to spare.
+                            status: if st.is_empty() || st == "free" { "ok".into() } else { st.into() },
                             summary,
                             resolved_server: Some(cand),
                             expiry_epoch: exp,
@@ -1518,7 +1524,12 @@ mod tests {
             (
                 200,
                 r#"{"user_info":{"auth":1,"status":"Active","active_cons":"0","max_connections":"1"}}"#,
-                "",
+                "free",
+            ),
+            (
+                200,
+                r#"{"user_info":{"auth":1,"status":"Active","active_cons":1,"max_connections":3}}"#,
+                "free",
             ),
             (
                 200,

@@ -339,7 +339,10 @@ export function createBottomBanner(
 
     let pct = 0;
     if (t.errorMessage) {
-      subEl.textContent = `${t.errorMessage}${t.problemHint ? " — " + t.problemHint : ""}`;
+      // The backend already appends the long hint to errorMessage (with_problem_hint), so only
+      // add it here for messages that lack it, or it shows twice.
+      const needsHint = t.problemHint && !t.errorMessage.includes(t.problemHint);
+      subEl.textContent = `${t.errorMessage}${needsHint ? " — " + t.problemHint : ""}`;
       pct = t.duration > 0 ? Math.min(100, (t.timePos / t.duration) * 100) : 0;
     } else if (t.isCatchup) {
       const totalDur =
