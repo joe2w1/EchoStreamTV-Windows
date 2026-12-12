@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::sync::Mutex;
+use parking_lot::Mutex;
 
 pub const MAX_MULTIVIEW_TILES: usize = 9;
 
@@ -214,8 +214,8 @@ mod win_impl {
         let _guard = SyncGuard(&state.syncing);
 
         let main = HWND(state.main_hwnd as *mut _);
-        let primary_opt = *state.primary_hwnd.lock().unwrap();
-        let tiles_copy = *state.tile_hwnds.lock().unwrap();
+        let primary_opt = *state.primary_hwnd.lock();
+        let tiles_copy = *state.tile_hwnds.lock();
 
         unsafe {
             if IsIconic(main).as_bool() || !IsWindowVisible(main).as_bool() {
@@ -258,7 +258,7 @@ mod win_impl {
                 }
             }
 
-            let rects = *state.tile_rects.lock().unwrap();
+            let rects = *state.tile_rects.lock();
             for (i, h_opt) in tiles_copy.iter().enumerate() {
                 if let Some(t) = *h_opt {
                     let t_hwnd = HWND(t as *mut _);
@@ -282,12 +282,12 @@ mod win_impl {
     }
 
     fn destroy_host_windows(state: &HostSyncState) {
-        if let Some(h) = state.primary_hwnd.lock().unwrap().take() {
+        if let Some(h) = state.primary_hwnd.lock().take() {
             unsafe {
                 let _ = DestroyWindow(HWND(h as *mut _));
             }
         }
-        let mut tiles = state.tile_hwnds.lock().unwrap();
+        let mut tiles = state.tile_hwnds.lock();
         for slot in tiles.iter_mut() {
             if let Some(h) = slot.take() {
                 unsafe {
@@ -306,18 +306,18 @@ mod win_impl {
         _dw_ref_data: usize,
     ) -> LRESULT {
         let key = hwnd.0 as isize;
-        let state_opt = host_map().lock().unwrap().get(&key).cloned();
+        let state_opt = host_map().lock().get(&key).cloned();
 
         if msg == WM_DESTROY {
             if let Some(state) = state_opt {
-                if let Some(hook) = state.pre_destroy_hook.lock().unwrap().take() {
+                if let Some(hook) = state.pre_destroy_hook.lock().take() {
                     hook();
                 }
                 destroy_host_windows(&state);
                 if state.subclass_installed.swap(false, Ordering::SeqCst) {
                     let _ = RemoveWindowSubclass(hwnd, Some(main_subclass_proc), SUBCLASS_ID);
                 }
-                host_map().lock().unwrap().remove(&key);
+                host_map().lock().remove(&key);
             }
             return DefSubclassProc(hwnd, msg, wparam, lparam);
         }
@@ -392,7 +392,6 @@ mod win_impl {
             if parent_hwnd != 0 {
                 host_map()
                     .lock()
-                    .unwrap()
                     .insert(parent_hwnd, Arc::clone(&state));
                 unsafe {
                     if SetWindowSubclass(
@@ -412,7 +411,7 @@ mod win_impl {
         }
 
         pub fn set_pre_destroy_hook(&self, hook: impl Fn() + Send + Sync + 'static) {
-            *self.state.pre_destroy_hook.lock().unwrap() = Some(Box::new(hook));
+            *self.state.pre_destroy_hook.lock() = Some(Box::new(hook));
         }
 
         fn post_sync(&self) {
@@ -429,7 +428,7 @@ mod win_impl {
         }
 
         pub fn ensure_primary_hwnd(&self) -> Option<isize> {
-            *self.state.primary_hwnd.lock().unwrap()
+            *self.state.primary_hwnd.lock()
         }
 
         pub fn set_primary_visible(&self, visible: bool) {
@@ -438,7 +437,7 @@ mod win_impl {
         }
 
         pub fn set_primary_rendering_active(&self, active: bool) {
-            if let Some(h) = *self.state.primary_hwnd.lock().unwrap() {
+            if let Some(h) = *self.state.primary_hwnd.lock() {
                 unsafe {
                     SetWindowLongPtrW(HWND(h as *mut _), GWLP_USERDATA, if active { 1 } else { 0 });
                 }
@@ -475,12 +474,12 @@ mod win_impl {
                 return None;
             }
             {
-                let mut rects = self.state.tile_rects.lock().unwrap();
+                let mut rects = self.state.tile_rects.lock();
                 rects[index] = rect;
             }
             self.state.tile_visible[index].store(true, Ordering::SeqCst);
             self.post_sync();
-            self.state.tile_hwnds.lock().unwrap()[index]
+            self.state.tile_hwnds.lock()[index]
         }
 
         pub fn update_tile_rect_if_visible(&self, index: usize, rect: VideoRect) {
@@ -488,7 +487,7 @@ mod win_impl {
                 return;
             }
             {
-                let mut rects = self.state.tile_rects.lock().unwrap();
+                let mut rects = self.state.tile_rects.lock();
                 rects[index] = rect;
             }
             self.post_sync();
@@ -499,7 +498,7 @@ mod win_impl {
                 return;
             }
             self.state.tile_visible[index].store(false, Ordering::SeqCst);
-            if let Some(h) = self.state.tile_hwnds.lock().unwrap()[index] {
+            if let Some(h) = self.state.tile_hwnds.lock()[index] {
                 unsafe {
                     SetWindowLongPtrW(HWND(h as *mut _), GWLP_USERDATA, 0);
                 }
@@ -511,7 +510,7 @@ mod win_impl {
             if active_count >= MAX_MULTIVIEW_TILES {
                 return;
             }
-            let hwnds = *self.state.tile_hwnds.lock().unwrap();
+            let hwnds = *self.state.tile_hwnds.lock();
             for i in active_count..MAX_MULTIVIEW_TILES {
                 self.state.tile_visible[i].store(false, Ordering::SeqCst);
                 if let Some(h) = hwnds[i] {
@@ -527,7 +526,7 @@ mod win_impl {
             if index >= MAX_MULTIVIEW_TILES {
                 return;
             }
-            if let Some(h) = self.state.tile_hwnds.lock().unwrap()[index] {
+            if let Some(h) = self.state.tile_hwnds.lock()[index] {
                 unsafe {
                     SetWindowLongPtrW(HWND(h as *mut _), GWLP_USERDATA, if active { 1 } else { 0 });
                 }
@@ -558,7 +557,7 @@ mod win_impl {
         fn drop(&mut self) {
             let key = self.state.main_hwnd;
             if key != 0 {
-                host_map().lock().unwrap().remove(&key);
+                host_map().lock().remove(&key);
                 if self.state.subclass_installed.swap(false, Ordering::SeqCst) {
                     unsafe {
                         let _ = RemoveWindowSubclass(

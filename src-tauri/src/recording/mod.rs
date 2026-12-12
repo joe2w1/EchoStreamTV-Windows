@@ -4,7 +4,8 @@ pub mod recorder;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use parking_lot::Mutex;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use chrono::{DateTime, Local};
@@ -70,7 +71,7 @@ impl DvrManager {
 
     pub fn active_share_url_for_channel(&self, channel_id: &str) -> Option<String> {
         let rec_id = {
-            let g = self.active.lock().unwrap();
+            let g = self.active.lock();
             g.iter()
                 .find(|(_, job)| job.channel_id == channel_id)
                 .map(|(id, _)| id.clone())
@@ -110,7 +111,7 @@ impl DvrManager {
                 continue;
             }
             if item.start_utc_ms <= now && now < item.stop_utc_ms {
-                let already_active = self.active.lock().unwrap().contains_key(&item.id);
+                let already_active = self.active.lock().contains_key(&item.id);
                 if !already_active {
                     self.start_recording_job(item);
                 }
@@ -135,7 +136,7 @@ impl DvrManager {
 
         let stop_flag = Arc::new(AtomicBool::new(false));
         {
-            let mut g = self.active.lock().unwrap();
+            let mut g = self.active.lock();
             if g.contains_key(&item.id) {
                 return;
             }
@@ -181,7 +182,7 @@ impl DvrManager {
             )
             .await;
 
-            mgr.active.lock().unwrap().remove(&rec_id);
+            mgr.active.lock().remove(&rec_id);
 
             let final_state = if res.bytes == 0 {
                 "failed"
@@ -202,7 +203,7 @@ impl DvrManager {
 
     pub async fn stop_recording(&self, id: &str) -> AppResult<()> {
         let was_active = {
-            let g = self.active.lock().unwrap();
+            let g = self.active.lock();
             if let Some(job) = g.get(id) {
                 job.stop_flag.store(true, Ordering::Relaxed);
                 true

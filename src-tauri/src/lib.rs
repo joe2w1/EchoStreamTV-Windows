@@ -8,8 +8,9 @@ pub mod recording;
 pub mod relay;
 pub mod security;
 
+use parking_lot::RwLock;
 use std::collections::HashMap;
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 use std::time::Duration;
 
 use reqwest::Client;
@@ -21,8 +22,49 @@ use crate::db::sqlite::Database;
 use crate::player::manager::PlayerManager;
 use crate::security::vault::ZeroizingSourceCredentials;
 
+/// Debug aid (P1-17, feature `deadlock_detection`): every 10 s, asks parking_lot for lock cycles
+/// and appends any it finds, with each thread's backtrace, to `deadlock_report.txt` in the data
+/// directory (and stderr). Never compiled into a normal build.
+#[cfg(feature = "deadlock_detection")]
+fn spawn_deadlock_detector() {
+    let _ = std::thread::Builder::new()
+        .name("deadlock-detector".into())
+        .spawn(|| loop {
+            std::thread::sleep(Duration::from_secs(10));
+            let cycles = parking_lot::deadlock::check_deadlock();
+            if cycles.is_empty() {
+                continue;
+            }
+            let mut report = format!(
+                "{} lock cycle(s) detected at {}\n",
+                cycles.len(),
+                chrono::Local::now().to_rfc3339()
+            );
+            for (i, threads) in cycles.iter().enumerate() {
+                report.push_str(&format!("cycle {i}:\n"));
+                for t in threads {
+                    report.push_str(&format!("  thread {:?}\n{:?}\n", t.thread_id(), t.backtrace()));
+                }
+            }
+            eprintln!("{report}");
+            if let Ok(dir) = app_data_dir() {
+                use std::io::Write;
+                if let Ok(mut f) = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(dir.join("deadlock_report.txt"))
+                {
+                    let _ = f.write_all(report.as_bytes());
+                }
+            }
+        });
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    #[cfg(feature = "deadlock_detection")]
+    spawn_deadlock_detector();
+
     let installer_setup_mode = std::env::args().any(|a| a == "--installer-setup");
 
     tauri::Builder::default()
@@ -99,7 +141,7 @@ pub fn run() {
                     player_for_events.sync_video_bounds();
                     if win_for_events.is_minimized().unwrap_or(false) {
                         player_for_events.stop_multiview();
-                        if playback_for_events.read().unwrap().pause_on_minimize {
+                        if playback_for_events.read().pause_on_minimize {
                             player_for_events.stop_primary();
                         }
                     }
@@ -146,7 +188,6 @@ pub fn run() {
                         let creds = {
                             let cached = creds_cache_for_warm
                                 .read()
-                                .unwrap()
                                 .get(&src.id)
                                 .map(|z| z.clone_inner());
                             if let Some(c) = cached {
@@ -161,7 +202,7 @@ pub fn run() {
                                 .and_then(|r| r.ok())
                                 .flatten();
                                 if let Some(ref c) = loaded {
-                                    creds_cache_for_warm.write().unwrap().insert(
+                                    creds_cache_for_warm.write().insert(
                                         src.id.clone(),
                                         ZeroizingSourceCredentials::new(c.clone()),
                                     );

@@ -3,7 +3,8 @@ use std::fs::{self, File};
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use parking_lot::Mutex;
+use std::sync::Arc;
 use std::time::Duration;
 
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, REFERER, USER_AGENT};
@@ -272,7 +273,6 @@ impl TimeshiftBuffer {
     pub fn segments_now(&self) -> Vec<TimeshiftSegment> {
         self.inner
             .lock()
-            .unwrap()
             .segments
             .iter()
             .cloned()
@@ -282,7 +282,6 @@ impl TimeshiftBuffer {
     pub fn duration_ms(&self) -> i64 {
         self.inner
             .lock()
-            .unwrap()
             .segments
             .iter()
             .map(|s| s.duration_ms)
@@ -290,11 +289,11 @@ impl TimeshiftBuffer {
     }
 
     pub fn is_closed(&self) -> bool {
-        self.inner.lock().unwrap().closed
+        self.inner.lock().closed
     }
 
     pub fn stream_restarted(&self) {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.inner.lock();
         if g.out.is_some() {
             let last = g.last_pts;
             g.finish_segment(last);
@@ -304,7 +303,7 @@ impl TimeshiftBuffer {
     }
 
     pub fn append(&self, data: &[u8]) {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.inner.lock();
         if g.closed || data.is_empty() {
             return;
         }
@@ -374,7 +373,7 @@ impl TimeshiftBuffer {
     }
 
     pub fn playlist(&self) -> String {
-        let g = self.inner.lock().unwrap();
+        let g = self.inner.lock();
         let max_dur = g
             .segments
             .iter()
@@ -404,7 +403,6 @@ impl TimeshiftBuffer {
     pub fn segment_file(&self, index: u64) -> Option<PathBuf> {
         self.inner
             .lock()
-            .unwrap()
             .segments
             .iter()
             .find(|s| s.index == index)
@@ -412,7 +410,7 @@ impl TimeshiftBuffer {
     }
 
     pub fn close(&self) {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.inner.lock();
         if g.out.is_some() {
             let last = g.last_pts;
             g.finish_segment(last);
@@ -421,7 +419,7 @@ impl TimeshiftBuffer {
     }
 
     pub fn delete(&self) {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.inner.lock();
         g.closed = true;
         g.out = None;
         g.current_file = None;
@@ -535,7 +533,7 @@ impl TimeshiftFeeder {
 
     pub fn stop(&self) {
         self.cancelled.store(true, Ordering::Relaxed);
-        if let Some(h) = self.handle.lock().unwrap().take() {
+        if let Some(h) = self.handle.lock().take() {
             h.abort();
         }
     }

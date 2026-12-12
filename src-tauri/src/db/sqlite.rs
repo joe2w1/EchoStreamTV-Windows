@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use parking_lot::{Mutex, MutexGuard};
 use std::time::Instant;
 
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
@@ -114,15 +114,15 @@ impl Database {
 
     fn read_conn(&self) -> MutexGuard<'_, Connection> {
         if self.readers.is_empty() {
-            self.writer.lock().unwrap()
+            self.writer.lock()
         } else {
             let idx = self.read_idx.fetch_add(1, Ordering::Relaxed) % self.readers.len();
-            self.readers[idx].lock().unwrap()
+            self.readers[idx].lock()
         }
     }
 
     pub fn upsert_source(&self, s: &SourceSummary) -> AppResult<()> {
-        let conn = self.writer.lock().unwrap();
+        let conn = self.writer.lock();
         if s.is_primary {
             conn.execute("UPDATE sources SET is_primary = 0 WHERE id != ?1", params![s.id])?;
         }
@@ -208,7 +208,7 @@ impl Database {
     }
 
     pub fn update_source_epg_flag(&self, source_id: &str, has_epg: bool) -> AppResult<()> {
-        let conn = self.writer.lock().unwrap();
+        let conn = self.writer.lock();
         conn.execute(
             "UPDATE sources SET has_epg_url = ?2 WHERE id = ?1",
             params![source_id, has_epg as i32],
@@ -223,7 +223,7 @@ impl Database {
         max_connections: Option<i32>,
         server_offset_sec: i32,
     ) -> AppResult<()> {
-        let conn = self.writer.lock().unwrap();
+        let conn = self.writer.lock();
         conn.execute(
             "UPDATE sources SET expiry_epoch = ?2, max_connections = ?3, server_offset_sec = ?4 WHERE id = ?1",
             params![source_id, expiry_epoch, max_connections, server_offset_sec],
@@ -260,7 +260,7 @@ impl Database {
     }
 
     pub fn delete_source(&self, source_id: &str) -> AppResult<()> {
-        let mut conn = self.writer.lock().unwrap();
+        let mut conn = self.writer.lock();
         let tx = conn.transaction()?;
         tx.execute("DELETE FROM channels_fts WHERE source_id = ?1", params![source_id])?;
         tx.execute("DELETE FROM vod_fts WHERE source_id = ?1", params![source_id])?;
@@ -271,7 +271,7 @@ impl Database {
     }
 
     pub fn set_source_active(&self, source_id: &str, active: bool) -> AppResult<()> {
-        let conn = self.writer.lock().unwrap();
+        let conn = self.writer.lock();
         if !active {
             let other_active: i64 = conn.query_row(
                 "SELECT COUNT(*) FROM sources WHERE is_active = 1 AND id != ?1",
@@ -292,7 +292,7 @@ impl Database {
     }
 
     pub fn set_source_primary(&self, source_id: &str) -> AppResult<()> {
-        let mut conn = self.writer.lock().unwrap();
+        let mut conn = self.writer.lock();
         let tx = conn.transaction()?;
         tx.execute("UPDATE sources SET is_primary = 0", [])?;
         tx.execute(
@@ -341,7 +341,7 @@ impl Database {
         let (prev_group_hidden, prev_hls_fallback) = self.load_preserved_catalog_flags(source_id)?;
         let encrypted_urls = encrypt_channel_urls(channels)?;
 
-        let mut conn = self.writer.lock().unwrap();
+        let mut conn = self.writer.lock();
         let tx = conn.transaction()?;
         insert_groups_and_channels_tx(
             &tx,
@@ -376,7 +376,7 @@ impl Database {
             encrypted_vod_urls.push(vault::encrypt_db_secret(item.url.as_bytes())?);
         }
 
-        let mut conn = self.writer.lock().unwrap();
+        let mut conn = self.writer.lock();
         let tx = conn.transaction()?;
         insert_groups_and_channels_tx(
             &tx,
@@ -471,7 +471,7 @@ impl Database {
     }
 
     pub fn set_group_hidden(&self, group_id: &str, hidden: bool) -> AppResult<()> {
-        let conn = self.writer.lock().unwrap();
+        let conn = self.writer.lock();
         conn.execute(
             "UPDATE groups SET is_hidden = ?2 WHERE id = ?1",
             params![group_id, hidden as i32],
@@ -480,7 +480,7 @@ impl Database {
     }
 
     pub fn bulk_set_groups_hidden(&self, updates: &[(String, bool)]) -> AppResult<()> {
-        let mut conn = self.writer.lock().unwrap();
+        let mut conn = self.writer.lock();
         let tx = conn.transaction()?;
         {
             let mut stmt = tx.prepare_cached("UPDATE groups SET is_hidden = ?2 WHERE id = ?1")?;
@@ -872,7 +872,7 @@ impl Database {
             encrypted_urls.push(vault::encrypt_db_secret(item.url.as_bytes())?);
         }
 
-        let mut conn = self.writer.lock().unwrap();
+        let mut conn = self.writer.lock();
         let tx = conn.transaction()?;
         insert_m3u_vod_items_tx(&tx, source_id, items, &encrypted_urls)?;
         tx.commit()?;
@@ -880,7 +880,7 @@ impl Database {
     }
 
     pub fn clear_m3u_vod_items(&self, source_id: &str) -> AppResult<()> {
-        let mut conn = self.writer.lock().unwrap();
+        let mut conn = self.writer.lock();
         let tx = conn.transaction()?;
         tx.execute(
             "DELETE FROM vod_fts WHERE source_id = ?1 AND origin = 'm3u'",
@@ -1224,7 +1224,7 @@ impl Database {
     }
 
     pub fn unhide_all_channels_and_groups(&self) -> AppResult<usize> {
-        let mut conn = self.writer.lock().unwrap();
+        let mut conn = self.writer.lock();
         let tx = conn.transaction()?;
         let g = tx.execute("UPDATE groups SET is_hidden = 0 WHERE is_hidden != 0", [])?;
         let c = tx.execute(
@@ -1286,7 +1286,7 @@ impl Database {
     }
 
     pub fn set_channel_hls_fallback(&self, channel_id: &str, enabled: bool) -> AppResult<()> {
-        let conn = self.writer.lock().unwrap();
+        let conn = self.writer.lock();
         conn.execute(
             "UPDATE channels SET hls_audio_fallback = ?2 WHERE id = ?1",
             params![channel_id, enabled as i32],
@@ -1295,7 +1295,7 @@ impl Database {
     }
 
     pub fn upsert_channel_edit(&self, edit: &ChannelEditInput) -> AppResult<()> {
-        let conn = self.writer.lock().unwrap();
+        let conn = self.writer.lock();
         let existing: Option<(bool, Option<i32>, bool, Option<String>, Option<i32>, bool)> = conn
             .query_row(
                 "SELECT is_favorite, favorite_order, is_hidden, custom_name, group_order, is_locked FROM channel_edits WHERE channel_ref = ?1",
@@ -1425,7 +1425,7 @@ impl Database {
         if ordered_refs.is_empty() {
             return Ok(());
         }
-        let mut conn = self.writer.lock().unwrap();
+        let mut conn = self.writer.lock();
         let tx = conn.transaction()?;
         let sql = if scope == "favorite" {
             "INSERT INTO channel_edits (channel_ref, favorite_order)
@@ -1447,7 +1447,7 @@ impl Database {
     }
 
     pub fn clear_all_channel_locks(&self) -> AppResult<usize> {
-        let conn = self.writer.lock().unwrap();
+        let conn = self.writer.lock();
         let count = conn.execute(
             "UPDATE channel_edits SET is_locked = 0 WHERE is_locked != 0",
             [],
@@ -1469,7 +1469,7 @@ impl Database {
     }
 
     pub fn set_vod_locked(&self, item_key: &str, locked: bool) -> AppResult<()> {
-        let conn = self.writer.lock().unwrap();
+        let conn = self.writer.lock();
         if locked {
             let now_ms = chrono::Utc::now().timestamp_millis();
             conn.execute(
@@ -1483,7 +1483,7 @@ impl Database {
     }
 
     pub fn clear_all_vod_locks(&self) -> AppResult<usize> {
-        let conn = self.writer.lock().unwrap();
+        let conn = self.writer.lock();
         let count = conn.execute("DELETE FROM vod_locks", [])?;
         Ok(count)
     }
@@ -1569,7 +1569,7 @@ impl Database {
     }
 
     pub fn rebuild_channels_fts(&self) -> AppResult<()> {
-        let mut conn = self.writer.lock().unwrap();
+        let mut conn = self.writer.lock();
         let tx = conn.transaction()?;
         rebuild_channels_fts_tx(&tx)?;
         tx.commit()?;
@@ -1600,7 +1600,7 @@ impl Database {
     }
 
     pub fn replace_epg_for_source(&self, source_id: &str, programs: &[EpgProgram]) -> AppResult<()> {
-        let mut conn = self.writer.lock().unwrap();
+        let mut conn = self.writer.lock();
         let tx = conn.transaction()?;
         tx.execute("DELETE FROM epg_fts WHERE source_id = ?1", params![source_id])?;
         tx.execute(
@@ -1613,7 +1613,7 @@ impl Database {
     }
 
     pub fn begin_epg_replace(&self, source_id: &str) -> AppResult<()> {
-        let mut conn = self.writer.lock().unwrap();
+        let mut conn = self.writer.lock();
         let tx = conn.transaction()?;
         tx.execute("DELETE FROM epg_fts WHERE source_id = ?1", params![source_id])?;
         tx.execute(
@@ -1628,7 +1628,7 @@ impl Database {
         if programs.is_empty() {
             return Ok(());
         }
-        let mut conn = self.writer.lock().unwrap();
+        let mut conn = self.writer.lock();
         let tx = conn.transaction()?;
         insert_epg_programs_tx(&tx, programs)?;
         tx.commit()?;
@@ -1643,7 +1643,7 @@ impl Database {
     ) -> AppResult<()> {
         let is_series_i = is_series as i32;
         let kind = if is_series { "series" } else { "movie" };
-        let mut conn = self.writer.lock().unwrap();
+        let mut conn = self.writer.lock();
         let tx = conn.transaction()?;
         tx.execute(
             "DELETE FROM vod_fts WHERE source_id = ?1 AND origin = 'xtream' AND kind = ?2",
@@ -1682,7 +1682,7 @@ impl Database {
         }
         let is_series_i = is_series as i32;
         let kind = if is_series { "series" } else { "movie" };
-        let mut conn = self.writer.lock().unwrap();
+        let mut conn = self.writer.lock();
         let tx = conn.transaction()?;
         let mut cat_names: HashMap<String, String> = HashMap::new();
         {
@@ -1743,7 +1743,7 @@ impl Database {
         is_series: bool,
         synced_at_ms: i64,
     ) -> AppResult<()> {
-        let conn = self.writer.lock().unwrap();
+        let conn = self.writer.lock();
         conn.execute(
             "INSERT INTO vod_cache_meta (source_id, is_series, synced_at_ms)
              VALUES (?1, ?2, ?3)
@@ -2000,7 +2000,7 @@ impl Database {
     }
 
     pub fn record_recent_channel(&self, channel_id: &str, now_ms: i64) -> AppResult<()> {
-        let conn = self.writer.lock().unwrap();
+        let conn = self.writer.lock();
         conn.execute(
             "INSERT INTO recents (channel_id, played_at_ms) VALUES (?1, ?2)
              ON CONFLICT(channel_id) DO UPDATE SET played_at_ms = excluded.played_at_ms",
@@ -2023,7 +2023,7 @@ impl Database {
     }
 
     pub fn save_vod_resume(&self, entry: &VodResumeEntry) -> AppResult<()> {
-        let conn = self.writer.lock().unwrap();
+        let conn = self.writer.lock();
         conn.execute(
             r#"
             INSERT INTO watch_progress (
@@ -2134,7 +2134,7 @@ impl Database {
     }
 
     pub fn delete_watch_progress(&self, item_key: &str) -> AppResult<()> {
-        let conn = self.writer.lock().unwrap();
+        let conn = self.writer.lock();
         conn.execute(
             "DELETE FROM watch_progress WHERE item_key = ?1",
             params![item_key],
@@ -2175,7 +2175,7 @@ impl Database {
         now_ms: i64,
     ) -> AppResult<()> {
         let payload_json = serde_json::to_string(value)?;
-        let conn = self.writer.lock().unwrap();
+        let conn = self.writer.lock();
         conn.execute(
             "INSERT OR REPLACE INTO vod_details_cache (cache_key, source_id, kind, item_id, payload_json, cached_at_ms)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
@@ -3218,7 +3218,7 @@ impl Database {
     }
 
     pub fn toggle_watchlist(&self, entry: &VodWatchlistEntry) -> AppResult<bool> {
-        let conn = self.writer.lock().unwrap();
+        let conn = self.writer.lock();
         let exists: bool = conn
             .query_row(
                 "SELECT 1 FROM vod_watchlist WHERE item_key = ?1",
@@ -3277,7 +3277,7 @@ impl Database {
     }
 
     pub fn add_reminder(&self, rem: &ReminderItem) -> AppResult<()> {
-        let conn = self.writer.lock().unwrap();
+        let conn = self.writer.lock();
         conn.execute(
             "INSERT OR REPLACE INTO reminders (id, channel_id, channel_ref, channel_name, title, start_utc_ms, stop_utc_ms, fired)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
@@ -3320,25 +3320,25 @@ impl Database {
     }
 
     pub fn delete_reminder(&self, id: &str) -> AppResult<()> {
-        let conn = self.writer.lock().unwrap();
+        let conn = self.writer.lock();
         conn.execute("DELETE FROM reminders WHERE id = ?1", params![id])?;
         Ok(())
     }
 
     pub fn mark_reminder_fired(&self, id: &str) -> AppResult<()> {
-        let conn = self.writer.lock().unwrap();
+        let conn = self.writer.lock();
         conn.execute("UPDATE reminders SET fired = 1 WHERE id = ?1", params![id])?;
         Ok(())
     }
 
     pub fn prune_expired_reminders(&self, now_ms: i64) -> AppResult<usize> {
-        let conn = self.writer.lock().unwrap();
+        let conn = self.writer.lock();
         let count = conn.execute("DELETE FROM reminders WHERE stop_utc_ms <= ?1", params![now_ms])?;
         Ok(count)
     }
 
     pub fn upsert_recording(&self, item: &crate::recording::RecordingItem) -> AppResult<()> {
-        let conn = self.writer.lock().unwrap();
+        let conn = self.writer.lock();
         let now_ms = chrono::Utc::now().timestamp_millis();
         conn.execute(
             r#"
@@ -3423,7 +3423,7 @@ impl Database {
         bytes_written: u64,
         note: &str,
     ) -> AppResult<()> {
-        let conn = self.writer.lock().unwrap();
+        let conn = self.writer.lock();
         conn.execute(
             "UPDATE recordings SET status = ?2, bytes_written = ?3, note = ?4 WHERE id = ?1",
             params![id, state, bytes_written as i64, note],
@@ -3432,14 +3432,14 @@ impl Database {
     }
 
     pub fn delete_recording(&self, id: &str) -> AppResult<()> {
-        let conn = self.writer.lock().unwrap();
+        let conn = self.writer.lock();
         conn.execute("DELETE FROM recordings WHERE id = ?1", params![id])?;
         Ok(())
     }
 
     pub fn set_setting<T: serde::Serialize>(&self, key: &str, value: &T) -> AppResult<()> {
         let json = serde_json::to_string(value)?;
-        let conn = self.writer.lock().unwrap();
+        let conn = self.writer.lock();
         conn.execute(
             "INSERT INTO app_settings (key, value_json) VALUES (?1, ?2)
              ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json",
@@ -3472,7 +3472,7 @@ impl Database {
     }
 
     pub fn checkpoint_wal(&self) -> AppResult<()> {
-        let conn = self.writer.lock().unwrap();
+        let conn = self.writer.lock();
         conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
         Ok(())
     }
@@ -4805,7 +4805,7 @@ mod tests {
         {
             let db = Database::open(&db_path).unwrap();
             {
-                let conn = db.writer.lock().unwrap();
+                let conn = db.writer.lock();
                 let enc = vault::encrypt_db_secret(b"http://example.com/movie/legacy.mp4").unwrap();
                 conn.execute(
                     "INSERT INTO channels (id, source_id, group_id, group_title, provider_name, stream_id, stream_url_dpapi)

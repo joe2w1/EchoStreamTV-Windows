@@ -1,6 +1,7 @@
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
-use std::sync::{Arc, Mutex, Weak};
+use parking_lot::Mutex;
+use std::sync::{Arc, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -466,7 +467,6 @@ impl PlayerManager {
     pub fn current_channel_id(&self) -> Option<String> {
         self.state
             .lock()
-            .unwrap()
             .target
             .as_ref()
             .and_then(|t| t.channel_id.clone())
@@ -489,16 +489,16 @@ impl PlayerManager {
     }
 
     pub fn get_telemetry(&self) -> PlayerTelemetry {
-        self.telemetry.lock().unwrap().clone()
+        self.telemetry.lock().clone()
     }
 
     fn emit_telemetry(&self) {
-        let snap = self.telemetry.lock().unwrap().clone();
+        let snap = self.telemetry.lock().clone();
         let _ = self.app.emit("player-telemetry", snap);
     }
 
     fn set_problem_telemetry(&self, state: &str, kind: &str, message: &str) {
-        let mut tel = self.telemetry.lock().unwrap();
+        let mut tel = self.telemetry.lock();
         tel.state = state.into();
         if kind.is_empty() {
             tel.problem_kind.clear();
@@ -534,7 +534,7 @@ impl PlayerManager {
     }
 
     fn current_memory_key(&self) -> Option<String> {
-        let st = self.state.lock().unwrap();
+        let st = self.state.lock();
         st.target
             .as_ref()
             .and_then(|t| t.channel_ref.clone().or_else(|| t.channel_id.clone()))
@@ -717,17 +717,17 @@ impl PlayerManager {
     }
 
     fn stop_timeshift_internal(&self, clear_saved_target: bool) {
-        if let Some(feeder) = self.timeshift_feeder.lock().unwrap().take() {
+        if let Some(feeder) = self.timeshift_feeder.lock().take() {
             feeder.stop();
         }
         self.live_share.set_timeshift(None);
-        if let Some(buf) = self.timeshift_buffer.lock().unwrap().take() {
+        if let Some(buf) = self.timeshift_buffer.lock().take() {
             buf.delete();
         }
         if clear_saved_target {
-            *self.timeshift_live_target.lock().unwrap() = None;
+            *self.timeshift_live_target.lock() = None;
         }
-        let mut tel = self.telemetry.lock().unwrap();
+        let mut tel = self.telemetry.lock();
         tel.timeshift_active = false;
         tel.timeshift_buffered_sec = 0.0;
         tel.timeshift_behind_live_sec = 0.0;
@@ -754,7 +754,7 @@ impl PlayerManager {
         self.host_pool.sync_primary_now();
 
         let wait_ms = {
-            let mut st = self.state.lock().unwrap();
+            let mut st = self.state.lock();
             let now = Instant::now();
             let had_prev = st.target.is_some();
             if had_prev {
@@ -790,14 +790,14 @@ impl PlayerManager {
         };
 
         // Stop active stream immediately outside the mutex
-        let prev_mpv = self.primary_mpv.lock().unwrap().as_ref().map(Arc::clone);
+        let prev_mpv = self.primary_mpv.lock().as_ref().map(Arc::clone);
         if let Some(mpv) = prev_mpv {
             let _ = mpv.set_property_flag("pause", false);
             let _ = mpv.command_async(0, &["stop"]);
         }
 
         {
-            let mut tel = self.telemetry.lock().unwrap();
+            let mut tel = self.telemetry.lock();
             tel.state = if wait_ms > 0 { "slot-wait".into() } else { "loading".into() };
             tel.paused = false;
             tel.channel_id = target.channel_id.clone();
@@ -862,14 +862,14 @@ impl PlayerManager {
         self.host_pool.sync_primary_now();
 
         let (mpv, spawned_new) = {
-            let mut guard = self.primary_mpv.lock().unwrap();
+            let mut guard = self.primary_mpv.lock();
             if self.start_is_stale(gen) {
                 return Ok(());
             }
             if let Some(ref existing) = *guard {
                 (Arc::clone(existing), false)
             } else {
-                let muted = self.telemetry.lock().unwrap().muted;
+                let muted = self.telemetry.lock().muted;
                 let created = self.create_configured_mpv(hwnd, settings, muted, true, false)?;
                 *guard = Some(Arc::clone(&created));
                 (created, true)
@@ -878,7 +878,7 @@ impl PlayerManager {
 
         if spawned_new {
             let new_loop = Self::spawn_event_loop(Arc::clone(self), Arc::clone(&mpv), gen);
-            let prev = self.event_thread.lock().unwrap().replace(new_loop);
+            let prev = self.event_thread.lock().replace(new_loop);
             if let Some(old) = prev {
                 Self::retire_event_loop(old);
             }
@@ -934,7 +934,7 @@ impl PlayerManager {
             }
         }
 
-        let retry_count = self.state.lock().unwrap().reconnect_attempt;
+        let retry_count = self.state.lock().reconnect_attempt;
         let ts_url = target.fallback_ts_url.as_deref().unwrap_or(&target.url);
         let hls_url = target.fallback_hls_url.as_deref().unwrap_or(&target.url);
         let resolved_url = resolve_auto_format_url(
@@ -951,13 +951,13 @@ impl PlayerManager {
         };
 
         {
-            let mut st = self.state.lock().unwrap();
+            let mut st = self.state.lock();
             st.active_url = effective_url.clone();
             st.last_http_status = None;
             st.vo_error_seen = false;
         }
         {
-            let mut tel = self.telemetry.lock().unwrap();
+            let mut tel = self.telemetry.lock();
             tel.format_label = if effective_url.contains(".m3u8") {
                 "HLS".into()
             } else {
@@ -980,7 +980,7 @@ impl PlayerManager {
     /// `slot-wait`, and nothing else replaced it until the first frame (P1-09).
     fn end_slot_wait(&self) {
         let was_waiting = {
-            let mut tel = self.telemetry.lock().unwrap();
+            let mut tel = self.telemetry.lock();
             if tel.state == "slot-wait" {
                 tel.state = "loading".into();
                 true
@@ -989,7 +989,7 @@ impl PlayerManager {
             }
         };
         if was_waiting {
-            self.state.lock().unwrap().started_at = Some(Instant::now());
+            self.state.lock().started_at = Some(Instant::now());
             self.emit_telemetry();
         }
     }
@@ -1041,7 +1041,7 @@ impl PlayerManager {
                             mgr.push_log(&line);
 
                             if let Some(code) = parse_http_status_from_mpv_log(&info.text) {
-                                let mut st = mgr.state.lock().unwrap();
+                                let mut st = mgr.state.lock();
                                 st.last_http_status = Some(code);
                             }
 
@@ -1052,7 +1052,7 @@ impl PlayerManager {
                                 || lower.contains("could not initialize")
                             {
                                 if info.level == "error" || info.level == "fatal" {
-                                    let mut st = mgr.state.lock().unwrap();
+                                    let mut st = mgr.state.lock();
                                     st.vo_error_seen = true;
                                 }
                                 // Every VO in the list failed: step down now instead of waiting
@@ -1073,7 +1073,7 @@ impl PlayerManager {
                         }
                     }
                     MPV_EVENT_SEEK => {
-                        let mut st = mgr.state.lock().unwrap();
+                        let mut st = mgr.state.lock();
                         st.seek_grace_until = Some(Instant::now() + Duration::from_secs(SEEK_GRACE_SEC));
                     }
                     MPV_EVENT_FILE_LOADED
@@ -1087,7 +1087,7 @@ impl PlayerManager {
                         // not loaded yet (P1-07).
                         let starts_playback =
                             matches!(ev.event_id, MPV_EVENT_FILE_LOADED | MPV_EVENT_PLAYBACK_RESTART);
-                        let cur_state = mgr.telemetry.lock().unwrap().state.clone();
+                        let cur_state = mgr.telemetry.lock().state.clone();
                         let publish_state = if starts_playback {
                             "playing".to_owned()
                         } else {
@@ -1098,7 +1098,7 @@ impl PlayerManager {
                         };
                         let counts_as_progress = starts_playback || reconfig_counts_as_progress(&cur_state);
                         if counts_as_progress {
-                            let mut st = mgr.state.lock().unwrap();
+                            let mut st = mgr.state.lock();
                             st.last_progress_at = Some(Instant::now());
                             st.frozen_since = None;
                         }
@@ -1111,7 +1111,7 @@ impl PlayerManager {
                             let v_codec = mpv.get_property_string("video-codec").unwrap_or_default();
                             let a_codec = mpv.get_property_string("audio-codec-name").unwrap_or_default();
                             if !v_codec.is_empty() && !a_codec.is_empty() && mgr.vo_fallback_level.load(Ordering::SeqCst) < 2 {
-                                mgr.state.lock().unwrap().vo_error_seen = true;
+                                mgr.state.lock().vo_error_seen = true;
                             }
                         }
 
@@ -1130,7 +1130,7 @@ impl PlayerManager {
                             }
                             MPV_END_FILE_REASON_EOF | MPV_END_FILE_REASON_ERROR => {
                                 let is_vod = {
-                                    let st = mgr.state.lock().unwrap();
+                                    let st = mgr.state.lock();
                                     st.target.as_ref().map(|t| !t.is_live).unwrap_or(false)
                                 };
                                 if is_vod && reason == MPV_END_FILE_REASON_EOF {
@@ -1138,14 +1138,14 @@ impl PlayerManager {
                                     {
                                         // Terminal: nothing is loaded any more, so no startup, stall
                                         // or frozen-frame timer may run (P1-07).
-                                        let mut st = mgr.state.lock().unwrap();
+                                        let mut st = mgr.state.lock();
                                         st.started_at = None;
                                         st.last_progress_at = None;
                                         st.frozen_since = None;
                                         st.seek_grace_until = None;
                                     }
                                     {
-                                        let mut tel = mgr.telemetry.lock().unwrap();
+                                        let mut tel = mgr.telemetry.lock();
                                         tel.state = "ended".into();
                                         tel.paused = false;
                                         Self::clear_problem_fields(&mut tel);
@@ -1177,7 +1177,7 @@ impl PlayerManager {
                 if let PropertyChangeValue::Double(pos) = value {
                     let now = Instant::now();
                     {
-                        let mut st = self.state.lock().unwrap();
+                        let mut st = self.state.lock();
                         if (pos - st.last_time_pos).abs() > 0.01 {
                             st.last_time_pos = pos;
                             st.last_progress_at = Some(now);
@@ -1187,21 +1187,21 @@ impl PlayerManager {
                         }
                     }
                     let base_offset_sec = {
-                        let st = self.state.lock().unwrap();
+                        let st = self.state.lock();
                         st.target
                             .as_ref()
                             .and_then(|t| t.catchup.as_ref())
                             .map(|cu| (cu.current_base_sec - cu.prog_start_sec).max(0) as f64)
                     };
                     {
-                        let mut tel = self.telemetry.lock().unwrap();
+                        let mut tel = self.telemetry.lock();
                         tel.time_pos = pos;
                         if let Some(base_off) = base_offset_sec {
                             tel.catchup_offset_sec = base_off + pos.max(0.0);
                         }
                     }
                     let should_emit = {
-                        let mut last = self.last_time_pos_emit.lock().unwrap();
+                        let mut last = self.last_time_pos_emit.lock();
                         match *last {
                             Some(t) if now.duration_since(t).as_millis() < TIME_POS_EMIT_THROTTLE_MS => false,
                             _ => {
@@ -1217,7 +1217,7 @@ impl PlayerManager {
             }
             "pause" => {
                 if let PropertyChangeValue::Flag(paused) = value {
-                    let mut tel = self.telemetry.lock().unwrap();
+                    let mut tel = self.telemetry.lock();
                     tel.paused = paused;
                     if tel.state == "playing" || tel.state == "paused" {
                         tel.state = if paused { "paused".into() } else { "playing".into() };
@@ -1228,19 +1228,19 @@ impl PlayerManager {
             }
             "mute" => {
                 if let PropertyChangeValue::Flag(muted) = value {
-                    self.telemetry.lock().unwrap().muted = muted;
+                    self.telemetry.lock().muted = muted;
                     self.emit_telemetry();
                 }
             }
             "volume" => {
                 if let PropertyChangeValue::Double(vol) = value {
-                    self.telemetry.lock().unwrap().volume = vol.round() as i32;
+                    self.telemetry.lock().volume = vol.round() as i32;
                     self.emit_telemetry();
                 }
             }
             "duration" => {
                 if let PropertyChangeValue::Double(dur) = value {
-                    self.telemetry.lock().unwrap().duration = dur;
+                    self.telemetry.lock().duration = dur;
                     self.emit_telemetry();
                 }
             }
@@ -1253,7 +1253,7 @@ impl PlayerManager {
                         "vo-configured={configured} (vo={active_vo}, hwdec={hwdec})"
                     ));
                     {
-                        let mut tel = self.telemetry.lock().unwrap();
+                        let mut tel = self.telemetry.lock();
                         tel.vo_configured = configured;
                         tel.active_vo = active_vo;
                     }
@@ -1262,7 +1262,7 @@ impl PlayerManager {
             }
             "video-bitrate" => {
                 if let PropertyChangeValue::Int64(br) = value {
-                    let mut tel = self.telemetry.lock().unwrap();
+                    let mut tel = self.telemetry.lock();
                     tel.video_bitrate = br;
                     Self::update_stream_info_lines(&mut tel);
                     drop(tel);
@@ -1271,7 +1271,7 @@ impl PlayerManager {
             }
             "frame-drop-count" => {
                 if let PropertyChangeValue::Int64(dropped) = value {
-                    let mut tel = self.telemetry.lock().unwrap();
+                    let mut tel = self.telemetry.lock();
                     tel.dropped_frames = dropped;
                     Self::update_stream_info_lines(&mut tel);
                     drop(tel);
@@ -1279,7 +1279,7 @@ impl PlayerManager {
                 }
             }
             "video-params" | "audio-params" | "track-list" => {
-                let cur_state = self.telemetry.lock().unwrap().state.clone();
+                let cur_state = self.telemetry.lock().state.clone();
                 if let Some(target_state) = metadata_refresh_state(&cur_state) {
                     self.refresh_telemetry_from_mpv(mpv, target_state);
                 }
@@ -1337,7 +1337,7 @@ impl PlayerManager {
         let tracks = Self::read_tracks(mpv);
 
         {
-            let mut tel = self.telemetry.lock().unwrap();
+            let mut tel = self.telemetry.lock();
             tel.state = if paused && state_name == "playing" {
                 "paused".into()
             } else {
@@ -1363,7 +1363,6 @@ impl PlayerManager {
             if let Some(base_off) = self
                 .state
                 .lock()
-                .unwrap()
                 .target
                 .as_ref()
                 .and_then(|t| t.catchup.as_ref())
@@ -1432,13 +1431,13 @@ impl PlayerManager {
             if mgr.shutting_down.load(Ordering::SeqCst) {
                 break;
             }
-            let mpv_opt = mgr.primary_mpv.lock().unwrap().as_ref().map(Arc::clone);
+            let mpv_opt = mgr.primary_mpv.lock().as_ref().map(Arc::clone);
             let Some(mpv) = mpv_opt else {
                 continue;
             };
 
             let (cur_state, paused, v_codec, a_codec, tel_vo_configured) = {
-                let tel = mgr.telemetry.lock().unwrap();
+                let tel = mgr.telemetry.lock();
                 (
                     tel.state.clone(),
                     tel.paused,
@@ -1451,9 +1450,9 @@ impl PlayerManager {
                 continue;
             }
 
-            if let Some(buf) = mgr.timeshift_buffer.lock().unwrap().as_ref().map(Arc::clone) {
+            if let Some(buf) = mgr.timeshift_buffer.lock().as_ref().map(Arc::clone) {
                 let dur_sec = (buf.duration_ms() as f64) / 1000.0;
-                let mut tel = mgr.telemetry.lock().unwrap();
+                let mut tel = mgr.telemetry.lock();
                 if tel.timeshift_active {
                     tel.timeshift_buffered_sec = dur_sec;
                     tel.timeshift_behind_live_sec = (dur_sec - tel.time_pos).max(0.0);
@@ -1465,7 +1464,7 @@ impl PlayerManager {
             let mut trigger_hls_fallback: Option<(PlayTarget, String)> = None;
 
             {
-                let mut st = mgr.state.lock().unwrap();
+                let mut st = mgr.state.lock();
                 let now = Instant::now();
                 let is_live = st.target.as_ref().map_or(false, |t| t.is_live);
                 let in_seek_grace = st.seek_grace_until.map_or(false, |until| now < until);
@@ -1597,18 +1596,18 @@ impl PlayerManager {
         if self.start_is_stale(gen) {
             return;
         }
-        let target_opt = self.state.lock().unwrap().target.clone();
+        let target_opt = self.state.lock().target.clone();
         let Some(target) = target_opt else {
             return;
         };
 
         // Tear down primary_mpv outside lock so next start creates with new VO options
-        let old_mpv = self.primary_mpv.lock().unwrap().take();
+        let old_mpv = self.primary_mpv.lock().take();
         if let Some(m) = old_mpv {
             let _ = m.command_async(0, &["stop"]);
             m.wakeup();
         }
-        let old_loop = self.event_thread.lock().unwrap().take();
+        let old_loop = self.event_thread.lock().take();
         if let Some(old) = old_loop {
             Self::retire_event_loop(old);
         }
@@ -1626,7 +1625,7 @@ impl PlayerManager {
     fn handle_stream_failure(self: &Arc<Self>, reason: &str, _err_code: i32) {
         let gen = self.generation.load(Ordering::SeqCst);
         let (target_opt, http_status, vo_err, has_played, refused_count, slot_retry, slot_elapsed) = {
-            let st = self.state.lock().unwrap();
+            let st = self.state.lock();
             let Some(t) = st.target.clone() else {
                 return;
             };
@@ -1719,7 +1718,7 @@ impl PlayerManager {
                                 is_reconnecting,
                             } => {
                                 {
-                                    let mut st = mgr.state.lock().unwrap();
+                                    let mut st = mgr.state.lock();
                                     st.slot_retry_count += 1;
                                     if st.slot_wait_started_at.is_none() {
                                         st.slot_wait_started_at = Some(Instant::now());
@@ -1789,7 +1788,7 @@ impl PlayerManager {
     fn schedule_reconnect(self: &Arc<Self>, reason: &str) {
         let gen = self.generation.load(Ordering::SeqCst);
         let (target_opt, delay_sec) = {
-            let mut st = self.state.lock().unwrap();
+            let mut st = self.state.lock();
             let Some(t) = st.target.clone() else {
                 return;
             };
@@ -1840,7 +1839,7 @@ impl PlayerManager {
         self.generation.fetch_add(1, Ordering::SeqCst);
         self.stop_timeshift_internal(true);
         {
-            let mut st = self.state.lock().unwrap();
+            let mut st = self.state.lock();
             st.target = None;
             st.active_url.clear();
             st.last_closed_at = Some(Instant::now());
@@ -1849,13 +1848,13 @@ impl PlayerManager {
             st.seek_grace_until = None;
             st.frozen_since = None;
         }
-        let mpv_opt = self.primary_mpv.lock().unwrap().as_ref().map(Arc::clone);
+        let mpv_opt = self.primary_mpv.lock().as_ref().map(Arc::clone);
         if let Some(mpv) = mpv_opt {
             let _ = mpv.command_async(0, &["stop"]);
         }
         self.host_pool.set_primary_rendering_active(false);
         self.host_pool.set_primary_visible(false);
-        let mut tel = self.telemetry.lock().unwrap();
+        let mut tel = self.telemetry.lock();
         let muted = tel.muted;
         let volume = tel.volume;
         *tel = PlayerTelemetry::default();
@@ -1866,9 +1865,9 @@ impl PlayerManager {
     }
 
     pub fn start_live_timeshift(self: &Arc<Self>, pause_immediately: bool) -> AppResult<()> {
-        if self.telemetry.lock().unwrap().timeshift_active {
+        if self.telemetry.lock().timeshift_active {
             if pause_immediately {
-                if let Some(mpv) = self.primary_mpv.lock().unwrap().as_ref().map(Arc::clone) {
+                if let Some(mpv) = self.primary_mpv.lock().as_ref().map(Arc::clone) {
                     let _ = mpv.set_property_string("pause", "yes");
                     self.refresh_telemetry_from_mpv(&mpv, "paused");
                 }
@@ -1879,7 +1878,6 @@ impl PlayerManager {
         let target = self
             .state
             .lock()
-            .unwrap()
             .target
             .clone()
             .ok_or_else(|| AppError::Invalid("No active stream for timeshift".into()))?;
@@ -1889,11 +1887,11 @@ impl PlayerManager {
             ));
         }
 
-        *self.timeshift_live_target.lock().unwrap() = Some(target.clone());
+        *self.timeshift_live_target.lock() = Some(target.clone());
         self.stop_timeshift_internal(false);
 
         let gen = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
-        if let Some(mpv) = self.primary_mpv.lock().unwrap().as_ref().map(Arc::clone) {
+        if let Some(mpv) = self.primary_mpv.lock().as_ref().map(Arc::clone) {
             let _ = mpv.command_async(0, &["stop"]);
         }
 
@@ -1902,7 +1900,7 @@ impl PlayerManager {
         self.live_share.set_timeshift(Some(Arc::clone(&buf)));
 
         let stream_url = {
-            let active = self.state.lock().unwrap().active_url.clone();
+            let active = self.state.lock().active_url.clone();
             if active.is_empty() {
                 target.url.clone()
             } else {
@@ -1917,11 +1915,11 @@ impl PlayerManager {
             target.extra_headers.clone(),
             None,
         );
-        *self.timeshift_feeder.lock().unwrap() = Some(feeder);
-        *self.timeshift_buffer.lock().unwrap() = Some(Arc::clone(&buf));
+        *self.timeshift_feeder.lock() = Some(feeder);
+        *self.timeshift_buffer.lock() = Some(Arc::clone(&buf));
 
         {
-            let mut tel = self.telemetry.lock().unwrap();
+            let mut tel = self.telemetry.lock();
             tel.timeshift_active = true;
             tel.paused = pause_immediately;
             tel.state = if pause_immediately {
@@ -1952,7 +1950,7 @@ impl PlayerManager {
 
         let ts_url = self.live_share.timeshift_url();
         {
-            let mut st = self.state.lock().unwrap();
+            let mut st = self.state.lock();
             st.active_url = ts_url.clone();
             st.started_at = Some(Instant::now());
             st.last_progress_at = None;
@@ -1960,7 +1958,7 @@ impl PlayerManager {
             st.last_http_status = None;
         }
 
-        let mpv_opt = self.primary_mpv.lock().unwrap().as_ref().map(Arc::clone);
+        let mpv_opt = self.primary_mpv.lock().as_ref().map(Arc::clone);
         if let Some(mpv) = mpv_opt {
             let _ = mpv.set_property_string("start", "none");
             let _ = mpv.set_property_string("pause", if pause_immediately { "yes" } else { "no" });
@@ -1970,7 +1968,7 @@ impl PlayerManager {
     }
 
     pub fn timeshift_back_to_live(self: &Arc<Self>) -> AppResult<()> {
-        let saved = self.timeshift_live_target.lock().unwrap().take();
+        let saved = self.timeshift_live_target.lock().take();
         self.stop_timeshift_internal(true);
         if let Some(target) = saved {
             self.play_primary(target)?;
@@ -1980,8 +1978,8 @@ impl PlayerManager {
 
     pub fn toggle_pause(self: &Arc<Self>) -> AppResult<bool> {
         let is_live_non_ts = {
-            let st = self.state.lock().unwrap();
-            let tel = self.telemetry.lock().unwrap();
+            let st = self.state.lock();
+            let tel = self.telemetry.lock();
             st.target
                 .as_ref()
                 .map(|t| t.is_live && t.catchup.is_none())
@@ -1993,7 +1991,7 @@ impl PlayerManager {
             return Ok(true);
         }
 
-        let mpv_opt = self.primary_mpv.lock().unwrap().as_ref().map(Arc::clone);
+        let mpv_opt = self.primary_mpv.lock().as_ref().map(Arc::clone);
         let Some(mpv) = mpv_opt else {
             return Ok(false);
         };
@@ -2005,8 +2003,8 @@ impl PlayerManager {
     }
 
     pub fn toggle_mute(&self) -> AppResult<bool> {
-        let mpv_opt = self.primary_mpv.lock().unwrap().as_ref().map(Arc::clone);
-        let mut tel = self.telemetry.lock().unwrap();
+        let mpv_opt = self.primary_mpv.lock().as_ref().map(Arc::clone);
+        let mut tel = self.telemetry.lock();
         let next = !tel.muted;
         tel.muted = next;
         drop(tel);
@@ -2020,10 +2018,10 @@ impl PlayerManager {
     pub fn set_volume(&self, vol: i32) -> AppResult<()> {
         let clamped = vol.clamp(0, 150);
         {
-            let mut tel = self.telemetry.lock().unwrap();
+            let mut tel = self.telemetry.lock();
             tel.volume = clamped;
         }
-        let mpv_opt = self.primary_mpv.lock().unwrap().as_ref().map(Arc::clone);
+        let mpv_opt = self.primary_mpv.lock().as_ref().map(Arc::clone);
         if let Some(mpv) = mpv_opt {
             mpv.set_property_string("volume", &clamped.to_string())?;
         }
@@ -2034,9 +2032,9 @@ impl PlayerManager {
     fn seek_catchup(&self, mpv: &MpvInstance, is_relative: bool, val_sec: f64) -> AppResult<bool> {
         let mpv_pos = mpv
             .get_property_f64("time-pos")
-            .unwrap_or_else(|| self.telemetry.lock().unwrap().time_pos)
+            .unwrap_or_else(|| self.telemetry.lock().time_pos)
             .max(0.0);
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock();
         let Some(ref mut target) = st.target else {
             return Ok(false);
         };
@@ -2094,7 +2092,7 @@ impl PlayerManager {
         drop(st);
 
         {
-            let mut tel = self.telemetry.lock().unwrap();
+            let mut tel = self.telemetry.lock();
             tel.catchup_offset_sec = new_offset_sec;
             tel.time_pos = 0.0;
         }
@@ -2107,12 +2105,12 @@ impl PlayerManager {
     }
 
     pub fn seek_relative(&self, delta_sec: f64) -> AppResult<()> {
-        let mpv_opt = self.primary_mpv.lock().unwrap().as_ref().map(Arc::clone);
+        let mpv_opt = self.primary_mpv.lock().as_ref().map(Arc::clone);
         if let Some(mpv) = mpv_opt {
             if self.seek_catchup(&mpv, true, delta_sec)? {
                 return Ok(());
             }
-            self.state.lock().unwrap().seek_grace_until =
+            self.state.lock().seek_grace_until =
                 Some(Instant::now() + Duration::from_secs(SEEK_GRACE_SEC));
             mpv.command_async(0, &["seek", &format!("{delta_sec:.1}"), "relative"])?;
         }
@@ -2120,12 +2118,12 @@ impl PlayerManager {
     }
 
     pub fn seek_absolute(&self, pos_sec: f64) -> AppResult<()> {
-        let mpv_opt = self.primary_mpv.lock().unwrap().as_ref().map(Arc::clone);
+        let mpv_opt = self.primary_mpv.lock().as_ref().map(Arc::clone);
         if let Some(mpv) = mpv_opt {
             if self.seek_catchup(&mpv, false, pos_sec)? {
                 return Ok(());
             }
-            self.state.lock().unwrap().seek_grace_until =
+            self.state.lock().seek_grace_until =
                 Some(Instant::now() + Duration::from_secs(SEEK_GRACE_SEC));
             mpv.command_async(0, &["seek", &format!("{:.1}", pos_sec.max(0.0)), "absolute"])?;
         }
@@ -2133,7 +2131,7 @@ impl PlayerManager {
     }
 
     pub fn select_track(&self, kind: &str, id: i64) -> AppResult<()> {
-        let Some(mpv) = self.primary_mpv.lock().unwrap().as_ref().map(Arc::clone) else {
+        let Some(mpv) = self.primary_mpv.lock().as_ref().map(Arc::clone) else {
             return Ok(());
         };
         let prop = if kind == "sub" { "sid" } else { "aid" };
@@ -2222,13 +2220,13 @@ impl PlayerManager {
                 settings.audio_exclusive,
                 settings.audio_passthrough,
             );
-            let mut last = self.last_audio_cfg.lock().unwrap();
+            let mut last = self.last_audio_cfg.lock();
             let changed = *last != new_cfg;
             *last = new_cfg;
             changed
         };
 
-        let mpv_opt = self.primary_mpv.lock().unwrap().as_ref().map(Arc::clone);
+        let mpv_opt = self.primary_mpv.lock().as_ref().map(Arc::clone);
         if let Some(mpv) = mpv_opt {
             Self::apply_aspect_mode(&mpv, &settings.aspect_mode);
             Self::apply_mpv_runtime_settings(&mpv, settings, false, reload_ao);
@@ -2241,7 +2239,7 @@ impl PlayerManager {
         }
 
         let tile_mpvs: Vec<Arc<MpvInstance>> = {
-            let tiles = self.multiview_mpvs.lock().unwrap();
+            let tiles = self.multiview_mpvs.lock();
             tiles.iter().filter_map(|t| t.as_ref().map(Arc::clone)).collect()
         };
         for tile_mpv in tile_mpvs {
@@ -2296,7 +2294,7 @@ impl PlayerManager {
     }
 
     pub fn list_audio_devices(&self) -> Vec<AudioDeviceInfo> {
-        let raw = if let Some(mpv) = self.primary_mpv.lock().unwrap().as_ref().map(Arc::clone) {
+        let raw = if let Some(mpv) = self.primary_mpv.lock().as_ref().map(Arc::clone) {
             mpv.get_property_string("audio-device-list").unwrap_or_default()
         } else {
             match MpvInstance::create_uninit() {
@@ -2318,7 +2316,7 @@ impl PlayerManager {
 
     // --- Ghost-Free 9-Tile Multi-View ---
     pub fn get_multiview_statuses(&self) -> Vec<MultiViewSlotStatusInfo> {
-        let slots = self.multiview_slots.lock().unwrap();
+        let slots = self.multiview_slots.lock();
         slots
             .iter()
             .enumerate()
@@ -2354,13 +2352,13 @@ impl PlayerManager {
         self.stop_primary();
 
         if locked_blocked {
-            if let Some(mpv) = self.multiview_mpvs.lock().unwrap()[index].take() {
+            if let Some(mpv) = self.multiview_mpvs.lock()[index].take() {
                 let _ = mpv.command_async(0, &["stop"]);
                 mpv.wakeup();
             }
             self.host_pool.hide_tile(index);
             {
-                let mut slots = self.multiview_slots.lock().unwrap();
+                let mut slots = self.multiview_slots.lock();
                 let s = &mut slots[index];
                 s.gen = s.gen.wrapping_add(1);
                 s.channel_id = Some(channel_id);
@@ -2377,7 +2375,7 @@ impl PlayerManager {
         }
 
         let my_gen = {
-            let mut slots = self.multiview_slots.lock().unwrap();
+            let mut slots = self.multiview_slots.lock();
             let s = &mut slots[index];
             s.gen = s.gen.wrapping_add(1);
             s.channel_id = Some(channel_id);
@@ -2396,7 +2394,7 @@ impl PlayerManager {
         self.emit_multiview_status();
 
         let wait_dur = {
-            let mut next = self.next_tile_start_at.lock().unwrap();
+            let mut next = self.next_tile_start_at.lock();
             let now = Instant::now();
             let start_at = if *next > now { *next } else { now };
             *next = start_at + Duration::from_millis(1000);
@@ -2412,7 +2410,7 @@ impl PlayerManager {
                 return;
             }
             let still_valid = {
-                let slots = mgr.multiview_slots.lock().unwrap();
+                let slots = mgr.multiview_slots.lock();
                 slots[index].gen == my_gen && slots[index].status == "TUNING"
             };
             if !still_valid {
@@ -2428,7 +2426,7 @@ impl PlayerManager {
                 &extra_headers,
             ) {
                 mgr.push_log(&format!("Multi-View tile {index} start error: {e}"));
-                let mut slots = mgr.multiview_slots.lock().unwrap();
+                let mut slots = mgr.multiview_slots.lock();
                 if slots[index].gen == my_gen {
                     slots[index].status = "FAILED".into();
                     slots[index].label = "Failed".into();
@@ -2456,11 +2454,11 @@ impl PlayerManager {
         let Some(hwnd) = self.host_pool.ensure_tile_hwnd(index, rect) else {
             return Err(AppError::Player("Could not create Multi-View tile HWND".into()));
         };
-        let active_audio = *self.active_audio_tile.lock().unwrap();
+        let active_audio = *self.active_audio_tile.lock();
         let muted = index != active_audio;
 
         let (mpv, spawned_new) = {
-            let mut tiles = self.multiview_mpvs.lock().unwrap();
+            let mut tiles = self.multiview_mpvs.lock();
             if let Some(ref existing) = tiles[index] {
                 (Arc::clone(existing), false)
             } else {
@@ -2506,7 +2504,7 @@ impl PlayerManager {
                 MPV_EVENT_LOG_MESSAGE => {
                     if let Some(info) = parse_log_message(&ev) {
                         if let Some(code) = parse_http_status_from_mpv_log(&info.text) {
-                            let mut slots = mgr.multiview_slots.lock().unwrap();
+                            let mut slots = mgr.multiview_slots.lock();
                             slots[index].last_http_status = Some(code);
                         }
                     }
@@ -2516,7 +2514,7 @@ impl PlayerManager {
                 | MPV_EVENT_PLAYBACK_RESTART => {
                     mgr.host_pool.set_tile_rendering_active(index, true);
                     let changed = {
-                        let mut slots = mgr.multiview_slots.lock().unwrap();
+                        let mut slots = mgr.multiview_slots.lock();
                         let s = &mut slots[index];
                         if s.channel_id.is_some() && s.status != "LOCKED" && s.status != "PLAYING" {
                             s.status = "PLAYING".into();
@@ -2548,7 +2546,7 @@ impl PlayerManager {
                     }
 
                     let retry_info = {
-                        let mut slots = mgr.multiview_slots.lock().unwrap();
+                        let mut slots = mgr.multiview_slots.lock();
                         let s = &mut slots[index];
                         if s.channel_id.is_none() || s.status == "EMPTY" || s.status == "LOCKED" {
                             None
@@ -2600,7 +2598,7 @@ impl PlayerManager {
                                     return;
                                 }
                                 let still_valid = {
-                                    let slots = mgr_retry.multiview_slots.lock().unwrap();
+                                    let slots = mgr_retry.multiview_slots.lock();
                                     slots[index].gen == my_gen && slots[index].status == "RECONNECTING"
                                 };
                                 if still_valid {
@@ -2619,13 +2617,13 @@ impl PlayerManager {
         if index >= MAX_MULTIVIEW_TILES {
             return;
         }
-        if let Some(mpv) = self.multiview_mpvs.lock().unwrap()[index].take() {
+        if let Some(mpv) = self.multiview_mpvs.lock()[index].take() {
             let _ = mpv.command_async(0, &["stop"]);
             mpv.wakeup();
         }
         self.host_pool.hide_tile(index);
         {
-            let mut slots = self.multiview_slots.lock().unwrap();
+            let mut slots = self.multiview_slots.lock();
             let next_gen = slots[index].gen.wrapping_add(1);
             slots[index] = TileRuntimeState::default();
             slots[index].gen = next_gen;
@@ -2639,7 +2637,7 @@ impl PlayerManager {
             self.clear_multiview_tile(i);
         }
         self.host_pool.hide_tiles_from(clamped);
-        let mut slots = self.multiview_slots.lock().unwrap();
+        let mut slots = self.multiview_slots.lock();
         for (i, rect_opt) in rects.iter().take(clamped).enumerate() {
             match rect_opt {
                 Some(rect) => {
@@ -2656,7 +2654,7 @@ impl PlayerManager {
     }
 
     pub fn update_multiview_rects(&self, rects: &[Option<VideoRect>]) {
-        let mut slots = self.multiview_slots.lock().unwrap();
+        let mut slots = self.multiview_slots.lock();
         for (i, r_opt) in rects.iter().take(MAX_MULTIVIEW_TILES).enumerate() {
             match r_opt {
                 Some(rect) => {
@@ -2677,13 +2675,13 @@ impl PlayerManager {
             return Ok(());
         }
         let (slot_a, slot_b) = {
-            let slots = self.multiview_slots.lock().unwrap();
+            let slots = self.multiview_slots.lock();
             (slots[a].clone(), slots[b].clone())
         };
         let rect_a = slot_a.rect;
         let rect_b = slot_b.rect;
 
-        let active_audio = *self.active_audio_tile.lock().unwrap();
+        let active_audio = *self.active_audio_tile.lock();
         if active_audio == a {
             self.set_multiview_audio_tile(b);
         } else if active_audio == b {
@@ -2731,8 +2729,8 @@ impl PlayerManager {
         if index >= MAX_MULTIVIEW_TILES {
             return;
         }
-        *self.active_audio_tile.lock().unwrap() = index;
-        let tiles = self.multiview_mpvs.lock().unwrap();
+        *self.active_audio_tile.lock() = index;
+        let tiles = self.multiview_mpvs.lock();
         for (i, slot) in tiles.iter().enumerate() {
             if let Some(ref mpv) = slot {
                 let _ = mpv.set_property_string("aid", if i == index { "auto" } else { "no" });
@@ -2743,7 +2741,7 @@ impl PlayerManager {
 
     pub fn stop_multiview(&self) {
         let taken: Vec<Arc<MpvInstance>> = {
-            let mut tiles = self.multiview_mpvs.lock().unwrap();
+            let mut tiles = self.multiview_mpvs.lock();
             tiles
                 .iter_mut()
                 .enumerate()
@@ -2758,7 +2756,7 @@ impl PlayerManager {
             mpv.wakeup();
         }
         {
-            let mut slots = self.multiview_slots.lock().unwrap();
+            let mut slots = self.multiview_slots.lock();
             for s in slots.iter_mut() {
                 let next_gen = s.gen.wrapping_add(1);
                 *s = TileRuntimeState::default();
@@ -2773,7 +2771,7 @@ impl PlayerManager {
         self.shutting_down.store(true, Ordering::SeqCst);
         self.generation.fetch_add(1, Ordering::SeqCst);
 
-        let primary = self.primary_mpv.lock().unwrap().take();
+        let primary = self.primary_mpv.lock().take();
         if let Some(mpv) = primary {
             let _ = mpv.command_async(0, &["stop"]);
             mpv.wakeup();
@@ -2781,7 +2779,7 @@ impl PlayerManager {
         }
 
         let multiview_taken: Vec<Arc<MpvInstance>> = {
-            let mut tiles = self.multiview_mpvs.lock().unwrap();
+            let mut tiles = self.multiview_mpvs.lock();
             tiles.iter_mut().filter_map(|slot| slot.take()).collect()
         };
         for mpv in multiview_taken {
@@ -2790,7 +2788,7 @@ impl PlayerManager {
             drop(mpv);
         }
 
-        let old_loop = self.event_thread.lock().unwrap().take();
+        let old_loop = self.event_thread.lock().take();
         if let Some(old) = old_loop {
             old.stop.store(true, Ordering::SeqCst);
             if old.handle.thread().id() != std::thread::current().id() {

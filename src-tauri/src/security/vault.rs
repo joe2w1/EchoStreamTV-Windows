@@ -258,13 +258,13 @@ pub fn store_m3u_credentials(source_id: &str, creds: &M3uCredentials) -> AppResu
 const DB_SECRET_PREFIX: &[u8; 3] = b"AE1";
 static DB_AES_KEY: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
 static DB_AES_CIPHER: std::sync::OnceLock<aes_gcm::Aes256Gcm> = std::sync::OnceLock::new();
-static DB_AES_INIT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static DB_AES_INIT_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
 fn get_db_aes_key() -> AppResult<&'static [u8; 32]> {
     if let Some(k) = DB_AES_KEY.get() {
         return Ok(k);
     }
-    let _guard = DB_AES_INIT_LOCK.lock().unwrap();
+    let _guard = DB_AES_INIT_LOCK.lock();
     if let Some(k) = DB_AES_KEY.get() {
         return Ok(k);
     }
