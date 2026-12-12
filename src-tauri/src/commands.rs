@@ -1024,7 +1024,7 @@ async fn refresh_source_catalog_inner(
                         group_title: ch.group.clone(),
                         provider_name: ch.name.clone(),
                         stream_id: ch.stream_id.clone(),
-                        raw_m3u_url: Some(ch.url.clone()),
+                        raw_m3u_url: Some(m3u::with_header_suffix(&ch.url, &ch.header_suffix)),
                         logo_url: ch.logo.clone(),
                         tvg_id: ch.tvg_id.clone(),
                         tvg_name: ch.tvg_name.clone(),
@@ -1657,6 +1657,9 @@ pub async fn play_catchup(
         let start_sec = (start_utc_ms - shift_ms) / 1000;
         let stop_sec = (stop_utc_ms - shift_ms) / 1000;
         let now_sec = Utc::now().timestamp();
+        // The live stream's playlist headers, for a catch-up URL on the same origin (P1-32).
+        let mut live_url_for_headers = String::new();
+        let mut live_headers: Vec<(String, String)> = Vec::new();
 
         let (url, cu_ctx) = match creds {
             SourceCredentials::Xtream(xc) => {
@@ -1691,6 +1694,8 @@ pub async fn play_catchup(
                 let raw_live = db.get_channel_raw_m3u_url(&ch.id)?.unwrap_or_default();
                 let parsed_live = m3u::parse_pipe_headers(&raw_live);
                 let live = parsed_live.url;
+                live_url_for_headers = live.clone();
+                live_headers = parsed_live.extra_headers;
                 let cu_type = if ch.catchup_type.trim().is_empty()
                     && catchup::parse_xtream_live_url(&live).is_some()
                 {
@@ -1747,6 +1752,7 @@ pub async fn play_catchup(
             channel_ref: Some(ch.channel_ref),
             source_id: Some(ch.source_id),
             title: format!("{} · {}", ch.display_name, program_title),
+            extra_headers: m3u::pinned_headers(&live_url_for_headers, live_headers, &parsed.url, parsed.extra_headers),
             url: parsed.url,
             fallback_hls_url: None,
             fallback_ts_url: None,
@@ -1754,7 +1760,6 @@ pub async fn play_catchup(
             hls_audio_fallback: false,
             user_agent,
             referrer,
-            extra_headers: parsed.extra_headers,
             is_single_connection_source: src.max_connections == Some(1),
             is_live: false,
             start_position_sec: None,
@@ -2035,7 +2040,8 @@ pub async fn schedule_recording(
             note: String::new(),
             position_ms: 0,
             has_stream: !resolved.url.is_empty(),
-            stream_url: resolved.url,
+            // Playlist headers ride along as a pipe suffix in the encrypted URL (P1-32).
+            stream_url: m3u::with_header_suffix(&resolved.url, &m3u::header_suffix(&resolved.extra_headers)),
             user_agent: resolved.user_agent,
             referrer: resolved.referrer,
         };

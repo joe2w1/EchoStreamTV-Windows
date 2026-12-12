@@ -386,7 +386,8 @@ impl Database {
         let encrypted_channel_urls = encrypt_channel_urls(channels)?;
         let mut encrypted_vod_urls = Vec::with_capacity(vod_items.len());
         for item in vod_items {
-            encrypted_vod_urls.push(vault::encrypt_db_secret(item.url.as_bytes())?);
+            let stored = crate::parsers::m3u::with_header_suffix(&item.url, &item.header_suffix);
+            encrypted_vod_urls.push(vault::encrypt_db_secret(stored.as_bytes())?);
         }
 
         let mut conn = self.writer.lock();
@@ -882,7 +883,9 @@ impl Database {
     ) -> AppResult<()> {
         let mut encrypted_urls = Vec::with_capacity(items.len());
         for item in items {
-            encrypted_urls.push(vault::encrypt_db_secret(item.url.as_bytes())?);
+            // With its header suffix (P1-32): the play path re-reads it with parse_pipe_headers.
+            let stored = crate::parsers::m3u::with_header_suffix(&item.url, &item.header_suffix);
+            encrypted_urls.push(vault::encrypt_db_secret(stored.as_bytes())?);
         }
 
         let mut conn = self.writer.lock();
@@ -5040,6 +5043,7 @@ mod tests {
                 ext: "mp4".into(),
                 user_agent: String::new(),
                 referrer: String::new(),
+                header_suffix: String::new(),
             };
             let vod_b = ParsedM3uVodItem {
                 title: "Movie B".into(),
@@ -5059,6 +5063,7 @@ mod tests {
                 ext: "mkv".into(),
                 user_agent: String::new(),
                 referrer: String::new(),
+                header_suffix: String::new(),
             };
 
             db.replace_m3u_catalog_and_vod("m1", &[], &[], &[vod_a.clone()], 1000, true)
@@ -6053,6 +6058,7 @@ mod tests {
                 ext: "mp4".into(),
                 user_agent: String::new(),
                 referrer: String::new(),
+                header_suffix: String::new(),
             }],
         )
         .unwrap();
