@@ -21,9 +21,26 @@ pub fn problem_hint_long(kind: &str) -> &'static str {
             "Check the internet connection, then the server address in Settings → Account & URLs"
         }
         "unplayable" => "Try another Playback Mode in Settings, or another channel",
+        "busySlot" => "Your provider still counts the previous stream: wait a moment, then try again",
+        "networkOffline" => "Check the internet connection, then try again",
+        "streamDropped" => "The stream stopped: try again, or try another channel",
         _ => "",
     }
 }
+
+/// Every problem kind the player reports. Each must have a long and a short hint (tested).
+pub const PROBLEM_KINDS: &[&str] = &[
+    "loginRejected",
+    "inactive",
+    "connectionLimit",
+    "channelRefused",
+    "noSignal",
+    "unreachable",
+    "unplayable",
+    "busySlot",
+    "networkOffline",
+    "streamDropped",
+];
 
 /// Short actionable hint for one-line HUD banners from `specs/problem_hints.json`.
 pub fn problem_hint_short(kind: &str) -> &'static str {
@@ -35,6 +52,9 @@ pub fn problem_hint_short(kind: &str) -> &'static str {
         "noSignal" => "try another channel",
         "unreachable" => "check the internet connection",
         "unplayable" => "try another Playback Mode",
+        "busySlot" => "previous stream still closing",
+        "networkOffline" => "check the internet connection",
+        "streamDropped" => "try again or another channel",
         _ => "",
     }
 }
@@ -399,6 +419,38 @@ pub fn resolve_auto_format_url(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_problem_kind_the_player_reports_has_hints() {
+        for kind in PROBLEM_KINDS {
+            assert!(!problem_hint_long(kind).is_empty(), "{kind}: no long hint");
+            assert!(!problem_hint_short(kind).is_empty(), "{kind}: no short hint");
+        }
+        // Kinds are camelCase string literals in manager.rs (set_problem_telemetry calls, the
+        // reconnect kind, busy_kind) and FastFail(..) values here. A new one must be listed in
+        // PROBLEM_KINDS, which the loop above then checks for hints (P1-14).
+        let literal = regex::Regex::new(r#""([a-z]+[A-Z][A-Za-z]*)""#).unwrap();
+        let fast_fail = regex::Regex::new(r#"FastFail\("([A-Za-z]+)"\)"#).unwrap();
+        let mut emitted: Vec<String> = literal
+            .captures_iter(include_str!("manager.rs"))
+            .map(|c| c[1].to_string())
+            .filter(|k| k != "camelCase")
+            .collect();
+        emitted.extend(fast_fail.captures_iter(include_str!("resilience.rs")).map(|c| c[1].to_string()));
+        assert!(emitted.len() >= 6, "the scan found too few kinds: {emitted:?}");
+        for kind in emitted {
+            assert!(PROBLEM_KINDS.contains(&kind.as_str()), "{kind} is reported but not in PROBLEM_KINDS");
+        }
+    }
+
+    #[test]
+    fn busy_slot_decision_for_404_410_and_free_slots() {
+        assert_eq!(decide_busy_slot_retry(404, "", false, false, 0, 0, 0), SlotRetryDecision::FastFail("channelRefused"));
+        assert_eq!(decide_busy_slot_retry(410, "free", false, true, 0, 0, 0), SlotRetryDecision::FastFail("channelRefused"));
+        assert_eq!(decide_busy_slot_retry(401, "free", false, false, 0, 0, 0), SlotRetryDecision::FastFail("loginRejected"));
+        assert_eq!(decide_busy_slot_retry(403, "loginRejected", false, false, 0, 0, 0), SlotRetryDecision::FastFail("loginRejected"));
+        assert!(matches!(decide_busy_slot_retry(403, "connectionLimit", false, false, 0, 0, 0), SlotRetryDecision::RetryAfterSec { .. }));
+    }
 
     #[test]
     fn problem_hints_spec_cases() {
