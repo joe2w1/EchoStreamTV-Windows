@@ -1982,6 +1982,7 @@ pub async fn schedule_recording(
             bytes_written: 0,
             note: String::new(),
             position_ms: 0,
+            has_stream: !resolved.url.is_empty(),
             stream_url: resolved.url,
             user_agent: resolved.user_agent,
             referrer: resolved.referrer,

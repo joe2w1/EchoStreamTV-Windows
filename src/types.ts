@@ -475,7 +475,8 @@ export interface RecordingItem {
   bytesWritten: number;
   note: string;
   positionMs: number;
-  streamUrl: string;
+  /** Whether a stream address is stored; the address itself never reaches the UI (P1-23). */
+  hasStream: boolean;
   userAgent: string;
   referrer: string;
 }

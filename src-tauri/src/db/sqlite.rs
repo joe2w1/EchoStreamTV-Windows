@@ -3394,6 +3394,12 @@ impl Database {
     }
 
     pub fn upsert_recording(&self, item: &crate::recording::RecordingItem) -> AppResult<()> {
+        // Encrypted before taking the writer lock (P1-23); never stored in plain text.
+        let stream_url_enc: Option<Vec<u8>> = if item.stream_url.is_empty() {
+            None
+        } else {
+            Some(crate::security::vault::encrypt_db_secret(item.stream_url.as_bytes())?)
+        };
         let conn = self.writer.lock();
         let now_ms = chrono::Utc::now().timestamp_millis();
         conn.execute(
@@ -3401,8 +3407,8 @@ impl Database {
             INSERT INTO recordings (
                 id, channel_id, channel_ref, channel_name, source_id, title,
                 start_utc_ms, stop_utc_ms, status, file_path, bytes_written, note,
-                created_at_ms, position_ms, stream_url, user_agent, referrer
-            ) VALUES (?1, ?2, '', ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+                created_at_ms, position_ms, stream_url, user_agent, referrer, stream_url_enc
+            ) VALUES (?1, ?2, '', ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, '', ?15, ?16, ?14)
             ON CONFLICT(id) DO UPDATE SET
                 channel_id = excluded.channel_id,
                 channel_name = excluded.channel_name,
@@ -3415,7 +3421,9 @@ impl Database {
                 bytes_written = excluded.bytes_written,
                 note = excluded.note,
                 position_ms = excluded.position_ms,
-                stream_url = excluded.stream_url,
+                stream_url = '',
+                -- An item whose address could not be decrypted must not erase the stored one.
+                stream_url_enc = COALESCE(excluded.stream_url_enc, recordings.stream_url_enc),
                 user_agent = excluded.user_agent,
                 referrer = excluded.referrer
             "#,
@@ -3433,7 +3441,7 @@ impl Database {
                 item.note,
                 now_ms,
                 item.position_ms,
-                item.stream_url,
+                stream_url_enc,
                 item.user_agent,
                 item.referrer,
             ],
@@ -3445,7 +3453,8 @@ impl Database {
         let conn = self.read_conn();
         let mut stmt = conn.prepare_cached(
             "SELECT id, channel_id, source_id, channel_name, title, start_utc_ms, stop_utc_ms,
-                    status, file_path, bytes_written, note, position_ms, stream_url, user_agent, referrer
+                    status, file_path, bytes_written, note, position_ms, stream_url, user_agent, referrer,
+                    stream_url_enc
              FROM recordings
              ORDER BY start_utc_ms DESC",
         )?;
@@ -3462,7 +3471,8 @@ impl Database {
         let res = conn
             .query_row(
                 "SELECT id, channel_id, source_id, channel_name, title, start_utc_ms, stop_utc_ms,
-                        status, file_path, bytes_written, note, position_ms, stream_url, user_agent, referrer
+                        status, file_path, bytes_written, note, position_ms, stream_url, user_agent, referrer,
+                        stream_url_enc
                  FROM recordings
                  WHERE id = ?1",
                 params![id],
@@ -3927,10 +3937,63 @@ fn migrate_conn(conn: &mut Connection) -> AppResult<()> {
             PRAGMA user_version = 4;",
         )?;
     }
+    if user_version < 5 {
+        let has_col: bool = conn
+            .prepare("PRAGMA table_info(recordings)")?
+            .query_map([], |r| r.get::<_, String>(1))?
+            .filter_map(Result::ok)
+            .any(|c| c == "stream_url_enc");
+        if !has_col {
+            conn.execute_batch("ALTER TABLE recordings ADD COLUMN stream_url_enc BLOB;")?;
+        }
+        conn.execute_batch("PRAGMA user_version = 5;")?;
+    }
+    // Needs the vault key, so it is not part of a versioned step: a key that cannot be read
+    // leaves the plain text in place until the next start instead of failing the open.
+    let _ = encrypt_plaintext_recording_urls(conn);
     Ok(())
 }
 
+/// Moves plain-text recording stream URLs (before P1-23) into `stream_url_enc` and blanks them.
+fn encrypt_plaintext_recording_urls(conn: &mut Connection) -> AppResult<usize> {
+    let rows: Vec<(String, String)> = conn
+        .prepare("SELECT id, stream_url FROM recordings WHERE stream_url <> ''")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    if rows.is_empty() {
+        return Ok(0);
+    }
+    let mut sealed = Vec::with_capacity(rows.len());
+    for (id, url) in rows {
+        sealed.push((id, crate::security::vault::encrypt_db_secret(url.as_bytes())?));
+    }
+    let tx = conn.transaction()?;
+    for (id, blob) in &sealed {
+        tx.execute(
+            "UPDATE recordings SET stream_url_enc = ?2, stream_url = '' WHERE id = ?1",
+            params![id, blob],
+        )?;
+    }
+    tx.commit()?;
+    Ok(sealed.len())
+}
+
 fn map_recording_row(r: &rusqlite::Row) -> rusqlite::Result<crate::recording::RecordingItem> {
+    let plain: String = r.get(12)?;
+    let enc: Option<Vec<u8>> = r.get(15)?;
+    let (stream_url, has_stream) = match enc {
+        Some(blob) if !blob.is_empty() => (
+            crate::security::vault::decrypt_db_secret(&blob)
+                .ok()
+                .and_then(|b| String::from_utf8(b).ok())
+                .unwrap_or_default(),
+            true,
+        ),
+        _ => {
+            let has = !plain.is_empty();
+            (plain, has)
+        }
+    };
     Ok(crate::recording::RecordingItem {
         id: r.get(0)?,
         channel_id: r.get(1)?,
@@ -3944,7 +4007,8 @@ fn map_recording_row(r: &rusqlite::Row) -> rusqlite::Result<crate::recording::Re
         bytes_written: r.get::<_, i64>(9)?.max(0) as u64,
         note: r.get(10)?,
         position_ms: r.get(11)?,
-        stream_url: r.get(12)?,
+        stream_url,
+        has_stream,
         user_agent: r.get(13)?,
         referrer: r.get(14)?,
     })
@@ -4776,11 +4840,11 @@ mod tests {
         let got_ch = db.get_channel_by_id("s1:999").unwrap().expect("channel exists");
         assert_eq!(got_ch.provider_name, "ESPN");
 
-        // Verify user_version == 2 and expected tables/indexes exist
+        // Verify the current user_version and expected tables/indexes exist
         {
             let conn = db.read_conn();
             let uv: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-            assert_eq!(uv, 4);
+            assert_eq!(uv, 5);
             let mut tbl_stmt = conn
                 .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
                 .unwrap();
@@ -5383,6 +5447,36 @@ mod tests {
     }
 
     #[test]
+    fn plaintext_recording_urls_are_encrypted_on_open() {
+        let dir = std::env::temp_dir().join(format!("echostream-p123-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("legacy.db");
+        {
+            let db = Database::open(&path).unwrap();
+            let conn = db.writer.lock();
+            conn.execute(
+                "INSERT INTO recordings (id, channel_id, channel_ref, channel_name, source_id, title, start_utc_ms, stop_utc_ms, stream_url)
+                 VALUES ('old1', 's1:1', '', 'CNN', 's1', 'Old', 1, 2, 'http://tv.test/live/alice/s3cr3t/1.ts')",
+                [],
+            )
+            .unwrap();
+            conn.execute_batch("PRAGMA user_version = 4;").unwrap();
+        }
+        let db = Database::open(&path).unwrap();
+        let left: i64 = db
+            .read_conn()
+            .query_row("SELECT COUNT(*) FROM recordings WHERE stream_url <> ''", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(left, 0);
+        let got = db.get_recording("old1").unwrap().unwrap();
+        assert_eq!(got.stream_url, "http://tv.test/live/alice/s3cr3t/1.ts");
+        assert!(got.has_stream);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn recordings_crud_lifecycle() {
         let db = Database::open_in_memory().unwrap();
         let rec = crate::recording::RecordingItem {
@@ -5398,7 +5492,8 @@ mod tests {
             bytes_written: 0,
             note: String::new(),
             position_ms: 0,
-            stream_url: "http://tv.test/live/1.ts".into(),
+            stream_url: "http://tv.test/live/alice/s3cr3t/1.ts".into(),
+            has_stream: true,
             user_agent: String::new(),
             referrer: String::new(),
         };
@@ -5407,6 +5502,28 @@ mod tests {
         let list = db.list_recordings().unwrap();
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].state, "scheduled");
+        // P1-23: the address is stored encrypted, read back for the recorder, and never serialized.
+        assert_eq!(list[0].stream_url, "http://tv.test/live/alice/s3cr3t/1.ts");
+        assert!(list[0].has_stream);
+        {
+            let conn = db.read_conn();
+            let (plain, enc): (String, Option<Vec<u8>>) = conn
+                .query_row("SELECT stream_url, stream_url_enc FROM recordings WHERE id = 'rec1'", [], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })
+                .unwrap();
+            assert_eq!(plain, "");
+            let enc = enc.expect("stream_url_enc");
+            assert!(!String::from_utf8_lossy(&enc).contains("s3cr3t"));
+        }
+        let json = serde_json::to_string(&list[0]).unwrap();
+        assert!(!json.contains("s3cr3t") && !json.contains("streamUrl"), "{json}");
+        assert!(json.contains("\"hasStream\":true"), "{json}");
+        // An item whose address is empty (could not be decrypted) keeps the stored one.
+        let mut blank = list[0].clone();
+        blank.stream_url.clear();
+        db.upsert_recording(&blank).unwrap();
+        assert_eq!(db.get_recording("rec1").unwrap().unwrap().stream_url, "http://tv.test/live/alice/s3cr3t/1.ts");
 
         db.update_recording_progress("rec1", "recording", 1024 * 1024, "active")
             .unwrap();
