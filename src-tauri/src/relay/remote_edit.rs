@@ -881,6 +881,7 @@ mod tests {
             has_epg_url: false,
             channel_count: 0,
             vod_count: 0,
+            allow_insecure_tls: false,
         };
         let m3u_src = SourceSummary {
             id: "m:m3u.example.com".into(),
@@ -900,6 +901,7 @@ mod tests {
             has_epg_url: true,
             channel_count: 0,
             vod_count: 0,
+            allow_insecure_tls: false,
         };
         db.upsert_source(&xtream_src).unwrap();
         db.upsert_source(&m3u_src).unwrap();

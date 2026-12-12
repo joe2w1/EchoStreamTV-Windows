@@ -403,6 +403,7 @@ async fn add_xtream_source_with_epg(
             has_epg_url: true,
             channel_count: 0,
             vod_count: 0,
+            allow_insecure_tls: false,
         };
         db.upsert_source(&summary)?;
         Ok(summary)
@@ -535,6 +536,7 @@ async fn add_m3u_source_inner(
             has_epg_url: !epg.is_empty(),
             channel_count: 0,
             vod_count: 0,
+            allow_insecure_tls: false,
         };
         db.upsert_source(&summary)?;
         Ok(summary)
@@ -597,6 +599,25 @@ pub async fn set_source_primary(state: State<'_, AppState>, source_id: String) -
     require_settings_access_async(&state).await?;
     let db = Arc::clone(&state.db);
     run_blocking(move || db.set_source_primary(&source_id)).await
+}
+
+/// "Trust anyway" for a provider whose stream certificate is not trusted, or undo it (P1-31).
+/// A settings change, so it needs the settings unlock when the settings lock is on.
+#[tauri::command]
+pub async fn set_source_insecure_tls(
+    state: State<'_, AppState>,
+    source_id: String,
+    allow: bool,
+) -> AppResult<()> {
+    require_settings_access_async(&state).await?;
+    let db = Arc::clone(&state.db);
+    run_blocking(move || {
+        if !db.set_source_insecure_tls(&source_id, allow)? {
+            return Err(AppError::Invalid("Source missing".into()));
+        }
+        Ok(())
+    })
+    .await
 }
 
 #[tauri::command]
@@ -1375,6 +1396,7 @@ struct ResolvedStream {
     user_agent: String,
     referrer: String,
     extra_headers: Vec<(String, String)>,
+    allow_insecure_tls: bool,
 }
 
 fn merge_headers(
@@ -1442,6 +1464,7 @@ fn resolve_channel_stream(
                         user_agent,
                         referrer,
                         extra_headers: parsed.extra_headers,
+                        allow_insecure_tls: src.allow_insecure_tls,
                     });
                 }
             }
@@ -1471,6 +1494,7 @@ fn resolve_channel_stream(
                 user_agent,
                 referrer,
                 extra_headers: Vec::new(),
+                allow_insecure_tls: src.allow_insecure_tls,
             })
         }
         SourceCredentials::M3u(mc) => {
@@ -1494,6 +1518,7 @@ fn resolve_channel_stream(
                     user_agent,
                     referrer,
                     extra_headers: parsed.extra_headers,
+                    allow_insecure_tls: src.allow_insecure_tls,
                 })
             } else if let Some(xc) = xtream::parse_xtream_from_url(&mc.playlist_url) {
                 let ts_url = xtream::build_live_stream_url(&xc, &channel.stream_id, "ts");
@@ -1522,6 +1547,7 @@ fn resolve_channel_stream(
                     user_agent,
                     referrer,
                     extra_headers: Vec::new(),
+                    allow_insecure_tls: src.allow_insecure_tls,
                 })
             } else {
                 Err(AppError::Invalid("Stream URL unavailable".into()))
@@ -1586,6 +1612,7 @@ pub async fn play_channel(state: State<'_, AppState>, channel_id: String) -> App
             start_position_sec: None,
             catchup: None,
             is_recording_channel,
+            allow_insecure_tls: resolved.allow_insecure_tls,
         })
     })
     .await;
@@ -1733,6 +1760,7 @@ pub async fn play_catchup(
             start_position_sec: None,
             catchup: Some(cu_ctx),
             is_recording_channel: false,
+            allow_insecure_tls: src.allow_insecure_tls,
         })
     })
     .await;
@@ -1824,6 +1852,7 @@ pub async fn play_vod_movie(
             start_position_sec: resume_sec,
             catchup: None,
             is_recording_channel: false,
+            allow_insecure_tls: src.allow_insecure_tls,
         })
     })
     .await;
@@ -1936,6 +1965,7 @@ pub async fn play_vod_episode(
             start_position_sec: resume_sec,
             catchup: None,
             is_recording_channel: false,
+            allow_insecure_tls: src.allow_insecure_tls,
         })
     })
     .await;
@@ -2075,6 +2105,7 @@ pub async fn play_recording(state: State<'_, AppState>, id: String) -> AppResult
             start_position_sec: pos_sec,
             catchup: None,
             is_recording_channel: is_live_rec,
+            allow_insecure_tls: false,
         })
     })
     .await
@@ -2194,6 +2225,7 @@ pub async fn set_multiview_tile(
             resolved.user_agent,
             resolved.referrer,
             resolved.extra_headers,
+            resolved.allow_insecure_tls,
             locked_blocked,
         )
     })

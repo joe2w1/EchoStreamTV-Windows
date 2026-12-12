@@ -334,6 +334,13 @@ export function openEditSourceModal(src: SourceSummary, onDone: () => void): voi
     epgTouched = true;
   };
 
+  // Shown only once "Trust anyway" was chosen, so it can be undone here (P1-31).
+  const tlsRow = el("label", "panel-subtitle");
+  const tlsChk = el("input") as HTMLInputElement;
+  tlsChk.type = "checkbox";
+  tlsChk.checked = src.allowInsecureTls;
+  tlsRow.append(tlsChk, document.createTextNode(" Accept this provider's untrusted certificate (not secure)"));
+
   const row = el("div", "transport-controls");
   row.style.justifyContent = "flex-end";
   const cancelBtn = el("button", "btn-glass", "Cancel");
@@ -358,6 +365,9 @@ export function openEditSourceModal(src: SourceSummary, onDone: () => void): voi
       if (epgTouched) {
         await api.updateSourceEpgUrl(src.id, epgIn.value.trim());
       }
+      if (tlsChk.checked !== src.allowInsecureTls) {
+        await api.setSourceInsecureTls(src.id, tlsChk.checked);
+      }
       await store.reloadCatalogData();
       showToast("Source updated", "ok");
       close();
@@ -381,6 +391,7 @@ export function openEditSourceModal(src: SourceSummary, onDone: () => void): voi
     el("label", "panel-subtitle", "XMLTV EPG URL"),
     epgIn
   );
+  if (src.allowInsecureTls) card.appendChild(tlsRow);
   if (src.sourceType === "xtream") {
     const clearEpgBtn = el("button", "btn-glass", "Clear Custom EPG");
     clearEpgBtn.onclick = () => {
