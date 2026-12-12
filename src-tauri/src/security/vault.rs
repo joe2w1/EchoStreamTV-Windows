@@ -16,7 +16,12 @@ mod win_impl {
         CryptProtectData, CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
     };
 
+    // Unit tests get their own Credential Manager namespace: the PIN tests delete the PIN entry
+    // and the envelope test creates a database key, which must never touch the real ones.
+    #[cfg(not(test))]
     const TARGET_PREFIX: &str = "EchoStreamTV/";
+    #[cfg(test)]
+    const TARGET_PREFIX: &str = "EchoStreamTV-test/";
 
     fn to_wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
