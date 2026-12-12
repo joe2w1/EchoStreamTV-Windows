@@ -1,7 +1,8 @@
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Sender};
-use std::sync::{Mutex, OnceLock};
+use parking_lot::Mutex;
+use std::sync::OnceLock;
 
 use chrono::Local;
 use regex::Regex;
@@ -130,18 +131,18 @@ impl DiskPlaybackLog {
         let scrubbed = scrub_log_line(raw);
         let formatted = format!("{}  {}", Local::now().format("%m-%d %H:%M:%S"), scrubbed);
         let snapshot = {
-            let mut guard = self.lines.lock().unwrap();
+            let mut guard = self.lines.lock();
             guard.push_back(formatted);
             while guard.len() > PLAYBACK_LOG_MAX_LINES {
                 guard.pop_front();
             }
             guard.iter().cloned().collect::<Vec<String>>()
         };
-        let _ = self.writer_tx.lock().unwrap().send(WriteMsg::Snapshot(snapshot));
+        let _ = self.writer_tx.lock().send(WriteMsg::Snapshot(snapshot));
     }
 
     pub fn lines(&self) -> Vec<String> {
-        self.lines.lock().unwrap().iter().cloned().collect()
+        self.lines.lock().iter().cloned().collect()
     }
 
     pub fn path(&self) -> &Path {
@@ -153,7 +154,6 @@ impl DiskPlaybackLog {
         if self
             .writer_tx
             .lock()
-            .unwrap()
             .send(WriteMsg::Flush(reply_tx))
             .is_ok()
         {

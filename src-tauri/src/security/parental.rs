@@ -1,5 +1,6 @@
 use std::collections::HashSet;
-use std::sync::{Mutex, OnceLock};
+use parking_lot::Mutex;
+use std::sync::OnceLock;
 
 use base64::{engine::general_purpose::STANDARD, Engine};
 use hmac::Hmac;
@@ -26,11 +27,10 @@ struct ParentalSessionState {
 
 static SESSION: OnceLock<Mutex<ParentalSessionState>> = OnceLock::new();
 
-fn session() -> std::sync::MutexGuard<'static, ParentalSessionState> {
+fn session() -> parking_lot::MutexGuard<'static, ParentalSessionState> {
     SESSION
         .get_or_init(|| Mutex::new(ParentalSessionState::default()))
         .lock()
-        .unwrap()
 }
 
 pub fn is_pin_set() -> AppResult<bool> {
@@ -373,7 +373,7 @@ mod tests {
 
     #[test]
     fn set_pin_confirmed_rejects_mismatch() {
-        let _guard = VAULT_TEST_LOCK.lock().unwrap();
+        let _guard = VAULT_TEST_LOCK.lock();
         let err = set_pin_confirmed("123456", "654321", None, 1_000).unwrap_err();
         match err {
             AppError::Invalid(msg) => assert!(msg.contains("match"), "unexpected msg: {msg}"),
@@ -383,7 +383,7 @@ mod tests {
 
     #[test]
     fn session_unlock_cache_and_watching_grace() {
-        let _guard = VAULT_TEST_LOCK.lock().unwrap();
+        let _guard = VAULT_TEST_LOCK.lock();
         reset_session_unlocks();
         assert!(!is_scope_unlocked("settings"));
         assert!(!is_scope_unlocked("lock_toggle"));
@@ -419,7 +419,7 @@ mod tests {
 
     #[test]
     fn lockout_countdown_and_reset_on_pin_change() {
-        let _guard = VAULT_TEST_LOCK.lock().unwrap();
+        let _guard = VAULT_TEST_LOCK.lock();
         let _ = vault::delete_secret(PIN_VAULT_KEY);
         reset_session_unlocks();
 
