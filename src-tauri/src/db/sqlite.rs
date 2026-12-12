@@ -3616,6 +3616,13 @@ impl Database {
         Ok(self.get_setting("display")?.unwrap_or_default())
     }
 
+    /// For the crash hook (P1-16): a passive checkpoint only if the writer is free right now.
+    pub fn try_checkpoint_wal(&self) {
+        if let Some(conn) = self.writer.try_lock() {
+            let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+        }
+    }
+
     pub fn checkpoint_wal(&self) -> AppResult<()> {
         let conn = self.writer.lock();
         conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;

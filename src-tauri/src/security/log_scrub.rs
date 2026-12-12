@@ -41,6 +41,12 @@ pub fn scrub_sensitive(input: &str) -> String {
                 Regex::new(r"(?i)(\b(?:Set-)?Cookie\s*:\s*)[^\r\n,]+").unwrap(),
                 "${1}<redacted>",
             ),
+            // A credential written as key=value or key: value in free text, such as a panic
+            // message (P1-16). Query-string forms are already handled above.
+            (
+                Regex::new(r#"(?i)(\b(?:password|passwd|pwd|secret|api[_-]?key|access[_-]?token)\s*[=:]\s*)[^\s&,;"']+"#).unwrap(),
+                "${1}<redacted>",
+            ),
             // Credentials as JSON fields, for example in a provider's error body.
             (
                 Regex::new(

@@ -1,4 +1,5 @@
 pub mod commands;
+pub mod crash;
 pub mod db;
 pub mod error;
 pub mod models;
@@ -62,6 +63,8 @@ fn spawn_deadlock_detector() {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    crash::install_panic_hook();
+
     #[cfg(feature = "deadlock_detection")]
     spawn_deadlock_detector();
 
@@ -74,6 +77,7 @@ pub fn run() {
         .setup(move |app| {
             let db_path = app_data_dir()?.join("echostream.db");
             let db = Arc::new(Database::open(&db_path)?);
+            crate::crash::set_crash_db(&db);
             let http = Client::builder()
                 .connect_timeout(Duration::from_secs(15))
                 .read_timeout(Duration::from_secs(90))
@@ -304,6 +308,7 @@ pub fn run() {
             commands::get_telemetry,
             commands::get_player_logs,
             commands::debug_force_vo_fallback,
+            commands::debug_panic,
             commands::sync_video_bounds,
             commands::set_multiview_tile,
             commands::update_multiview_rects,
