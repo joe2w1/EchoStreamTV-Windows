@@ -2,7 +2,8 @@ use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Write};
 use std::net::{Ipv4Addr, SocketAddrV4, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, RwLock};
+use parking_lot::{Condvar, Mutex, RwLock};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::player::timeshift::TimeshiftBuffer;
@@ -39,7 +40,7 @@ impl Viewer {
     }
 
     fn offer(&self, chunk: Vec<u8>) -> bool {
-        let mut g = self.state.lock().unwrap();
+        let mut g = self.state.lock();
         if g.ended {
             return false;
         }
@@ -53,7 +54,7 @@ impl Viewer {
     }
 
     fn end(&self, clear: bool) {
-        let mut g = self.state.lock().unwrap();
+        let mut g = self.state.lock();
         if clear {
             g.chunks.clear();
             g.queued_bytes = 0;
@@ -69,15 +70,14 @@ impl Viewer {
 
     /// Returns `Ok(Some(bytes))` for a chunk, `Ok(None)` on stream END, or `Err(())` on timeout.
     pub fn next(&self, wait: Duration) -> Result<Option<Vec<u8>>, ()> {
-        let mut g = self.state.lock().unwrap();
+        let mut g = self.state.lock();
         let deadline = Instant::now() + wait;
         while g.chunks.is_empty() {
             let now = Instant::now();
             if now >= deadline {
                 return Err(());
             }
-            let (guard, timeout_res) = self.cv.wait_timeout(g, deadline - now).unwrap();
-            g = guard;
+            let timeout_res = self.cv.wait_for(&mut g, deadline - now);
             if timeout_res.timed_out() && g.chunks.is_empty() {
                 return Err(());
             }
@@ -132,7 +132,7 @@ impl LiveShare {
     }
 
     pub fn set_timeshift(&self, buffer: Option<Arc<TimeshiftBuffer>>) {
-        *self.timeshift.write().unwrap() = buffer;
+        *self.timeshift.write() = buffer;
     }
 
     pub fn open(&self, id: &str) {
@@ -145,15 +145,14 @@ impl LiveShare {
                 ended: false,
             }),
         });
-        self.feeds.write().unwrap().insert(id.to_string(), feed);
+        self.feeds.write().insert(id.to_string(), feed);
     }
 
     pub fn is_open(&self, id: &str) -> bool {
         self.feeds
             .read()
-            .unwrap()
             .get(id)
-            .map(|f| !f.inner.lock().unwrap().ended)
+            .map(|f| !f.inner.lock().ended)
             .unwrap_or(false)
     }
 
@@ -162,7 +161,7 @@ impl LiveShare {
             return;
         }
         let feed = {
-            let g = self.feeds.read().unwrap();
+            let g = self.feeds.read();
             g.get(id).cloned()
         };
         let Some(feed) = feed else {
@@ -170,7 +169,7 @@ impl LiveShare {
         };
 
         let chunk = data.to_vec();
-        let mut inner = feed.inner.lock().unwrap();
+        let mut inner = feed.inner.lock();
         if inner.ended {
             return;
         }
@@ -195,9 +194,9 @@ impl LiveShare {
     }
 
     pub fn close(&self, id: &str) {
-        let feed = self.feeds.write().unwrap().remove(id);
+        let feed = self.feeds.write().remove(id);
         if let Some(feed) = feed {
-            let mut inner = feed.inner.lock().unwrap();
+            let mut inner = feed.inner.lock();
             inner.ended = true;
             for v in inner.viewers.drain(..) {
                 v.end(false);
@@ -206,8 +205,8 @@ impl LiveShare {
     }
 
     pub fn join(&self, id: &str) -> Option<Arc<Viewer>> {
-        let feed = self.feeds.read().unwrap().get(id).cloned()?;
-        let mut inner = feed.inner.lock().unwrap();
+        let feed = self.feeds.read().get(id).cloned()?;
+        let mut inner = feed.inner.lock();
         if inner.ended {
             return None;
         }
@@ -220,8 +219,8 @@ impl LiveShare {
     }
 
     pub fn leave(&self, id: &str, viewer: &Arc<Viewer>) {
-        if let Some(feed) = self.feeds.read().unwrap().get(id).cloned() {
-            let mut inner = feed.inner.lock().unwrap();
+        if let Some(feed) = self.feeds.read().get(id).cloned() {
+            let mut inner = feed.inner.lock();
             inner.viewers.retain(|v| !Arc::ptr_eq(v, viewer));
         }
     }
@@ -229,14 +228,13 @@ impl LiveShare {
     pub fn viewer_count(&self, id: &str) -> usize {
         self.feeds
             .read()
-            .unwrap()
             .get(id)
-            .map(|f| f.inner.lock().unwrap().viewers.len())
+            .map(|f| f.inner.lock().viewers.len())
             .unwrap_or(0)
     }
 
     pub fn port(self: &Arc<Self>) -> u16 {
-        let mut g = self.port_state.lock().unwrap();
+        let mut g = self.port_state.lock();
         if let Some(p) = *g {
             return p;
         }
@@ -349,7 +347,7 @@ impl LiveShare {
     }
 
     fn serve_timeshift(&self, path: &str, stream: &mut TcpStream) {
-        let buf = self.timeshift.read().unwrap().clone();
+        let buf = self.timeshift.read().clone();
         let body_opt: Option<(Vec<u8>, &str)> = match buf {
             None => None,
             Some(ref b) if path == "/ts/index.m3u8" => {
