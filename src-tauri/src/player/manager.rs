@@ -961,10 +961,30 @@ impl PlayerManager {
         if self.start_is_stale(gen) {
             return Ok(());
         }
+        self.end_slot_wait();
         self.push_log(&format!("Opening stream: {effective_url}"));
         mpv.command_async(gen, &["loadfile", &effective_url, "replace"])?;
         let _ = mpv.set_property_flag("pause", false);
         Ok(())
+    }
+
+    /// Moves `slot-wait` to `loading` and restarts the startup timer, so the startup limit
+    /// (20 s live, 45 s VOD) measures the real open rather than never running: the watchdog skips
+    /// `slot-wait`, and nothing else replaced it until the first frame (P1-09).
+    fn end_slot_wait(&self) {
+        let was_waiting = {
+            let mut tel = self.telemetry.lock().unwrap();
+            if tel.state == "slot-wait" {
+                tel.state = "loading".into();
+                true
+            } else {
+                false
+            }
+        };
+        if was_waiting {
+            self.state.lock().unwrap().started_at = Some(Instant::now());
+            self.emit_telemetry();
+        }
     }
 
     /// True when a playback start must not proceed: the app is shutting down or a newer
