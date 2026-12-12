@@ -129,6 +129,7 @@ pub fn run() {
                 installer_setup_mode,
                 playback_settings: Arc::clone(&playback_settings),
                 creds_cache: Arc::clone(&creds_cache),
+                relay_sessions: Arc::new(crate::relay::RelaySessions::default()),
             });
 
             let player_for_events = Arc::clone(&player);
@@ -317,6 +318,7 @@ pub fn run() {
             commands::list_watchlist,
             commands::start_relay_pairing,
             commands::poll_relay_pairing,
+            commands::cancel_relay_pairing,
             commands::start_remote_edit_session,
             commands::upload_remote_edit_snapshot,
             commands::poll_remote_edit_changes,

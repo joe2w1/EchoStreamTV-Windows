@@ -26,6 +26,7 @@ use crate::recording::{live_share::LiveShare, DvrManager, RecordingItem};
 use crate::relay::{
     pairing::{self, PairingPollResponse, PairingSessionInfo},
     remote_edit::{self, EditSessionInfo, ParsedEditBatch},
+    RelaySession, RelaySessions,
 };
 use crate::security::{
     parental::{self, ParentalStatus, PinVerifyResult},
@@ -47,6 +48,7 @@ pub struct AppState {
     pub installer_setup_mode: bool,
     pub playback_settings: Arc<RwLock<PlaybackSettings>>,
     pub creds_cache: Arc<RwLock<HashMap<String, ZeroizingSourceCredentials>>>,
+    pub relay_sessions: Arc<RelaySessions>,
 }
 
 type CredentialsCache = RwLock<HashMap<String, ZeroizingSourceCredentials>>;
@@ -2530,17 +2532,37 @@ pub async fn list_watchlist(state: State<'_, AppState>) -> AppResult<Vec<VodWatc
 
 #[tauri::command]
 pub async fn start_relay_pairing(state: State<'_, AppState>) -> AppResult<PairingSessionInfo> {
-    pairing::start_pairing(&state.http).await
+    let (mut info, secrets) = pairing::start_pairing(&state.http).await?;
+    info.handle = state.relay_sessions.insert(secrets);
+    Ok(info)
 }
 
 #[tauri::command]
 pub async fn poll_relay_pairing(
     state: State<'_, AppState>,
-    base_url: String,
-    pairing_id: String,
-    key: String,
+    handle: String,
 ) -> AppResult<PairingPollResponse> {
-    pairing::poll_pairing(&state.http, &base_url, &pairing_id, &key).await
+    let RelaySession::Pairing { base_url, pairing_id, key } = state.relay_sessions.get(&handle)? else {
+        return Err(AppError::Relay("Relay session not found or expired".into()));
+    };
+    let res = pairing::poll_pairing(&state.http, &base_url, &pairing_id, &key).await?;
+    if res.status != "waiting" {
+        state.relay_sessions.remove(&handle);
+    }
+    Ok(res)
+}
+
+#[tauri::command]
+pub async fn cancel_relay_pairing(state: State<'_, AppState>, handle: String) -> AppResult<()> {
+    state.relay_sessions.remove(&handle);
+    Ok(())
+}
+
+fn edit_session(state: &AppState, handle: &str) -> AppResult<(String, String, String, String)> {
+    match state.relay_sessions.get(handle)? {
+        RelaySession::Edit { base_url, session_id, key, tv_token } => Ok((base_url, session_id, key, tv_token)),
+        RelaySession::Pairing { .. } => Err(AppError::Relay("Relay session not found or expired".into())),
+    }
 }
 
 async fn gather_custom_epg_sources(state: &AppState) -> AppResult<HashSet<String>> {
@@ -2564,18 +2586,18 @@ pub async fn start_remote_edit_session(state: State<'_, AppState>) -> AppResult<
     let custom_epg_sources = gather_custom_epg_sources(&state).await?;
     let db = Arc::clone(&state.db);
     let snap_val = run_blocking(move || remote_edit::build_edit_snapshot(&db, &custom_epg_sources)).await?;
-    remote_edit::start_edit_session(&state.http, &snap_val).await
+    let (mut info, secrets) = remote_edit::start_edit_session(&state.http, &snap_val).await?;
+    info.handle = state.relay_sessions.insert(secrets);
+    Ok(info)
 }
 
 #[tauri::command]
 pub async fn upload_remote_edit_snapshot(
     state: State<'_, AppState>,
-    base_url: String,
-    session_id: String,
-    key: String,
-    tv_token: String,
+    handle: String,
     rev: u32,
 ) -> AppResult<()> {
+    let (base_url, session_id, key, tv_token) = edit_session(&state, &handle)?;
     let custom_epg_sources = gather_custom_epg_sources(&state).await?;
     let db = Arc::clone(&state.db);
     let snap_val = run_blocking(move || remote_edit::build_edit_snapshot(&db, &custom_epg_sources)).await?;
@@ -2585,34 +2607,28 @@ pub async fn upload_remote_edit_snapshot(
 #[tauri::command]
 pub async fn poll_remote_edit_changes(
     state: State<'_, AppState>,
-    base_url: String,
-    session_id: String,
-    key: String,
-    tv_token: String,
+    handle: String,
     after: u32,
 ) -> AppResult<Vec<ParsedEditBatch>> {
+    let (base_url, session_id, key, tv_token) = edit_session(&state, &handle)?;
     remote_edit::poll_edit_changes(&state.http, &base_url, &session_id, &key, &tv_token, after).await
 }
 
 #[tauri::command]
 pub async fn ack_remote_edit_change(
     state: State<'_, AppState>,
-    base_url: String,
-    session_id: String,
-    tv_token: String,
+    handle: String,
     n: u32,
     outcome: String,
 ) -> AppResult<()> {
+    let (base_url, session_id, _key, tv_token) = edit_session(&state, &handle)?;
     remote_edit::ack_edit_change(&state.http, &base_url, &session_id, &tv_token, n, &outcome).await
 }
 
 #[tauri::command]
-pub async fn end_remote_edit_session(
-    state: State<'_, AppState>,
-    base_url: String,
-    session_id: String,
-    tv_token: String,
-) -> AppResult<()> {
+pub async fn end_remote_edit_session(state: State<'_, AppState>, handle: String) -> AppResult<()> {
+    let (base_url, session_id, _key, tv_token) = edit_session(&state, &handle)?;
+    state.relay_sessions.remove(&handle);
     remote_edit::end_edit_session(&state.http, &base_url, &session_id, &tv_token).await
 }
 

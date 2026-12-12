@@ -214,18 +214,17 @@ export const api = {
   listWatchlist: () => invoke<VodWatchlistEntry[]>("list_watchlist"),
 
   startRelayPairing: () => invoke<PairingSessionInfo>("start_relay_pairing"),
-  pollRelayPairing: (baseUrl: string, pairingId: string, key: string) =>
-    invoke<PairingPollResponse>("poll_relay_pairing", { baseUrl, pairingId, key }),
+  pollRelayPairing: (handle: string) => invoke<PairingPollResponse>("poll_relay_pairing", { handle }),
+  cancelRelayPairing: (handle: string) => invoke<void>("cancel_relay_pairing", { handle }),
 
   startRemoteEditSession: () => invoke<EditSessionInfo>("start_remote_edit_session"),
-  pollRemoteEditChanges: (baseUrl: string, sessionId: string, key: string, tvToken: string, after: number) =>
-    invoke<ParsedEditBatch[]>("poll_remote_edit_changes", { baseUrl, sessionId, key, tvToken, after }),
-  ackRemoteEditChange: (baseUrl: string, sessionId: string, tvToken: string, n: number, outcome: string) =>
-    invoke<void>("ack_remote_edit_change", { baseUrl, sessionId, tvToken, n, outcome }),
-  endRemoteEditSession: (baseUrl: string, sessionId: string, tvToken: string) =>
-    invoke<void>("end_remote_edit_session", { baseUrl, sessionId, tvToken }),
-  uploadRemoteEditSnapshot: (baseUrl: string, sessionId: string, key: string, tvToken: string, rev: number) =>
-    invoke<void>("upload_remote_edit_snapshot", { baseUrl, sessionId, key, tvToken, rev }),
+  pollRemoteEditChanges: (handle: string, after: number) =>
+    invoke<ParsedEditBatch[]>("poll_remote_edit_changes", { handle, after }),
+  ackRemoteEditChange: (handle: string, n: number, outcome: string) =>
+    invoke<void>("ack_remote_edit_change", { handle, n, outcome }),
+  endRemoteEditSession: (handle: string) => invoke<void>("end_remote_edit_session", { handle }),
+  uploadRemoteEditSnapshot: (handle: string, rev: number) =>
+    invoke<void>("upload_remote_edit_snapshot", { handle, rev }),
   applyRemoteEditBatch: (ops: unknown[]) => invoke<number>("apply_remote_edit_batch", { ops }),
 
   getSettingsBundle: () => invoke<SettingsBundle>("get_settings_bundle"),
