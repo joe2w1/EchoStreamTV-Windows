@@ -293,6 +293,32 @@ fn metadata_refresh_state(current: &str) -> Option<&str> {
     }
 }
 
+/// What the watchdog does about a picture that is not advancing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FrozenFrameAction {
+    /// The VO never configured: rebuild the core on the next VO fallback level.
+    VoFallback,
+    /// Frames stopped while the VO is fine (or no fallback level is left): reconnect.
+    Reconnect,
+}
+
+/// Classifies one watchdog sample of the picture (P1-08). `None` means nothing to act on: the
+/// picture is advancing, or there is no video track at all (an audio-only stream never
+/// configures a VO, and its `time-pos` stall check covers it).
+fn frozen_frame_symptom(v_codec: &str, vo_ok: bool, vf_fps: f64, vo_level: u32) -> Option<FrozenFrameAction> {
+    if v_codec.is_empty() {
+        return None;
+    }
+    if vo_ok && vf_fps > 0.1 {
+        return None;
+    }
+    Some(if !vo_ok && vo_level < 2 {
+        FrozenFrameAction::VoFallback
+    } else {
+        FrozenFrameAction::Reconnect
+    })
+}
+
 /// Whether an output reconfig (`VIDEO_RECONFIG`/`AUDIO_RECONFIG`) counts as playback progress.
 /// Only once a stream is playing: during `loading` the reconfigs come from unloading the
 /// previous file and would otherwise start the frozen-frame timer for a stream that never
@@ -1446,18 +1472,26 @@ impl PlayerManager {
                     if !paused && !in_seek_grace && now.duration_since(started).as_secs() >= 3 {
                         let vf_fps = mpv.get_property_f64("estimated-vf-fps").unwrap_or(0.0);
                         let vo_ok = mpv.get_property_flag("vo-configured").unwrap_or(tel_vo_configured);
-                        if st.last_progress_at.is_some() && (!vo_ok || vf_fps <= 0.1) {
-                            let since = *st.frozen_since.get_or_insert(now);
-                            if now.duration_since(since).as_secs() >= FROZEN_FRAME_WATCHDOG_SEC {
-                                st.frozen_since = None;
-                                if !vo_ok && mgr.vo_fallback_level.load(Ordering::SeqCst) < 2 {
-                                    trigger_vo_fallback = true;
-                                } else {
-                                    trigger_reconnect = Some("Video frame frozen");
+                        let symptom = frozen_frame_symptom(
+                            &v_codec,
+                            vo_ok,
+                            vf_fps,
+                            mgr.vo_fallback_level.load(Ordering::SeqCst),
+                        );
+                        match symptom {
+                            Some(action) if st.last_progress_at.is_some() => {
+                                let since = *st.frozen_since.get_or_insert(now);
+                                if now.duration_since(since).as_secs() >= FROZEN_FRAME_WATCHDOG_SEC {
+                                    st.frozen_since = None;
+                                    match action {
+                                        FrozenFrameAction::VoFallback => trigger_vo_fallback = true,
+                                        FrozenFrameAction::Reconnect => {
+                                            trigger_reconnect = Some("Video frame frozen")
+                                        }
+                                    }
                                 }
                             }
-                        } else {
-                            st.frozen_since = None;
+                            _ => st.frozen_since = None,
                         }
                     }
                 }
@@ -2859,6 +2893,24 @@ mod tests {
         for state in ["loading", "playing", "paused"] {
             assert!(!watchdog_skips(state), "{state} must be watched");
         }
+    }
+
+    #[test]
+    fn audio_only_streams_never_trip_the_frozen_frame_check() {
+        // No video track: whatever the VO and frame rate say, there is nothing to judge.
+        for (vo_ok, fps, level) in [(false, 0.0, 0), (true, 0.0, 0), (false, 0.0, 2), (true, 25.0, 1)] {
+            assert_eq!(frozen_frame_symptom("", vo_ok, fps, level), None);
+        }
+    }
+
+    #[test]
+    fn frozen_frame_symptom_classifies_video_streams() {
+        assert_eq!(frozen_frame_symptom("h264", true, 25.0, 0), None);
+        assert_eq!(frozen_frame_symptom("h264", false, 0.0, 0), Some(FrozenFrameAction::VoFallback));
+        assert_eq!(frozen_frame_symptom("h264", false, 25.0, 1), Some(FrozenFrameAction::VoFallback));
+        assert_eq!(frozen_frame_symptom("h264", false, 0.0, 2), Some(FrozenFrameAction::Reconnect));
+        assert_eq!(frozen_frame_symptom("h264", true, 0.0, 0), Some(FrozenFrameAction::Reconnect));
+        assert_eq!(frozen_frame_symptom("h264", true, 0.1, 0), Some(FrozenFrameAction::Reconnect));
     }
 
     #[test]
