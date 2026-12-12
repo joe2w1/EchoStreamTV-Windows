@@ -583,6 +583,12 @@ impl PlayerManager {
         self.logs.push(line);
     }
 
+    /// Logs a failed background catalog/guide sync and tells the UI, which shows a toast.
+    pub fn notify_sync_problem(&self, message: &str) {
+        self.logs.push(message);
+        let _ = self.app.emit("sync-problem", message.to_string());
+    }
+
     pub fn get_logs(&self) -> Vec<String> {
         self.logs.lines()
     }

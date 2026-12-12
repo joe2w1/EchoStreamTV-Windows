@@ -6,7 +6,7 @@ use flate2::read::GzDecoder;
 use quick_xml::events::Event;
 use quick_xml::Reader;
 
-use crate::error::AppResult;
+use crate::error::{AppError, AppResult};
 use crate::models::EpgProgram;
 
 pub fn parse_xmltv_time(raw: &str) -> Option<i64> {
@@ -345,7 +345,10 @@ fn parse_xmltv_inner<B: BufRead, F: FnMut(&[EpgProgram]) -> AppResult<()>>(
                 cur_tag.clear();
             }
             Ok(Event::Eof) => break,
-            Err(quick_xml::Error::Io(_)) => break,
+            // A failed download must fail the import, not end it early with half a guide (P1-01).
+            Err(quick_xml::Error::Io(e)) => {
+                return Err(AppError::Invalid(format!("EPG download failed: {e}")));
+            }
             Err(_) => {
                 consecutive_errors += 1;
                 if consecutive_errors > 64 {

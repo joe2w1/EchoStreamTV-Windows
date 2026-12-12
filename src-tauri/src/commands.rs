@@ -671,7 +671,8 @@ async fn run_epg_sync_for_source(
             return;
         }
         Err(e) => {
-            player.push_log(&format!("EPG fetch failed for '{}': {}", source_name, e));
+            // without_url: an Xtream XMLTV URL carries the username and password.
+            player.push_log(&format!("EPG fetch failed for '{}': {}", source_name, e.without_url()));
             return;
         }
     };
@@ -682,38 +683,42 @@ async fn run_epg_sync_for_source(
     let sid = source_id.clone();
     let db_for_epg = Arc::clone(&db);
 
+    // Stage the new guide and swap it in only after the whole download parsed; a failed
+    // download keeps the previous guide (P1-01).
     let parse_res = run_blocking(move || {
-        let mut replaced = false;
-        xmltv::parse_xmltv_stream(
-            &sid,
-            reader,
-            &allowed,
-            win_start,
-            win_end,
-            5000,
-            |batch| {
-                if batch.is_empty() {
-                    return Ok(());
-                }
-                if !replaced {
-                    db_for_epg.begin_epg_replace(&sid)?;
-                    replaced = true;
-                }
-                db_for_epg.insert_epg_batch(batch)
-            },
-        )
+        db_for_epg.begin_epg_stage(&sid)?;
+        xmltv::parse_xmltv_stream(&sid, reader, &allowed, win_start, win_end, 5000, |batch| {
+            db_for_epg.stage_epg_batch(batch)
+        })
     })
     .await;
 
     let pump_res = pump_handle.await;
+    let pump_err = match pump_res {
+        Ok(Err(pe)) => Some(pe),
+        Err(je) => Some(je.to_string()),
+        Ok(Ok(())) => None,
+    };
+    let parse_res = match (parse_res, pump_err) {
+        (_, Some(pe)) => Err(AppError::Invalid(format!("EPG download failed: {pe}"))),
+        (res, None) => res,
+    };
+    let parse_res = match parse_res {
+        Ok(count) => {
+            let db_c = Arc::clone(&db);
+            let sid_c = source_id.clone();
+            run_blocking(move || db_c.commit_epg_stage(&sid_c).map(|_| count)).await
+        }
+        Err(e) => {
+            let db_c = Arc::clone(&db);
+            let sid_c = source_id.clone();
+            let _ = run_blocking(move || db_c.discard_epg_stage(&sid_c)).await;
+            Err(e)
+        }
+    };
     match parse_res {
         Ok(count) => {
-            if let Ok(Err(pe)) = pump_res {
-                player.push_log(&format!(
-                    "EPG stream interrupted for '{}': {} (saved {} programs)",
-                    source_name, pe, count
-                ));
-            } else {
+            {
                 player.push_log(&format!(
                     "EPG synced for '{}': {} programs",
                     source_name, count
@@ -721,8 +726,8 @@ async fn run_epg_sync_for_source(
             }
         }
         Err(e) => {
-            player.push_log(&format!(
-                "EPG parse/save failed for '{}': {}",
+            player.notify_sync_problem(&format!(
+                "EPG sync failed for '{}': {} (kept the previous guide)",
                 source_name, e
             ));
         }
@@ -806,8 +811,8 @@ fn spawn_background_xtream_post_sync(
                     ));
                 }
                 Err(e) => {
-                    player.push_log(&format!(
-                        "VOD {} cache sync failed for '{}': {}",
+                    player.notify_sync_problem(&format!(
+                        "VOD {} sync failed for '{}': {} (kept the previous list)",
                         label, source_name, e
                     ));
                 }
@@ -939,6 +944,8 @@ async fn refresh_source_catalog_inner(
                 req = req.header("Referer", &src.referrer);
             }
             let resp = req.send().await.map_err(|e| {
+                // without_url: playlist URLs often carry the username and password.
+                let e = e.without_url();
                 state
                     .player
                     .push_log(&format!("M3U fetch failed for '{}': {}", src.name, e));
@@ -953,7 +960,6 @@ async fn refresh_source_catalog_inner(
             }
 
             let (reader, pump_handle) = xtream::spawn_response_reader(resp);
-            let db = Arc::clone(&state.db);
             let sid = source_id.to_string();
             let src_ua = src.user_agent.clone();
             let src_ref = src.referrer.clone();
@@ -1018,41 +1024,48 @@ async fn refresh_source_catalog_inner(
                 } else {
                     derived_epg
                 };
-                let has_epg = !found_epg.is_empty();
-                let ch_cnt = channels.len();
-                let grp_cnt = groups.len();
-                let vod_cnt = parsed.vod_items.len();
-
-                db.replace_m3u_catalog_and_vod(
-                    &sid,
-                    &groups,
-                    &channels,
-                    &parsed.vod_items,
-                    now_ms,
-                    has_epg,
-                )?;
-
-                Ok((grp_cnt, ch_cnt, vod_cnt, found_epg))
+                Ok((groups, channels, parsed.vod_items, found_epg))
             })
             .await;
 
-            if let Ok(Err(pump_err)) = pump_handle.await {
-                let msg = format!("M3U stream download failed: {pump_err}");
+            // Commit only after the whole playlist downloaded and parsed: a cut-off body
+            // would otherwise replace the catalog with its first half (P1-01).
+            let pump_err = match pump_handle.await {
+                Ok(Err(pe)) => Some(pe),
+                Err(je) => Some(je.to_string()),
+                Ok(Ok(())) => None,
+            };
+            if let Some(pe) = pump_err {
+                let msg = format!("M3U download failed: {pe}");
                 state
                     .player
-                    .push_log(&format!("M3U sync failed for '{}': {}", src.name, msg));
+                    .push_log(&format!("M3U sync failed for '{}': {} (kept the previous catalog)", src.name, msg));
                 return Err(AppError::Invalid(msg));
             }
-
-            let (grp_cnt, ch_cnt, vod_cnt, found_epg) = match parse_res {
+            let (groups, channels, vod_items, found_epg) = match parse_res {
                 Ok(v) => v,
                 Err(e) => {
-                    state
-                        .player
-                        .push_log(&format!("M3U parse/save failed for '{}': {}", src.name, e));
+                    state.player.push_log(&format!(
+                        "M3U sync failed for '{}': {} (kept the previous catalog)",
+                        src.name, e
+                    ));
                     return Err(e);
                 }
             };
+            let has_epg = !found_epg.is_empty();
+            let (grp_cnt, ch_cnt, vod_cnt) = (groups.len(), channels.len(), vod_items.len());
+            let db = Arc::clone(&state.db);
+            let sid = source_id.to_string();
+            run_blocking(move || {
+                db.replace_m3u_catalog_and_vod(&sid, &groups, &channels, &vod_items, now_ms, has_epg)
+            })
+            .await
+            .map_err(|e| {
+                state
+                    .player
+                    .push_log(&format!("M3U save failed for '{}': {}", src.name, e));
+                e
+            })?;
 
             if let Some(ref xc) = derived_xc {
                 let test_res = xtream::test_xtream_connection_with_headers(
