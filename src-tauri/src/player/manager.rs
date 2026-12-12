@@ -1002,6 +1002,15 @@ impl PlayerManager {
                                     let mut st = mgr.state.lock().unwrap();
                                     st.vo_error_seen = true;
                                 }
+                                // Every VO in the list failed: step down now instead of waiting
+                                // for the 10 s frozen-frame check. Safe from the event loop
+                                // because the restart only queues on the executor (P1-03).
+                                if info.level == "fatal"
+                                    && lower.contains("error opening/initializing the selected video_out")
+                                    && mgr.vo_fallback_level.load(Ordering::SeqCst) < 2
+                                {
+                                    mgr.trigger_vo_fallback_restart("Video output failed to initialize");
+                                }
                             }
                         }
                     }
