@@ -346,7 +346,7 @@ pub fn run() {
             commands::list_hidden_channels,
             commands::unhide_all_channels_and_groups,
             commands::get_catalog_stats,
-            commands::write_export_file,
+            commands::export_file,
             commands::update_source_epg_url,
             commands::unified_search,
             commands::reorder_channels,

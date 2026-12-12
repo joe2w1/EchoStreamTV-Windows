@@ -6,7 +6,7 @@ use chrono::Utc;
 use reqwest::Client;
 use serde::Serialize;
 use serde_json::Value;
-use tauri::State;
+use tauri::{Manager, State};
 use url::Url;
 use uuid::Uuid;
 
@@ -3115,21 +3115,54 @@ pub async fn get_catalog_stats(state: State<'_, AppState>) -> AppResult<CatalogS
     run_blocking(move || db.get_catalog_stats()).await
 }
 
+/// Only a file name from the caller is kept: no folders, no drive, no `..`.
+fn export_file_name(suggested: &str, fallback: &str) -> String {
+    std::path::Path::new(suggested.trim().replace('\\', "/").as_str())
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|n| n.trim().to_string())
+        .filter(|n| !n.is_empty() && n != "." && n != "..")
+        .unwrap_or_else(|| fallback.to_string())
+}
+
+/// Saves an export to a file the user picks in the native save dialog (P1-30). The UI never
+/// supplies a path: the only path written is the one the dialog returns. Returns false when the
+/// user cancels.
 #[tauri::command]
-pub async fn write_export_file(path: String, contents: String) -> AppResult<()> {
+pub async fn export_file(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    kind: String,
+    suggested_name: String,
+    contents: String,
+) -> AppResult<bool> {
+    use tauri_plugin_dialog::DialogExt;
+    let (filter, exts, fallback): (&str, &[&str], &str) = match kind.as_str() {
+        "diagnostics" => ("Text", &["txt", "log"], "echostream-diagnostics.txt"),
+        "backup" => {
+            require_settings_access_async(&state).await?;
+            ("JSON", &["json"], "echostream-backup-v2.json")
+        }
+        _ => return Err(AppError::Invalid(format!("Unknown export kind '{kind}'"))),
+    };
+    let name = export_file_name(&suggested_name, fallback);
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let mut dialog = app.dialog().file().set_file_name(name).add_filter(filter, exts);
+    if let Some(w) = app.get_webview_window("main") {
+        dialog = dialog.set_parent(&w);
+    }
+    dialog.save_file(move |picked| {
+        let _ = tx.send(picked);
+    });
+    let Some(picked) = rx.await.map_err(|_| AppError::Invalid("Save dialog closed unexpectedly".into()))? else {
+        return Ok(false);
+    };
+    let path = picked
+        .into_path()
+        .map_err(|e| AppError::Invalid(format!("Unusable save location: {e}")))?;
     run_blocking(move || {
-        let trimmed = path.trim();
-        if trimmed.is_empty() {
-            return Err(AppError::Invalid("Export file path cannot be empty".into()));
-        }
-        let p = std::path::Path::new(trimmed);
-        if let Some(parent) = p.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent)?;
-            }
-        }
-        std::fs::write(p, contents.as_bytes())?;
-        Ok(())
+        std::fs::write(&path, contents.as_bytes())?;
+        Ok(true)
     })
     .await
 }
@@ -3346,6 +3379,23 @@ pub async fn list_audio_devices(
 #[tauri::command]
 pub async fn get_playback_log_path(state: State<'_, AppState>) -> AppResult<String> {
     Ok(state.player.log_file_path())
+}
+
+#[cfg(test)]
+mod export_tests {
+    use super::export_file_name;
+
+    #[test]
+    fn export_names_keep_only_the_file_name() {
+        let fb = "fallback.txt";
+        assert_eq!(export_file_name("echostream-diagnostics.txt", fb), "echostream-diagnostics.txt");
+        assert_eq!(export_file_name(r"C:\Windows\System32\evil.dll", fb), "evil.dll");
+        assert_eq!(export_file_name("../../AppData/Roaming/x.json", fb), "x.json");
+        assert_eq!(export_file_name(r"\\server\share\y.json", fb), "y.json");
+        for bad in ["", "   ", "..", ".", "C:\\", "/"] {
+            assert_eq!(export_file_name(bad, fb), fb, "{bad:?}");
+        }
+    }
 }
 
 #[cfg(test)]

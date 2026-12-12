@@ -258,8 +258,9 @@ export const api = {
   exportBackupV2Json: () => invoke<string>("export_backup_v2_json"),
   importBackupV2Json: (jsonText: string) =>
     invoke<number>("import_backup_v2_json", { jsonText }),
-  writeExportFile: (path: string, contents: string) =>
-    invoke<void>("write_export_file", { path, contents }),
+  /** Opens the native save dialog in Rust and writes there; false if the user cancelled. */
+  exportFile: (kind: "diagnostics" | "backup", suggestedName: string, contents: string) =>
+    invoke<boolean>("export_file", { kind, suggestedName, contents }),
 
   onTelemetry: (cb: (t: PlayerTelemetry) => void): Promise<UnlistenFn> =>
     listen<PlayerTelemetry>("player-telemetry", (ev) => cb(ev.payload)),
