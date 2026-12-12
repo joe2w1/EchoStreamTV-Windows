@@ -2197,6 +2197,20 @@ pub async fn debug_force_vo_fallback(state: State<'_, AppState>) -> AppResult<()
     Ok(())
 }
 
+/// P1-16 test hook, debug builds only: panics on a named thread with the given message, so the
+/// crash hook writes its log (debug builds unwind, so only that thread dies).
+#[tauri::command]
+pub async fn debug_panic(message: String) -> AppResult<()> {
+    if !cfg!(debug_assertions) {
+        return Err(AppError::Invalid("debug_panic is only available in debug builds".into()));
+    }
+    std::thread::Builder::new()
+        .name("debug-panic".into())
+        .spawn(move || panic!("{message}"))
+        .map_err(|e| AppError::Invalid(format!("spawn failed: {e}")))?;
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn sync_video_bounds(state: State<'_, AppState>) -> AppResult<()> {
     let player = Arc::clone(&state.player);
