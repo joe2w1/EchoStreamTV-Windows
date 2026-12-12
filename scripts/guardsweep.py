@@ -5,6 +5,7 @@ end of the whole statement, `else` blocks included; a `match` scrutinee's tempor
 for the whole `match` in every edition. So in
 
     if let Some(c) = cache.read().unwrap().get(id) { .. } else { cache.write().unwrap() .. }
+(std locks need .unwrap(); parking_lot locks, used since P1-17, do not: both forms match.)
 
 the `else` block asks for the write lock while the same thread still holds the read guard,
 and deadlocks (P1-34). Joining a thread or sleeping in such a statement blocks every other
@@ -26,7 +27,7 @@ import re
 import sys
 
 LOCK_IN_CONDITION = re.compile(
-    r"\b(if let|while let|match)\b.*?\b([A-Za-z_][\w.]*)\.(lock|read|write)\(\)\.unwrap\(\)"
+    r"\b(if let|while let|match)\b.*?\b([A-Za-z_][\w.]*)\.(lock|read|write)\(\)(?:\.unwrap\(\))?"
 )
 CHAR_LITERAL = re.compile(r"'(\\.|[^\\'])'")
 RAW_STRING = re.compile(r'r(#*)"')

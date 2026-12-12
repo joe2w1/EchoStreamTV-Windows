@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, RwLock};
+use parking_lot::RwLock;
+use std::sync::Arc;
 
 use chrono::Utc;
 use reqwest::Client;
@@ -56,14 +57,13 @@ fn missing_credentials_error() -> AppError {
 
 /// Clones the cached credentials for `source_id`. The read guard is dropped before this returns.
 fn cached_credentials(cache: &CredentialsCache, source_id: &str) -> Option<SourceCredentials> {
-    let hit = cache.read().unwrap().get(source_id).map(ZeroizingSourceCredentials::clone_inner);
+    let hit = cache.read().get(source_id).map(ZeroizingSourceCredentials::clone_inner);
     hit
 }
 
 fn store_cached_credentials(cache: &CredentialsCache, source_id: &str, creds: &SourceCredentials) {
     cache
         .write()
-        .unwrap()
         .insert(source_id.to_string(), ZeroizingSourceCredentials::new(creds.clone()));
 }
 
@@ -110,11 +110,11 @@ impl AppState {
     }
 
     pub fn invalidate_credentials(&self, source_id: &str) {
-        self.creds_cache.write().unwrap().remove(source_id);
+        self.creds_cache.write().remove(source_id);
     }
 
     pub fn get_playback_settings_cached(&self) -> PlaybackSettings {
-        self.playback_settings.read().unwrap().clone()
+        self.playback_settings.read().clone()
     }
 }
 
@@ -1233,7 +1233,7 @@ pub async fn fetch_channel_epg_fallback(
     } else {
         format!("{channel_id}:short")
     };
-    if let Some((cached_at, items)) = state.epg_fallback_cache.read().unwrap().get(&cache_key) {
+    if let Some((cached_at, items)) = state.epg_fallback_cache.read().get(&cache_key) {
         if now_ms - *cached_at < EPG_FALLBACK_CACHE_TTL_MS {
             return Ok(items.clone());
         }
@@ -1305,7 +1305,6 @@ pub async fn fetch_channel_epg_fallback(
     state
         .epg_fallback_cache
         .write()
-        .unwrap()
         .insert(cache_key, (now_ms, programs.clone()));
     Ok(programs)
 }
@@ -2753,7 +2752,7 @@ pub async fn apply_remote_edit_batch(
                         if make_source_key(&s.source_type, &s.display_host) == key || s.id == key {
                             db.delete_source(&s.id)?;
                             let _ = vault::delete_source_credentials(&s.id);
-                            creds_cache.write().unwrap().remove(&s.id);
+                            creds_cache.write().remove(&s.id);
                             removed = true;
                             break;
                         }
@@ -2858,7 +2857,7 @@ pub async fn save_playback_settings(
     let cache = Arc::clone(&state.playback_settings);
     run_blocking(move || {
         db.set_setting("playback", &settings)?;
-        *cache.write().unwrap() = settings.clone();
+        *cache.write() = settings.clone();
         player.apply_live_settings(&settings);
         Ok(())
     })
@@ -3055,7 +3054,7 @@ pub async fn import_backup_v2_json(
     })
     .await?;
     if let Some(pb) = report.restored_playback {
-        *state.playback_settings.write().unwrap() = pb.clone();
+        *state.playback_settings.write() = pb.clone();
         let player = Arc::clone(&state.player);
         run_blocking_infallible(move || player.apply_live_settings(&pb)).await?;
     }
@@ -3141,7 +3140,6 @@ fn update_source_epg_url_blocking(
     vault::store_source_credentials(source_id, &new_creds)?;
     creds_cache
         .write()
-        .unwrap()
         .insert(source_id.to_string(), ZeroizingSourceCredentials::new(new_creds));
     db.update_source_epg_flag(source_id, has_epg)?;
     db.get_source_by_id(source_id)?
@@ -3373,7 +3371,7 @@ mod credentials_cache_tests {
         assert_eq!(playlist_url(&first.unwrap()), "http://127.0.0.1/a.m3u");
         assert_eq!(playlist_url(&second.unwrap()), "http://127.0.0.1/a.m3u");
         assert_eq!(loads.load(Ordering::SeqCst), 1, "the loader must not run on a cache hit");
-        assert!(cache.read().unwrap().contains_key("src_a"));
+        assert!(cache.read().contains_key("src_a"));
     }
 
     #[test]
@@ -3391,7 +3389,7 @@ mod credentials_cache_tests {
 
         assert!(matches!(missing, Err(AppError::Security(_))));
         assert!(matches!(failed, Err(AppError::Invalid(_))));
-        assert!(cache.read().unwrap().is_empty());
+        assert!(cache.read().is_empty());
     }
 
     #[test]
