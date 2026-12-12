@@ -45,6 +45,27 @@ const FROZEN_FRAME_WATCHDOG_SEC: u64 = 10;
 const SEEK_GRACE_SEC: u64 = 20;
 const HEALTHY_RESET_SEC: u64 = 60;
 const AUDIO_CHECK_DELAY_SEC: u64 = 4;
+const NO_AUDIO_MESSAGE: &str = "No decodable audio";
+
+#[derive(Debug, PartialEq, Eq)]
+enum SilentAudioAction {
+    /// No alternative to try: leave it (some channels carry no audio).
+    Ignore,
+    SwitchToHls(String),
+    /// Already on the HLS alternative after one switch: report it, do not switch again.
+    ReportNoAudio,
+}
+
+/// What to do when a stream plays video but no audio (P1-11).
+fn silent_audio_action(already_on_hls_fallback: bool, hls_url: Option<&str>, active_url: &str) -> SilentAudioAction {
+    if already_on_hls_fallback {
+        return SilentAudioAction::ReportNoAudio;
+    }
+    match hls_url {
+        Some(h) if !h.trim().is_empty() && h != active_url => SilentAudioAction::SwitchToHls(h.to_string()),
+        _ => SilentAudioAction::Ignore,
+    }
+}
 const TIME_POS_EMIT_THROTTLE_MS: u128 = 500;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -168,6 +189,9 @@ pub struct PlayTarget {
     pub fallback_hls_url: Option<String>,
     pub fallback_ts_url: Option<String>,
     pub default_format: String,
+    /// The channel has no decodable audio on MPEG-TS and plays from its HLS alternative
+    /// (persisted per channel). Set once by the silent-audio check (P1-11).
+    pub hls_audio_fallback: bool,
     pub user_agent: String,
     pub referrer: String,
     pub extra_headers: Vec<(String, String)>,
@@ -192,6 +216,8 @@ struct ActiveStreamState {
     has_played_this_session: bool,
     refused_with_free_slot_count: u32,
     audio_fallback_checked: bool,
+    /// The HLS alternative has no decodable audio either: the notice stays up while playing.
+    no_audio_notice: bool,
     frozen_since: Option<Instant>,
     last_http_status: Option<u16>,
     vo_error_seen: bool,
@@ -213,6 +239,7 @@ impl Default for ActiveStreamState {
             has_played_this_session: false,
             refused_with_free_slot_count: 0,
             audio_fallback_checked: false,
+            no_audio_notice: false,
             frozen_since: None,
             last_http_status: None,
             vo_error_seen: false,
@@ -522,6 +549,10 @@ impl PlayerManager {
     fn set_problem_telemetry(&self, state: &str, kind: &str, message: &str) {
         let mut tel = self.telemetry.lock();
         tel.state = state.into();
+        Self::apply_problem_fields(&mut tel, kind, message);
+    }
+
+    fn apply_problem_fields(tel: &mut PlayerTelemetry, kind: &str, message: &str) {
         if kind.is_empty() {
             tel.problem_kind.clear();
             tel.problem_hint.clear();
@@ -807,6 +838,7 @@ impl PlayerManager {
             st.has_played_this_session = false;
             st.refused_with_free_slot_count = 0;
             st.audio_fallback_checked = false;
+            st.no_audio_notice = false;
             st.frozen_since = None;
             st.last_http_status = None;
             st.vo_error_seen = false;
@@ -964,7 +996,7 @@ impl PlayerManager {
         let hls_url = target.fallback_hls_url.as_deref().unwrap_or(&target.url);
         let resolved_url = resolve_auto_format_url(
             &target.default_format,
-            false,
+            target.hls_audio_fallback,
             retry_count,
             ts_url,
             hls_url,
@@ -1363,13 +1395,15 @@ impl PlayerManager {
 
         // Read state before locking telemetry: state comes first in the lock order, and
         // toggle_pause takes state then telemetry (P1-04).
-        let catchup_base_off = self
-            .state
-            .lock()
-            .target
-            .as_ref()
-            .and_then(|t| t.catchup.as_ref())
-            .map(|cu| (cu.current_base_sec - cu.prog_start_sec).max(0) as f64);
+        let (catchup_base_off, no_audio_notice) = {
+            let st = self.state.lock();
+            let off = st
+                .target
+                .as_ref()
+                .and_then(|t| t.catchup.as_ref())
+                .map(|cu| (cu.current_base_sec - cu.prog_start_sec).max(0) as f64);
+            (off, st.no_audio_notice)
+        };
         {
             let mut tel = self.telemetry.lock();
             tel.state = if paused && state_name == "playing" {
@@ -1378,7 +1412,11 @@ impl PlayerManager {
                 state_name.into()
             };
             if state_name == "playing" {
-                Self::clear_problem_fields(&mut tel);
+                if no_audio_notice {
+                    Self::apply_problem_fields(&mut tel, "unplayable", NO_AUDIO_MESSAGE);
+                } else {
+                    Self::clear_problem_fields(&mut tel);
+                }
             }
             tel.video_codec = v_codec;
             tel.audio_codec = a_codec;
@@ -1492,6 +1530,7 @@ impl PlayerManager {
             let mut trigger_reconnect: Option<&'static str> = None;
             let mut trigger_vo_fallback = false;
             let mut trigger_hls_fallback: Option<(PlayTarget, String)> = None;
+            let mut trigger_no_audio = false;
 
             {
                 let mut st = mgr.state.lock();
@@ -1507,7 +1546,9 @@ impl PlayerManager {
                         st.slot_retry_count = 0;
                     }
 
-                    // 4s silent-audio TS -> HLS fallback
+                    // 4 s silent-audio check (P1-11): switch from MPEG-TS to the HLS
+                    // alternative once per channel; if HLS has no audio either, say so and keep
+                    // the picture playing instead of switching again.
                     if !st.audio_fallback_checked
                         && st.last_progress_at.is_some()
                         && now.duration_since(started).as_secs() >= AUDIO_CHECK_DELAY_SEC
@@ -1515,10 +1556,19 @@ impl PlayerManager {
                         st.audio_fallback_checked = true;
                         if !v_codec.is_empty() && a_codec.is_empty() {
                             if let Some(ref t) = st.target {
-                                if let Some(ref hls_url) = t.fallback_hls_url {
-                                    if st.active_url != *hls_url {
-                                        trigger_hls_fallback = Some((t.clone(), hls_url.clone()));
+                                match silent_audio_action(
+                                    t.hls_audio_fallback,
+                                    t.fallback_hls_url.as_deref(),
+                                    &st.active_url,
+                                ) {
+                                    SilentAudioAction::SwitchToHls(url) => {
+                                        trigger_hls_fallback = Some((t.clone(), url));
                                     }
+                                    SilentAudioAction::ReportNoAudio => {
+                                        st.no_audio_notice = true;
+                                        trigger_no_audio = true;
+                                    }
+                                    SilentAudioAction::Ignore => {}
                                 }
                             }
                         }
@@ -1576,13 +1626,24 @@ impl PlayerManager {
             }
 
             if let Some((mut t, hls_url)) = trigger_hls_fallback {
-                mgr.push_log("No decodable audio on MPEG-TS; switching channel to HLS fallback");
+                mgr.push_log("No decodable audio on MPEG-TS; switching this channel to HLS (once)");
                 if let Some(ref cid) = t.channel_id {
                     let _ = mgr.db.set_channel_hls_fallback(cid, true);
                 }
                 t.url = hls_url;
+                t.hls_audio_fallback = true;
+                t.default_format = "m3u8".into();
                 let _ = mgr.play_primary(t);
                 continue;
+            }
+
+            if trigger_no_audio {
+                mgr.push_log("No decodable audio on the HLS stream either; not switching again");
+                {
+                    let mut tel = mgr.telemetry.lock();
+                    Self::apply_problem_fields(&mut tel, "unplayable", NO_AUDIO_MESSAGE);
+                }
+                mgr.emit_telemetry();
             }
 
             if trigger_vo_fallback {
@@ -2856,6 +2917,21 @@ fn target_offset_ms_round(sec: f64) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn silent_audio_switches_to_hls_once_then_reports() {
+        let ts = "http://h/live/u/p/1.ts";
+        let hls = "http://h/live/u/p/1.m3u8";
+        assert_eq!(silent_audio_action(false, Some(hls), ts), SilentAudioAction::SwitchToHls(hls.into()));
+        // after the switch the target carries the flag, so a silent HLS stream is reported, not re-switched
+        assert_eq!(silent_audio_action(true, Some(hls), hls), SilentAudioAction::ReportNoAudio);
+        // re-tuning a channel with the persisted flag starts on HLS; silent there too -> report
+        assert_eq!(silent_audio_action(true, Some(hls), hls), SilentAudioAction::ReportNoAudio);
+        // no alternative (plain M3U) or already on it without the flag: leave it
+        assert_eq!(silent_audio_action(false, None, ts), SilentAudioAction::Ignore);
+        assert_eq!(silent_audio_action(false, Some(""), ts), SilentAudioAction::Ignore);
+        assert_eq!(silent_audio_action(false, Some(hls), hls), SilentAudioAction::Ignore);
+    }
 
     #[test]
     fn normalize_hwdec_defaults_to_d3d11va_copy() {

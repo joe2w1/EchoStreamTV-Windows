@@ -765,6 +765,14 @@ mod tests {
         assert_eq!(resolve_auto_format_url("m3u8", false, 0, ts, hls), hls);
         assert_eq!(resolve_auto_format_url("m3u8", false, 1, ts, hls), ts);
         assert_eq!(resolve_auto_format_url("ts", true, 0, ts, hls), hls);
+        // P1-11: once a channel falls back to HLS for audio, every format and retry stays on HLS
+        for fmt in ["ts", "m3u8", "auto"] {
+            for retry in [0, 1, 5] {
+                assert_eq!(resolve_auto_format_url(fmt, true, retry, ts, hls), hls, "{fmt} retry {retry}");
+            }
+        }
+        assert_eq!(resolve_auto_format_url("auto", false, 5, ts, hls), ts);
+        assert_eq!(resolve_auto_format_url("ts", true, 1, ts, ""), ts, "no HLS URL: fall back to TS");
         assert_eq!(resolve_auto_format_url("auto", false, 0, ts, ""), ts);
     }
 }
