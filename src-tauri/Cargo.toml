@@ -38,6 +38,12 @@ uuid = { version = "1", features = ["v4"] }
 regex = "1"
 thiserror = "2"
 tracing = "0.1"
+parking_lot = "0.12"
+
+[features]
+# Debug aid (P1-17): parking_lot's deadlock detector plus a thread that logs any lock cycle
+# every 10 s. Adds bookkeeping to every lock, so never enable it in release builds.
+deadlock_detection = ["parking_lot/deadlock_detection"]
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.58", features = [
