@@ -2601,9 +2601,21 @@ pub async fn apply_remote_edit_batch(
     state: State<'_, AppState>,
     ops: Vec<Value>,
 ) -> AppResult<usize> {
-    let parsed = remote_edit::parse_change_list(0, &serde_json::json!({ "base": 0, "ops": &ops }));
+    use remote_edit::ValidOp;
+    // Only operations that parse into a ValidOp are applied (P1-25); the PIN requirement is
+    // decided from the same list, so nothing unvalidated can slip past it.
+    let mut typed = Vec::with_capacity(ops.len());
+    for op in &ops {
+        match remote_edit::parse_op(op) {
+            Ok(v) => typed.push(v),
+            Err(reason) => {
+                let kind = op.get("op").and_then(|v| v.as_str()).unwrap_or("?");
+                state.player.push_log(&format!("Remote edit: rejected a '{kind}' change ({reason})"));
+            }
+        }
+    }
+    let needs_pin = typed.iter().any(ValidOp::needs_pin);
     let db_pin = Arc::clone(&state.db);
-    let needs_pin = parsed.needs_pin;
     run_blocking(move || {
         let display = db_pin.get_display_settings()?;
         if (needs_pin || display.parental_lock_settings) && parental::is_pin_set()? {
@@ -2615,139 +2627,73 @@ pub async fn apply_remote_edit_batch(
     .await?;
 
     let mut applied = 0usize;
-    for op in ops {
-        let kind = op.get("op").and_then(|v| v.as_str()).unwrap_or("");
-        if kind == "addSource" {
-            let st = op.get("type").and_then(|v| v.as_str()).unwrap_or("");
-            let name = op.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
-            if st == "M3U" {
-                let url = op.get("url").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    for op in typed {
+        match op {
+            ValidOp::AddM3uSource { name, url } => {
                 let _ = add_m3u_source_inner(&state, name, url, String::new(), false).await;
                 applied += 1;
-            } else if st == "XTREAM" {
-                let srv = op.get("server").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                let usr = op.get("username").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                let pwd = op.get("password").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                let _ = add_xtream_source_inner(&state, name, srv, usr, pwd, false).await;
-                applied += 1;
+                continue;
             }
-            continue;
+            ValidOp::AddXtreamSource { name, server, username, password } => {
+                let _ = add_xtream_source_inner(&state, name, server, username, password, false).await;
+                applied += 1;
+                continue;
+            }
+            _ => {}
         }
 
         let db = Arc::clone(&state.db);
         let creds_cache = Arc::clone(&state.creds_cache);
-        let op_clone = op.clone();
+        let edit = |channel_ref: String| ChannelEditInput {
+            channel_ref,
+            is_favorite: None,
+            favorite_order: None,
+            is_hidden: None,
+            custom_name: None,
+            group_order: None,
+            is_locked: None,
+        };
         let did_apply = run_blocking(move || {
-            let kind = op_clone.get("op").and_then(|v| v.as_str()).unwrap_or("");
-            match kind {
-                "rename" => {
-                    let ch_ref = op_clone.get("ref").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                    let name = op_clone.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                    db.upsert_channel_edit(&ChannelEditInput {
-                        channel_ref: ch_ref,
-                        is_favorite: None,
-                        favorite_order: None,
-                        is_hidden: None,
-                        custom_name: Some(name),
-                        group_order: None,
-                        is_locked: None,
-                    })?;
+            let matches_key = |s: &SourceSummary, key: &str| {
+                make_source_key(&s.source_type, &s.display_host) == key || s.id == key
+            };
+            match op {
+                ValidOp::Rename { channel_ref, name } => {
+                    db.upsert_channel_edit(&ChannelEditInput { custom_name: Some(name), ..edit(channel_ref) })?;
                     Ok(true)
                 }
-                "favourite" => {
-                    let ch_ref = op_clone.get("ref").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                    let on = op_clone.get("on").and_then(|v| v.as_bool()).unwrap_or(false);
-                    db.upsert_channel_edit(&ChannelEditInput {
-                        channel_ref: ch_ref,
-                        is_favorite: Some(on),
-                        favorite_order: None,
-                        is_hidden: None,
-                        custom_name: None,
-                        group_order: None,
-                        is_locked: None,
-                    })?;
+                ValidOp::Favourite { channel_ref, on } => {
+                    db.upsert_channel_edit(&ChannelEditInput { is_favorite: Some(on), ..edit(channel_ref) })?;
                     Ok(true)
                 }
-                "favouriteOrder" => {
-                    let refs: Vec<String> = op_clone
-                        .get("refs")
-                        .and_then(|v| v.as_array())
-                        .map(|arr| {
-                            arr.iter()
-                                .filter_map(|x| x.as_str().map(String::from))
-                                .collect()
-                        })
-                        .unwrap_or_default();
+                ValidOp::FavouriteOrder { refs } => {
                     db.bulk_update_channel_orders("favorite", &refs)?;
                     Ok(true)
                 }
-                "move" => {
-                    let ch_ref = op_clone.get("ref").and_then(|v| v.as_str()).unwrap_or("");
-                    let to = op_clone.get("to").and_then(|v| v.as_str()).unwrap_or("");
-                    db.move_channel_in_group(ch_ref, to)
-                }
-                "hide" => {
-                    let ch_ref = op_clone.get("ref").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                    let on = op_clone.get("on").and_then(|v| v.as_bool()).unwrap_or(false);
-                    db.upsert_channel_edit(&ChannelEditInput {
-                        channel_ref: ch_ref,
-                        is_favorite: None,
-                        favorite_order: None,
-                        is_hidden: Some(on),
-                        custom_name: None,
-                        group_order: None,
-                        is_locked: None,
-                    })?;
+                ValidOp::Move { channel_ref, to } => db.move_channel_in_group(&channel_ref, &to),
+                ValidOp::Hide { channel_ref, on } => {
+                    db.upsert_channel_edit(&ChannelEditInput { is_hidden: Some(on), ..edit(channel_ref) })?;
                     Ok(true)
                 }
-                "lock" => {
-                    let ch_ref = op_clone.get("ref").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                    let on = op_clone.get("on").and_then(|v| v.as_bool()).unwrap_or(false);
-                    db.upsert_channel_edit(&ChannelEditInput {
-                        channel_ref: ch_ref,
-                        is_favorite: None,
-                        favorite_order: None,
-                        is_hidden: None,
-                        custom_name: None,
-                        group_order: None,
-                        is_locked: Some(on),
-                    })?;
+                ValidOp::Lock { channel_ref, on } => {
+                    db.upsert_channel_edit(&ChannelEditInput { is_locked: Some(on), ..edit(channel_ref) })?;
                     Ok(true)
                 }
-                "nameCleanup" => {
-                    let cp = op_clone.get("countryPrefixes").and_then(|v| v.as_bool()).unwrap_or(false);
-                    let prefixes: Vec<String> = op_clone
-                        .get("prefixes")
-                        .and_then(|v| v.as_array())
-                        .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
-                        .unwrap_or_default();
-                    db.set_setting(
-                        "name_cleanup",
-                        &NameCleanupConfig {
-                            country_prefixes: cp,
-                            prefixes,
-                        },
-                    )?;
+                ValidOp::NameCleanup { country_prefixes, prefixes } => {
+                    db.set_setting("name_cleanup", &NameCleanupConfig { country_prefixes, prefixes })?;
                     db.rebuild_channels_fts()?;
                     Ok(true)
                 }
-                "groups" => {
-                    let src_key = op_clone.get("source").and_then(|v| v.as_str()).unwrap_or("");
-                    let shown = op_clone.get("shown").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+                ValidOp::Groups { source, shown } => {
                     for s in db.list_sources()? {
-                        if make_source_key(&s.source_type, &s.display_host) == src_key || s.id == src_key {
+                        if matches_key(&s, &source) {
                             let groups = db.list_groups(Some(&s.id))?;
                             let updates: Vec<(String, bool)> = groups
                                 .into_iter()
                                 .map(|g| {
-                                    let is_shown = shown.iter().any(|sh| {
-                                        let sh_id = sh.get("id").and_then(|v| v.as_str()).unwrap_or("");
-                                        let sh_name = sh.get("name").and_then(|v| v.as_str()).unwrap_or("");
-                                        if !sh_id.is_empty() && !g.raw_id.is_empty() {
-                                            sh_id == g.raw_id
-                                        } else {
-                                            sh_name.eq_ignore_ascii_case(&g.name)
-                                        }
+                                    let is_shown = shown.iter().any(|(sh_id, sh_name)| match sh_id {
+                                        Some(id) if !id.is_empty() && !g.raw_id.is_empty() => *id == g.raw_id,
+                                        _ => sh_name.eq_ignore_ascii_case(&g.name),
                                     });
                                     (g.id, !is_shown)
                                 })
@@ -2757,12 +2703,10 @@ pub async fn apply_remote_edit_batch(
                     }
                     Ok(true)
                 }
-                "sourceOn" => {
-                    let key = op_clone.get("key").and_then(|v| v.as_str()).unwrap_or("");
-                    let on = op_clone.get("on").and_then(|v| v.as_bool()).unwrap_or(true);
+                ValidOp::SourceOn { key, on } => {
                     let mut changed = false;
                     for s in db.list_sources()? {
-                        if make_source_key(&s.source_type, &s.display_host) == key || s.id == key {
+                        if matches_key(&s, &key) {
                             match db.set_source_active(&s.id, on) {
                                 Ok(()) => changed = true,
                                 Err(AppError::Invalid(ref msg)) if msg.contains("last active source") => {}
@@ -2772,15 +2716,14 @@ pub async fn apply_remote_edit_batch(
                     }
                     Ok(changed)
                 }
-                "removeSource" => {
-                    let key = op_clone.get("key").and_then(|v| v.as_str()).unwrap_or("");
+                ValidOp::RemoveSource { key } => {
                     let sources = db.list_sources()?;
                     if sources.len() <= 1 {
                         return Ok(false);
                     }
                     let mut removed = false;
                     for s in sources {
-                        if make_source_key(&s.source_type, &s.display_host) == key || s.id == key {
+                        if matches_key(&s, &key) {
                             db.delete_source(&s.id)?;
                             let _ = vault::delete_source_credentials(&s.id);
                             creds_cache.write().remove(&s.id);
@@ -2790,51 +2733,34 @@ pub async fn apply_remote_edit_batch(
                     }
                     Ok(removed)
                 }
-                "guideAddress" => {
-                    let key = op_clone.get("key").and_then(|v| v.as_str()).unwrap_or("");
-                    let url_raw = op_clone.get("url").and_then(|v| v.as_str()).unwrap_or("");
-                    let clean_url = validate_epg_url(url_raw)?;
+                ValidOp::GuideAddress { key, url } => {
+                    let clean_url = validate_epg_url(&url)?;
                     let mut updated = false;
                     for s in db.list_sources()? {
-                        if make_source_key(&s.source_type, &s.display_host) == key || s.id == key {
+                        if matches_key(&s, &key) {
                             update_source_epg_url_blocking(&db, &creds_cache, &s.id, clean_url.clone())?;
                             updated = true;
                         }
                     }
                     Ok(updated)
                 }
-                "guideTime" => {
-                    let key = op_clone.get("key").and_then(|v| v.as_str()).unwrap_or("");
-                    let mins = op_clone
-                        .get("minutes")
-                        .and_then(|v| v.as_i64())
-                        .unwrap_or(0)
-                        .clamp(-1440, 1440) as i32;
+                ValidOp::GuideTime { key, minutes } => {
                     let mut updated = false;
                     for mut s in db.list_sources()? {
-                        if make_source_key(&s.source_type, &s.display_host) == key || s.id == key {
-                            s.epg_offset_minutes = mins;
+                        if matches_key(&s, &key) {
+                            s.epg_offset_minutes = minutes;
                             db.upsert_source(&s)?;
                             updated = true;
                         }
                     }
                     Ok(updated)
                 }
-                "headers" => {
-                    let key = op_clone.get("key").and_then(|v| v.as_str()).unwrap_or("");
-                    let ua = op_clone
-                        .get("userAgent")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .trim()
-                        .to_string();
-                    let rf_opt = op_clone
-                        .get("referrer")
-                        .and_then(|v| v.as_str())
-                        .map(|s| s.trim().to_string());
+                ValidOp::Headers { key, user_agent, referrer } => {
+                    let ua = user_agent.trim().to_string();
+                    let rf_opt = referrer.map(|s| s.trim().to_string());
                     let mut updated = false;
                     for mut s in db.list_sources()? {
-                        if make_source_key(&s.source_type, &s.display_host) == key || s.id == key {
+                        if matches_key(&s, &key) {
                             s.user_agent = ua.clone();
                             if let Some(ref rf) = rf_opt {
                                 s.referrer = rf.clone();
@@ -2845,7 +2771,7 @@ pub async fn apply_remote_edit_batch(
                     }
                     Ok(updated)
                 }
-                _ => Ok(false),
+                ValidOp::AddM3uSource { .. } | ValidOp::AddXtreamSource { .. } => Ok(false),
             }
         })
         .await?;
