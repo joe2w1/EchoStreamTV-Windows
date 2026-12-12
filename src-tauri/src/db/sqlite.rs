@@ -1612,38 +1612,141 @@ impl Database {
         Ok(())
     }
 
-    pub fn begin_epg_replace(&self, source_id: &str) -> AppResult<()> {
-        let mut conn = self.writer.lock();
-        let tx = conn.transaction()?;
-        tx.execute("DELETE FROM epg_fts WHERE source_id = ?1", params![source_id])?;
-        tx.execute(
-            "DELETE FROM epg_programs WHERE source_id = ?1",
-            params![source_id],
+    /// Starts staging a new guide for `source_id` in a TEMP table on the writer connection. The
+    /// live guide is untouched until `commit_epg_stage`, so a failed download keeps it (P1-01).
+    pub fn begin_epg_stage(&self, source_id: &str) -> AppResult<()> {
+        let conn = self.writer.lock();
+        conn.execute_batch(
+            "CREATE TEMP TABLE IF NOT EXISTS epg_programs_stage (
+                id, source_id, channel_tvg_id, title, description,
+                start_utc_ms, stop_utc_ms, category, episode, poster_url)",
         )?;
-        tx.commit()?;
+        conn.execute("DELETE FROM temp.epg_programs_stage WHERE source_id = ?1", params![source_id])?;
         Ok(())
     }
 
-    pub fn insert_epg_batch(&self, programs: &[EpgProgram]) -> AppResult<()> {
+    pub fn stage_epg_batch(&self, programs: &[EpgProgram]) -> AppResult<()> {
         if programs.is_empty() {
             return Ok(());
         }
         let mut conn = self.writer.lock();
         let tx = conn.transaction()?;
-        insert_epg_programs_tx(&tx, programs)?;
+        {
+            let mut stmt = tx.prepare_cached(
+                "INSERT INTO temp.epg_programs_stage
+                 (id, source_id, channel_tvg_id, title, description, start_utc_ms, stop_utc_ms, category, episode, poster_url)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            )?;
+            for p in programs {
+                stmt.execute(params![
+                    p.id, p.source_id, p.channel_tvg_id, p.title, p.description,
+                    p.start_utc_ms, p.stop_utc_ms, p.category, p.episode, p.poster_url,
+                ])?;
+            }
+        }
         tx.commit()?;
         Ok(())
     }
 
-    pub fn begin_xtream_vod_replace(
+    /// Replaces the live guide of `source_id` with the staged one in one transaction.
+    pub fn commit_epg_stage(&self, source_id: &str) -> AppResult<usize> {
+        let mut conn = self.writer.lock();
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM epg_fts WHERE source_id = ?1", params![source_id])?;
+        tx.execute("DELETE FROM epg_programs WHERE source_id = ?1", params![source_id])?;
+        let n = tx.execute(
+            "INSERT OR REPLACE INTO epg_programs
+             (id, source_id, channel_tvg_id, title, description, start_utc_ms, stop_utc_ms, category, episode, poster_url)
+             SELECT id, source_id, channel_tvg_id, title, description, start_utc_ms, stop_utc_ms, category, episode, poster_url
+             FROM temp.epg_programs_stage WHERE source_id = ?1",
+            params![source_id],
+        )?;
+        tx.execute(
+            "INSERT INTO epg_fts (program_id, source_id, channel_tvg_id, title, description)
+             SELECT id, source_id, channel_tvg_id, title, description FROM epg_programs WHERE source_id = ?1",
+            params![source_id],
+        )?;
+        tx.execute("DELETE FROM temp.epg_programs_stage WHERE source_id = ?1", params![source_id])?;
+        tx.commit()?;
+        Ok(n)
+    }
+
+    pub fn discard_epg_stage(&self, source_id: &str) -> AppResult<()> {
+        let conn = self.writer.lock();
+        conn.execute_batch(
+            "CREATE TEMP TABLE IF NOT EXISTS epg_programs_stage (
+                id, source_id, channel_tvg_id, title, description,
+                start_utc_ms, stop_utc_ms, category, episode, poster_url)",
+        )?;
+        conn.execute("DELETE FROM temp.epg_programs_stage WHERE source_id = ?1", params![source_id])?;
+        Ok(())
+    }
+
+    /// Starts staging Xtream VOD titles in a TEMP table on the writer connection. The live
+    /// tables are untouched until `commit_xtream_vod_stage` (P1-01).
+    pub fn begin_xtream_vod_stage(&self, source_id: &str, is_series: bool) -> AppResult<()> {
+        let conn = self.writer.lock();
+        conn.execute_batch(XTREAM_VOD_STAGE_DDL)?;
+        conn.execute(
+            "DELETE FROM temp.xtream_vod_titles_stage WHERE source_id = ?1 AND is_series = ?2",
+            params![source_id, is_series as i32],
+        )?;
+        Ok(())
+    }
+
+    pub fn stage_xtream_vod_title_batch(
+        &self,
+        source_id: &str,
+        is_series: bool,
+        titles: &[VodTitle],
+        start_order: usize,
+    ) -> AppResult<()> {
+        if titles.is_empty() {
+            return Ok(());
+        }
+        let is_series_i = is_series as i32;
+        let mut conn = self.writer.lock();
+        let tx = conn.transaction()?;
+        {
+            let mut stmt = tx.prepare_cached(
+                "INSERT INTO temp.xtream_vod_titles_stage
+                 (source_id, is_series, category_id, id, name, poster, rating, year, ext, plot, added, order_index)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            )?;
+            for (idx, t) in titles.iter().enumerate() {
+                stmt.execute(params![
+                    source_id,
+                    is_series_i,
+                    t.category_id,
+                    t.id,
+                    t.name,
+                    t.poster,
+                    t.rating,
+                    t.year,
+                    t.ext,
+                    t.plot,
+                    t.added,
+                    (start_order + idx) as i32,
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Replaces the live categories, titles and search rows of one source and kind with the
+    /// staged titles, in one transaction, and records the sync time.
+    pub fn commit_xtream_vod_stage(
         &self,
         source_id: &str,
         is_series: bool,
         categories: &[VodCategory],
+        synced_at_ms: i64,
     ) -> AppResult<()> {
         let is_series_i = is_series as i32;
         let kind = if is_series { "series" } else { "movie" };
         let mut conn = self.writer.lock();
+        conn.execute_batch(XTREAM_VOD_STAGE_DDL)?;
         let tx = conn.transaction()?;
         tx.execute(
             "DELETE FROM vod_fts WHERE source_id = ?1 AND origin = 'xtream' AND kind = ?2",
@@ -1666,89 +1769,42 @@ impl Database {
                 stmt.execute(params![source_id, is_series_i, cat.id, cat.name, idx as i32])?;
             }
         }
-        tx.commit()?;
-        Ok(())
-    }
-
-    pub fn insert_xtream_vod_title_batch(
-        &self,
-        source_id: &str,
-        is_series: bool,
-        titles: &[VodTitle],
-        start_order: usize,
-    ) -> AppResult<()> {
-        if titles.is_empty() {
-            return Ok(());
-        }
-        let is_series_i = is_series as i32;
-        let kind = if is_series { "series" } else { "movie" };
-        let mut conn = self.writer.lock();
-        let tx = conn.transaction()?;
-        let mut cat_names: HashMap<String, String> = HashMap::new();
-        {
-            let mut cstmt = tx.prepare_cached(
-                "SELECT id, name FROM xtream_vod_categories WHERE source_id = ?1 AND is_series = ?2",
-            )?;
-            let rows = cstmt.query_map(params![source_id, is_series_i], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-            })?;
-            for r in rows {
-                let (cid, cname) = r?;
-                cat_names.insert(cid, cname);
-            }
-        }
-        {
-            let mut stmt = tx.prepare_cached(
-                "INSERT OR REPLACE INTO xtream_vod_titles
-                 (source_id, is_series, category_id, id, name, poster, rating, year, ext, plot, added, order_index)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
-            )?;
-            let mut fts_stmt = tx.prepare_cached(
-                "INSERT INTO vod_fts (item_id, source_id, kind, category_id, origin, title, category_name)
-                 VALUES (?1, ?2, ?3, ?4, 'xtream', ?5, ?6)",
-            )?;
-            for (idx, t) in titles.iter().enumerate() {
-                stmt.execute(params![
-                    source_id,
-                    is_series_i,
-                    t.category_id,
-                    t.id,
-                    t.name,
-                    t.poster,
-                    t.rating,
-                    t.year,
-                    t.ext,
-                    t.plot,
-                    t.added,
-                    (start_order + idx) as i32,
-                ])?;
-                let cat_name = cat_names.get(&t.category_id).map(String::as_str).unwrap_or("");
-                fts_stmt.execute(params![
-                    t.id,
-                    source_id,
-                    kind,
-                    t.category_id,
-                    t.name,
-                    cat_name,
-                ])?;
-            }
-        }
-        tx.commit()?;
-        Ok(())
-    }
-
-    pub fn finish_xtream_vod_replace(
-        &self,
-        source_id: &str,
-        is_series: bool,
-        synced_at_ms: i64,
-    ) -> AppResult<()> {
-        let conn = self.writer.lock();
-        conn.execute(
+        tx.execute(
+            "INSERT OR REPLACE INTO xtream_vod_titles
+             (source_id, is_series, category_id, id, name, poster, rating, year, ext, plot, added, order_index)
+             SELECT source_id, is_series, category_id, id, name, poster, rating, year, ext, plot, added, order_index
+             FROM temp.xtream_vod_titles_stage WHERE source_id = ?1 AND is_series = ?2",
+            params![source_id, is_series_i],
+        )?;
+        tx.execute(
+            "INSERT INTO vod_fts (item_id, source_id, kind, category_id, origin, title, category_name)
+             SELECT t.id, t.source_id, ?3, t.category_id, 'xtream', t.name, COALESCE(c.name, '')
+             FROM xtream_vod_titles t
+             LEFT JOIN xtream_vod_categories c
+               ON c.source_id = t.source_id AND c.is_series = t.is_series AND c.id = t.category_id
+             WHERE t.source_id = ?1 AND t.is_series = ?2",
+            params![source_id, is_series_i, kind],
+        )?;
+        tx.execute(
             "INSERT INTO vod_cache_meta (source_id, is_series, synced_at_ms)
              VALUES (?1, ?2, ?3)
              ON CONFLICT(source_id, is_series) DO UPDATE SET synced_at_ms = excluded.synced_at_ms",
-            params![source_id, is_series as i32, synced_at_ms],
+            params![source_id, is_series_i, synced_at_ms],
+        )?;
+        tx.execute(
+            "DELETE FROM temp.xtream_vod_titles_stage WHERE source_id = ?1 AND is_series = ?2",
+            params![source_id, is_series_i],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn discard_xtream_vod_stage(&self, source_id: &str, is_series: bool) -> AppResult<()> {
+        let conn = self.writer.lock();
+        conn.execute_batch(XTREAM_VOD_STAGE_DDL)?;
+        conn.execute(
+            "DELETE FROM temp.xtream_vod_titles_stage WHERE source_id = ?1 AND is_series = ?2",
+            params![source_id, is_series as i32],
         )?;
         Ok(())
     }
@@ -4475,6 +4531,21 @@ fn insert_m3u_vod_items_tx(
     Ok(())
 }
 
+impl Database {
+    /// Stages and commits one source's Xtream VOD titles in one go (tests).
+    #[cfg(test)]
+    fn replace_xtream_vod_for_test(&self, source_id: &str, is_series: bool, cats: &[VodCategory], titles: &[VodTitle]) {
+        self.begin_xtream_vod_stage(source_id, is_series).unwrap();
+        self.stage_xtream_vod_title_batch(source_id, is_series, titles, 0).unwrap();
+        self.commit_xtream_vod_stage(source_id, is_series, cats, 0).unwrap();
+    }
+}
+
+/// Staging table for Xtream VOD titles (TEMP: private to the writer connection) (P1-01).
+const XTREAM_VOD_STAGE_DDL: &str = "CREATE TEMP TABLE IF NOT EXISTS xtream_vod_titles_stage (
+    source_id, is_series, category_id, id, name, poster,
+    rating, year, ext, plot, added, order_index)";
+
 fn insert_epg_programs_tx(tx: &rusqlite::Transaction<'_>, programs: &[EpgProgram]) -> AppResult<()> {
     let mut stmt = tx.prepare_cached(
         r#"
@@ -4514,6 +4585,56 @@ fn insert_epg_programs_tx(tx: &rusqlite::Transaction<'_>, programs: &[EpgProgram
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn count(db: &Database, sql: &str) -> i64 {
+        db.writer.lock().query_row(sql, [], |r| r.get(0)).unwrap()
+    }
+
+    fn vod_title(id: &str) -> VodTitle {
+        VodTitle { id: id.into(), name: format!("Movie {id}"), category_id: "c1".into(), ..Default::default() }
+    }
+
+    fn program(id: &str) -> EpgProgram {
+        EpgProgram {
+            id: id.into(), source_id: "s1".into(), channel_tvg_id: "ch".into(), title: format!("P {id}"),
+            description: String::new(), start_utc_ms: 0, stop_utc_ms: 1, category: String::new(),
+            episode: String::new(), poster_url: String::new(),
+        }
+    }
+
+    #[test]
+    fn staged_vod_and_epg_replace_live_rows_only_on_commit() {
+        let db = Database::open_in_memory().unwrap();
+        db.upsert_source(&make_test_source("s1")).unwrap();
+        let cats = vec![VodCategory { id: "c1".into(), name: "Cat".into() }];
+        // first sync: 3 titles, 2 programmes
+        db.begin_xtream_vod_stage("s1", false).unwrap();
+        db.stage_xtream_vod_title_batch("s1", false, &[vod_title("1"), vod_title("2"), vod_title("3")], 0).unwrap();
+        db.commit_xtream_vod_stage("s1", false, &cats, 1).unwrap();
+        db.begin_epg_stage("s1").unwrap();
+        db.stage_epg_batch(&[program("a"), program("b")]).unwrap();
+        assert_eq!(db.commit_epg_stage("s1").unwrap(), 2);
+        let titles = "SELECT COUNT(*) FROM xtream_vod_titles";
+        let fts = "SELECT COUNT(*) FROM vod_fts WHERE category_name = 'Cat'";
+        let progs = "SELECT COUNT(*) FROM epg_programs";
+        assert_eq!((count(&db, titles), count(&db, fts), count(&db, progs)), (3, 3, 2));
+
+        // a sync that fails part-way stages rows, then discards them: live rows unchanged
+        db.begin_xtream_vod_stage("s1", false).unwrap();
+        db.stage_xtream_vod_title_batch("s1", false, &[vod_title("9")], 0).unwrap();
+        db.discard_xtream_vod_stage("s1", false).unwrap();
+        db.begin_epg_stage("s1").unwrap();
+        db.stage_epg_batch(&[program("z")]).unwrap();
+        db.discard_epg_stage("s1").unwrap();
+        assert_eq!((count(&db, titles), count(&db, fts), count(&db, progs)), (3, 3, 2));
+
+        // a clean sync replaces them
+        db.begin_xtream_vod_stage("s1", false).unwrap();
+        db.stage_xtream_vod_title_batch("s1", false, &[vod_title("7")], 0).unwrap();
+        db.commit_xtream_vod_stage("s1", false, &cats, 2).unwrap();
+        assert_eq!((count(&db, titles), count(&db, fts)), (1, 1));
+        assert_eq!(count(&db, "SELECT COUNT(*) FROM temp.xtream_vod_titles_stage"), 0);
+    }
 
     #[test]
     fn sqlite_stores_zero_plaintext_credentials() {
@@ -5021,50 +5142,26 @@ mod tests {
         .unwrap();
 
         // VOD Movies & Series
-        db.begin_xtream_vod_replace(
-            "s1",
-            false,
-            &[VodCategory {
+        db.replace_xtream_vod_for_test("s1", false, &[VodCategory {
                 id: "c1".into(),
                 name: "EN | Sports Docs".into(),
-            }],
-        )
-        .unwrap();
-        db.insert_xtream_vod_title_batch(
-            "s1",
-            false,
-            &[VodTitle {
+            }], &[VodTitle {
                 id: "m1".into(),
                 name: "Sports Legend".into(),
                 category_id: "c1".into(),
                 year: "2024".into(),
                 ..Default::default()
-            }],
-            0,
-        )
-        .unwrap();
-        db.begin_xtream_vod_replace(
-            "s1",
-            true,
-            &[VodCategory {
+            }]);
+        db.replace_xtream_vod_for_test("s1", true, &[VodCategory {
                 id: "c2".into(),
                 name: "EN | Series".into(),
-            }],
-        )
-        .unwrap();
-        db.insert_xtream_vod_title_batch(
-            "s1",
-            true,
-            &[VodTitle {
+            }], &[VodTitle {
                 id: "sr1".into(),
                 name: "Sports Tonight".into(),
                 category_id: "c2".into(),
                 year: "2025".into(),
                 ..Default::default()
-            }],
-            0,
-        )
-        .unwrap();
+            }]);
 
         // EPG programs: raw times shifted by +60 min (3_600_000 ms)
         let now_ms = 1_700_000_000_000_i64;
@@ -5641,49 +5738,25 @@ mod tests {
         })
         .unwrap();
 
-        db.begin_xtream_vod_replace(
-            "s1",
-            false,
-            &[VodCategory {
+        db.replace_xtream_vod_for_test("s1", false, &[VodCategory {
                 id: "c1".into(),
                 name: "Action".into(),
-            }],
-        )
-        .unwrap();
-        db.insert_xtream_vod_title_batch(
-            "s1",
-            false,
-            &[VodTitle {
+            }], &[VodTitle {
                 id: "m1".into(),
                 name: "Movie 1".into(),
                 category_id: "c1".into(),
                 ..Default::default()
-            }],
-            0,
-        )
-        .unwrap();
-        db.begin_xtream_vod_replace(
-            "s1",
-            true,
-            &[VodCategory {
+            }]);
+        db.replace_xtream_vod_for_test("s1", true, &[VodCategory {
                 id: "c2".into(),
                 name: "Drama".into(),
-            }],
-        )
-        .unwrap();
-        db.insert_xtream_vod_title_batch(
-            "s1",
-            true,
-            &[VodTitle {
+            }], &[VodTitle {
                 id: "ser1".into(),
                 name: "Series 1".into(),
                 category_id: "c2".into(),
                 is_series: true,
                 ..Default::default()
-            }],
-            0,
-        )
-        .unwrap();
+            }]);
 
         db.replace_m3u_vod_items(
             "s1",

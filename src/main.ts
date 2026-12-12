@@ -239,6 +239,8 @@ async function boot(): Promise<void> {
   await api.onTelemetry((tel) => {
     store.set({ telemetry: tel });
   });
+  // A background guide or VOD sync that failed kept the previous data (P1-01).
+  await api.onSyncProblem((message) => showToast(message, "error"));
 
   const maybeWarnAccountExpiry = () => {
     const expiring = earliestExpiringSource(store.get().sources);

@@ -262,6 +262,8 @@ export const api = {
 
   onTelemetry: (cb: (t: PlayerTelemetry) => void): Promise<UnlistenFn> =>
     listen<PlayerTelemetry>("player-telemetry", (ev) => cb(ev.payload)),
+  onSyncProblem: (cb: (message: string) => void): Promise<UnlistenFn> =>
+    listen<string>("sync-problem", (ev) => cb(ev.payload)),
   onMultiviewStatus: (cb: (slots: MultiViewSlotStatusInfo[]) => void): Promise<UnlistenFn> =>
     listen<MultiViewSlotStatusInfo[]>("multiview-status", (ev) => cb(ev.payload)),
 
