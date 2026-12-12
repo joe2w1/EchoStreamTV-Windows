@@ -40,6 +40,10 @@ thiserror = "2"
 tracing = "0.1"
 parking_lot = "0.12"
 
+[dev-dependencies]
+# Fuzz tests over random Unicode input (P1-18).
+proptest = "1"
+
 [features]
 # Debug aid (P1-17): parking_lot's deadlock detector plus a thread that logs any lock cycle
 # every 10 s. Adds bookkeeping to every lock, so never enable it in release builds.

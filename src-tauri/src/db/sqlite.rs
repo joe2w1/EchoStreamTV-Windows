@@ -4302,15 +4302,15 @@ fn map_watch_progress_row(r: &rusqlite::Row) -> rusqlite::Result<VodResumeEntry>
     })
 }
 
+/// The year at the start of a VOD year field ("2023", "2023-05-01"): the first four characters,
+/// never a byte slice, so "２０２３" or an emoji cannot split a character (P1-18).
+fn parse_year_prefix(y: &str) -> Option<i32> {
+    let head: String = y.trim().chars().take(4).collect();
+    head.parse::<i32>().ok().filter(|&v| v > 1800)
+}
+
 fn sort_vod_titles(items: &mut [(i32, VodTitle)], sort_by: &str) {
-    fn parse_year(y: &str) -> Option<i32> {
-        let trimmed = y.trim();
-        if trimmed.len() >= 4 {
-            trimmed[..4].parse::<i32>().ok().filter(|&v| v > 1800)
-        } else {
-            trimmed.parse::<i32>().ok().filter(|&v| v > 1800)
-        }
-    }
+    let parse_year = parse_year_prefix;
     fn parse_rating(r: &str) -> Option<f64> {
         r.trim().parse::<f64>().ok().filter(|v| v.is_finite() && *v > 0.0)
     }
@@ -4736,6 +4736,29 @@ fn insert_epg_programs_tx(tx: &rusqlite::Transaction<'_>, programs: &[EpgProgram
         ])?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod utf8_year_tests {
+    use super::parse_year_prefix;
+
+    #[test]
+    fn year_prefix_never_splits_a_character() {
+        assert_eq!(parse_year_prefix("2023"), Some(2023));
+        assert_eq!(parse_year_prefix(" 2023-05-01 "), Some(2023));
+        assert_eq!(parse_year_prefix("２０２３"), None, "full-width digits: no panic, no year");
+        assert_eq!(parse_year_prefix("20🎬23"), None);
+        assert_eq!(parse_year_prefix("199"), None);
+        assert_eq!(parse_year_prefix(""), None);
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(10_000))]
+        #[test]
+        fn year_prefix_never_panics(y in "\\PC{0,12}") {
+            let _ = parse_year_prefix(&y);
+        }
+    }
 }
 
 #[cfg(test)]
