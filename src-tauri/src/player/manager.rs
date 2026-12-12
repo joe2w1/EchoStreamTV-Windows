@@ -328,6 +328,18 @@ fn reconfig_counts_as_progress(state: &str) -> bool {
     matches!(state, "playing" | "paused")
 }
 
+/// Owns the primary player, the Multi-View tiles and their watchdog.
+///
+/// Lock order (P1-04). When a thread needs more than one of these locks at once it takes them in
+/// this order, and never takes an earlier one while holding a later one:
+///
+/// `state` → `telemetry` → `primary_mpv` → `multiview_mpvs` / `multiview_slots` → `event_thread`
+///
+/// The `timeshift_*`, `last_*`, `next_tile_start_at` and `active_audio_tile` locks are leaves:
+/// read or write them in a statement of their own and take no other lock while holding one.
+/// Prefer snapshotting what you need into locals and dropping the guard before taking the next
+/// lock. Remember that in Rust 2021 a guard created in an `if let`/`while let`/`match` condition
+/// lives until the end of the whole statement, body included.
 pub struct PlayerManager {
     app: AppHandle,
     db: Arc<Database>,
@@ -861,6 +873,8 @@ impl PlayerManager {
         self.host_pool.set_primary_visible(true);
         self.host_pool.sync_primary_now();
 
+        // Read before taking primary_mpv: telemetry comes first in the lock order (P1-04).
+        let muted = self.telemetry.lock().muted;
         let (mpv, spawned_new) = {
             let mut guard = self.primary_mpv.lock();
             if self.start_is_stale(gen) {
@@ -869,7 +883,6 @@ impl PlayerManager {
             if let Some(ref existing) = *guard {
                 (Arc::clone(existing), false)
             } else {
-                let muted = self.telemetry.lock().muted;
                 let created = self.create_configured_mpv(hwnd, settings, muted, true, false)?;
                 *guard = Some(Arc::clone(&created));
                 (created, true)
@@ -1336,6 +1349,15 @@ impl PlayerManager {
 
         let tracks = Self::read_tracks(mpv);
 
+        // Read state before locking telemetry: state comes first in the lock order, and
+        // toggle_pause takes state then telemetry (P1-04).
+        let catchup_base_off = self
+            .state
+            .lock()
+            .target
+            .as_ref()
+            .and_then(|t| t.catchup.as_ref())
+            .map(|cu| (cu.current_base_sec - cu.prog_start_sec).max(0) as f64);
         {
             let mut tel = self.telemetry.lock();
             tel.state = if paused && state_name == "playing" {
@@ -1360,14 +1382,7 @@ impl PlayerManager {
                 other => other.into(),
             };
             tel.time_pos = time_pos;
-            if let Some(base_off) = self
-                .state
-                .lock()
-                .target
-                .as_ref()
-                .and_then(|t| t.catchup.as_ref())
-                .map(|cu| (cu.current_base_sec - cu.prog_start_sec).max(0) as f64)
-            {
+            if let Some(base_off) = catchup_base_off {
                 tel.catchup_offset_sec = base_off + time_pos.max(0.0);
             }
             tel.duration = duration;
@@ -1450,7 +1465,10 @@ impl PlayerManager {
                 continue;
             }
 
-            if let Some(buf) = mgr.timeshift_buffer.lock().as_ref().map(Arc::clone) {
+            // Own statement: the timeshift_buffer guard must not live on while telemetry is
+            // locked below (leaf lock, P1-04).
+            let timeshift_buf = mgr.timeshift_buffer.lock().as_ref().map(Arc::clone);
+            if let Some(buf) = timeshift_buf {
                 let dur_sec = (buf.duration_ms() as f64) / 1000.0;
                 let mut tel = mgr.telemetry.lock();
                 if tel.timeshift_active {
