@@ -25,6 +25,9 @@ pub struct ParsedM3uChannel {
     pub stream_id: String,
     pub user_agent: String,
     pub referrer: String,
+    /// Extra request headers (Origin, Cookie, …) from pipe options, `#EXTVLCOPT:http-origin` and
+    /// `#EXTHTTP`, as a pipe suffix: stored with the encrypted URL and re-read at play (P1-32).
+    pub header_suffix: String,
     pub catchup_type: String,
     pub catchup_days: i32,
     pub catchup_source: String,
@@ -50,6 +53,8 @@ pub struct ParsedM3uVodItem {
     pub ext: String,
     pub user_agent: String,
     pub referrer: String,
+    /// See `ParsedM3uChannel::header_suffix` (P1-32).
+    pub header_suffix: String,
 }
 
 #[derive(Debug, Clone)]
@@ -103,6 +108,90 @@ fn canonical_header_name(key: &str) -> String {
 }
 
 /// Strips Kodi/IPTV `|Key=Value&Key2=Value2` header suffix from a stream URL.
+/// Headers a playlist may not set: the HTTP stack owns them, and a playlist value would break
+/// or smuggle the request (P1-32).
+const BLOCKED_HEADERS: &[&str] = &[
+    "host", "content-length", "transfer-encoding", "connection", "upgrade", "te", "trailer",
+    "expect", "keep-alive", "proxy-authorization", "proxy-connection",
+];
+
+pub fn header_allowed(name: &str, value: &str) -> bool {
+    !name.is_empty()
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        && !value.is_empty()
+        && !value.chars().any(|c| c.is_control())
+        && !BLOCKED_HEADERS.contains(&name.to_ascii_lowercase().as_str())
+}
+
+fn encode_pipe_value(v: &str) -> String {
+    let mut out = String::with_capacity(v.len());
+    for b in v.bytes() {
+        if b.is_ascii_alphanumeric() || b"-._~:/;,()*!@+".contains(&b) {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// Pipe suffix (`Name=value&…`, values percent-encoded) for headers that pass `header_allowed`;
+/// `parse_pipe_headers` reads it back.
+pub fn header_suffix(headers: &[(String, String)]) -> String {
+    headers
+        .iter()
+        .filter(|(k, v)| header_allowed(k, v))
+        .map(|(k, v)| format!("{k}={}", encode_pipe_value(v)))
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
+pub fn with_header_suffix(url: &str, suffix: &str) -> String {
+    if suffix.is_empty() {
+        url.to_string()
+    } else {
+        format!("{url}|{suffix}")
+    }
+}
+
+/// Same scheme, host and port. Playlist headers (a Cookie, say) go only to the origin of the
+/// stream they were written for, never to a URL derived from it on another host (P1-32).
+pub fn same_origin(a: &str, b: &str) -> bool {
+    match (url::Url::parse(a), url::Url::parse(b)) {
+        (Ok(a), Ok(b)) => {
+            a.scheme() == b.scheme()
+                && a.host_str().map(str::to_ascii_lowercase) == b.host_str().map(str::to_ascii_lowercase)
+                && a.port_or_known_default() == b.port_or_known_default()
+        }
+        _ => false,
+    }
+}
+
+/// Headers of the stream at `origin_url`, for a request to `target_url`: kept only on the same
+/// origin, with the target's own headers winning.
+pub fn pinned_headers(
+    origin_url: &str,
+    origin_headers: Vec<(String, String)>,
+    target_url: &str,
+    target_headers: Vec<(String, String)>,
+) -> Vec<(String, String)> {
+    if same_origin(origin_url, target_url) {
+        merge_extra_headers(origin_headers, target_headers)
+    } else {
+        target_headers
+    }
+}
+
+/// Later entries win per header name (case-insensitive).
+fn merge_extra_headers(base: Vec<(String, String)>, over: Vec<(String, String)>) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    for (k, v) in base.into_iter().chain(over) {
+        out.retain(|(ok, _)| !ok.eq_ignore_ascii_case(&k));
+        out.push((k, v));
+    }
+    out
+}
+
 pub fn parse_pipe_headers(raw_url: &str) -> ParsedStreamUrl {
     let trimmed = raw_url.trim();
     let Some((base, suffix)) = trimmed.split_once('|') else {
@@ -130,10 +219,18 @@ pub fn parse_pipe_headers(raw_url: &str) -> ParsedStreamUrl {
         if key.is_empty() || val.is_empty() {
             continue;
         }
+        if val.chars().any(|c| c.is_control()) {
+            continue; // a decoded CR/LF would smuggle extra header lines
+        }
         match key.to_ascii_lowercase().as_str() {
             "user-agent" | "http-user-agent" => out.user_agent = val,
             "referer" | "referrer" | "http-referrer" | "http-referer" => out.referrer = val,
-            _ => out.extra_headers.push((canonical_header_name(key), val)),
+            _ => {
+                let name = canonical_header_name(key);
+                if header_allowed(&name, &val) {
+                    out.extra_headers.push((name, val));
+                }
+            }
         }
     }
 
@@ -519,6 +616,7 @@ pub fn parse_m3u_reader<R: Read>(reader: R) -> AppResult<ParsedM3u> {
         channel_number: i32,
         user_agent: String,
         referrer: String,
+        extra_headers: Vec<(String, String)>,
         raw_catchup_type: String,
         raw_catchup_days: String,
         raw_catchup_source: String,
@@ -639,6 +737,7 @@ pub fn parse_m3u_reader<R: Read>(reader: R) -> AppResult<ParsedM3u> {
                 channel_number: chno,
                 user_agent: String::new(),
                 referrer: String::new(),
+                extra_headers: Vec::new(),
                 raw_catchup_type,
                 raw_catchup_days,
                 raw_catchup_source,
@@ -669,10 +768,40 @@ pub fn parse_m3u_reader<R: Read>(reader: R) -> AppResult<ParsedM3u> {
                         .or_else(|| strip_prefix_ignore_ascii_case(opt_trimmed, "http-referer="))
                 {
                     p.referrer = rf.trim().to_string();
-                } else if let Some(_orig) =
+                } else if let Some(orig) =
                     strip_prefix_ignore_ascii_case(opt_trimmed, "http-origin=")
                 {
-                    // Recognized #EXTVLCOPT:http-origin= directive (kept for parser parity)
+                    let v = orig.trim().to_string();
+                    if header_allowed("Origin", &v) {
+                        p.extra_headers = merge_extra_headers(std::mem::take(&mut p.extra_headers), vec![("Origin".into(), v)]);
+                    }
+                }
+            }
+            continue;
+        }
+
+        // `#EXTHTTP:{"cookie":"…","user-agent":"…"}` (TiviMate/OTT players).
+        if let Some(json) = strip_prefix_ignore_ascii_case(line, "#EXTHTTP:") {
+            if let Some(ref mut p) = pending {
+                if let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(json.trim()) {
+                    let mut extra = Vec::new();
+                    for (k, v) in map {
+                        let Some(v) = v.as_str().map(|s| s.trim().to_string()) else { continue };
+                        if v.is_empty() || v.chars().any(|c| c.is_control()) {
+                            continue;
+                        }
+                        match k.to_ascii_lowercase().as_str() {
+                            "user-agent" => p.user_agent = v,
+                            "referer" | "referrer" => p.referrer = v,
+                            _ => {
+                                let name = canonical_header_name(&k);
+                                if header_allowed(&name, &v) {
+                                    extra.push((name, v));
+                                }
+                            }
+                        }
+                    }
+                    p.extra_headers = merge_extra_headers(std::mem::take(&mut p.extra_headers), extra);
                 }
             }
             continue;
@@ -686,6 +815,7 @@ pub fn parse_m3u_reader<R: Read>(reader: R) -> AppResult<ParsedM3u> {
         if let Some(p) = pending.take() {
             let parsed_url = parse_pipe_headers(line);
             let clean_url = parsed_url.url;
+            let suffix = header_suffix(&merge_extra_headers(p.extra_headers, parsed_url.extra_headers));
             let final_ua = if !parsed_url.user_agent.is_empty() {
                 parsed_url.user_agent
             } else {
@@ -733,6 +863,7 @@ pub fn parse_m3u_reader<R: Read>(reader: R) -> AppResult<ParsedM3u> {
                         stream_id,
                         user_agent: final_ua,
                         referrer: final_ref,
+                        header_suffix: suffix,
                         catchup_type,
                         catchup_days,
                         catchup_source,
@@ -769,6 +900,7 @@ pub fn parse_m3u_reader<R: Read>(reader: R) -> AppResult<ParsedM3u> {
                         ext,
                         user_agent: final_ua,
                         referrer: final_ref,
+                        header_suffix: suffix,
                     });
                 }
             }
@@ -807,6 +939,81 @@ pub fn build_group_order(channels: &[ParsedM3uChannel]) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn headers_of(raw: &str) -> Vec<(String, String)> {
+        parse_pipe_headers(raw).extra_headers
+    }
+
+    #[test]
+    fn extra_headers_survive_parsing_and_storage() {
+        let pl = concat!(
+            "#EXTM3U\n",
+            "#EXTINF:-1,Pipe\n",
+            "http://h/a.ts|Origin=https://x&Cookie=session%3Dabc123&User-Agent=UA1\n",
+            "#EXTINF:-1,Vlc\n",
+            "#EXTVLCOPT:http-origin=https://y\n",
+            "http://h/b.ts\n",
+            "#EXTINF:-1,Exthttp\n",
+            "#EXTHTTP:{\"cookie\":\"k=v; t=1\",\"user-agent\":\"UA2\"}\n",
+            "http://h/c.ts|Origin=https://z\n",
+            "#EXTINF:-1,Plain\n",
+            "http://h/d.ts\n",
+        );
+        let parsed = parse_m3u(pl);
+        let by = |n: &str| parsed.channels.iter().find(|c| c.name == n).unwrap().clone();
+
+        let pipe = by("Pipe");
+        assert_eq!(pipe.url, "http://h/a.ts", "the clean URL stays clean");
+        assert_eq!(pipe.user_agent, "UA1");
+        let stored = with_header_suffix(&pipe.url, &pipe.header_suffix);
+        let back = parse_pipe_headers(&stored);
+        assert_eq!(back.url, "http://h/a.ts");
+        assert_eq!(back.extra_headers, vec![("Origin".to_string(), "https://x".to_string()), ("Cookie".to_string(), "session=abc123".to_string())]);
+
+        assert_eq!(headers_of(&with_header_suffix(&by("Vlc").url, &by("Vlc").header_suffix)), vec![("Origin".to_string(), "https://y".to_string())]);
+
+        let ex = by("Exthttp");
+        assert_eq!(ex.user_agent, "UA2");
+        let h = headers_of(&with_header_suffix(&ex.url, &ex.header_suffix));
+        assert!(h.contains(&("Cookie".to_string(), "k=v; t=1".to_string())), "{h:?}");
+        assert!(h.contains(&("Origin".to_string(), "https://z".to_string())), "{h:?}");
+
+        assert_eq!(by("Plain").header_suffix, "", "no suffix without headers");
+    }
+
+    #[test]
+    fn header_values_round_trip_through_the_suffix() {
+        let tricky = vec![("Cookie".to_string(), "a=1&b=2|c=%41; d=\"q\"".to_string())];
+        let back = headers_of(&with_header_suffix("http://h/x.ts", &header_suffix(&tricky)));
+        assert_eq!(back, tricky);
+    }
+
+    #[test]
+    fn headers_stay_on_their_stream_origin() {
+        let h = vec![("Cookie".to_string(), "k=v".to_string())];
+        assert!(same_origin("http://Host:80/live/a.ts", "http://host/timeshift/b.ts"));
+        assert!(!same_origin("http://host/a.ts", "https://host/a.ts"));
+        assert!(!same_origin("http://host:8080/a.ts", "http://host:8081/a.ts"));
+        assert!(!same_origin("http://host/a.ts", "http://host.evil/a.ts"));
+        assert!(!same_origin("", "http://host/a.ts"));
+        assert_eq!(pinned_headers("http://host/a.ts", h.clone(), "http://host/cu.ts", vec![]), h);
+        assert!(pinned_headers("http://host/a.ts", h.clone(), "http://cdn.other/cu.ts", vec![]).is_empty());
+        let own = vec![("Cookie".to_string(), "own=1".to_string())];
+        assert_eq!(pinned_headers("http://host/a.ts", h, "http://host/cu.ts", own.clone()), own, "the target's own header wins");
+    }
+
+    #[test]
+    fn injected_or_hop_by_hop_headers_are_dropped() {
+        // A decoded CR/LF would add header lines.
+        assert!(headers_of("http://h/a.ts|Origin=https://x%0D%0AX-Evil:%201").is_empty());
+        assert_eq!(parse_pipe_headers("http://h/a.ts|User-Agent=UA%0D%0AX-Evil:%201").user_agent, "");
+        for name in ["Host", "Content-Length", "Transfer-Encoding", "Connection", "Proxy-Authorization"] {
+            assert!(headers_of(&format!("http://h/a.ts|{name}=v")).is_empty(), "{name}");
+        }
+        assert!(headers_of("http://h/a.ts|Bad Name=v").is_empty());
+        let pl = "#EXTM3U\n#EXTINF:-1,X\n#EXTHTTP:{\"host\":\"evil\",\"x-a\":\"1\\r\\nX-Evil: 1\"}\nhttp://h/a.ts\n";
+        assert_eq!(parse_m3u(pl).channels[0].header_suffix, "");
+    }
 
     #[test]
     fn m3u_parse_spec_cases() {
