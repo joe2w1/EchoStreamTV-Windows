@@ -13,6 +13,18 @@ use crate::error::{AppError, AppResult};
 use crate::security::vault;
 
 const PIN_VAULT_KEY: &str = "parental_pin";
+
+/// Credential Manager entry of the PIN record. Debug builds can point it elsewhere with
+/// `ECHOSTREAM_DEBUG_PIN_KEY_NAME`, so app tests never set or clear the real PIN.
+fn pin_key_name() -> String {
+    #[cfg(debug_assertions)]
+    if let Ok(name) = std::env::var("ECHOSTREAM_DEBUG_PIN_KEY_NAME") {
+        if !name.is_empty() {
+            return name;
+        }
+    }
+    PIN_VAULT_KEY.to_string()
+}
 pub const PIN_LENGTH: usize = 6;
 pub const MAX_TRIES: u32 = 5;
 pub const LOCKOUT_SECONDS: i64 = 300;
@@ -160,7 +172,7 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 static PIN_RECORD_LOCK: Mutex<()> = Mutex::new(());
 
 fn load_record() -> AppResult<Option<PinRecord>> {
-    match vault::load_secret(PIN_VAULT_KEY)? {
+    match vault::load_secret(&pin_key_name())? {
         Some(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
         None => Ok(None),
     }
@@ -168,7 +180,7 @@ fn load_record() -> AppResult<Option<PinRecord>> {
 
 fn save_record(rec: &PinRecord) -> AppResult<()> {
     let bytes = serde_json::to_vec(rec)?;
-    vault::store_secret(PIN_VAULT_KEY, &bytes)
+    vault::store_secret(&pin_key_name(), &bytes)
 }
 
 pub fn get_status(now_epoch: i64) -> AppResult<ParentalStatus> {
@@ -257,7 +269,7 @@ pub fn clear_pin(current_pin: &str, now_epoch: i64) -> AppResult<()> {
     if !res.ok {
         return Err(AppError::Security("Current PIN is incorrect.".into()));
     }
-    vault::delete_secret(PIN_VAULT_KEY)?;
+    vault::delete_secret(&pin_key_name())?;
     reset_session_unlocks();
     Ok(())
 }
