@@ -1,4 +1,5 @@
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -267,6 +268,14 @@ struct EventLoop {
     stop: Arc<AtomicBool>,
 }
 
+/// Work that rebuilds the primary player. It runs on the restart executor thread, never on the
+/// mpv event loop (which cannot tear itself down) or the watchdog (which must keep ticking) (P1-03).
+enum PlayerCommand {
+    /// Recreate the primary core with the current `vo_fallback_level` and reload the target,
+    /// unless a newer playback generation has started.
+    RestartWithVoLevel { gen: u64 },
+}
+
 /// Telemetry states in which the watchdog runs no startup, stall or frozen-frame checks.
 fn watchdog_skips(state: &str) -> bool {
     matches!(state, "idle" | "slot-wait" | "error" | "reconnecting" | "ended")
@@ -315,6 +324,11 @@ pub struct PlayerManager {
     logs: DiskPlaybackLog,
     last_audio_cfg: Mutex<(String, bool, bool)>,
     shutting_down: Arc<AtomicBool>,
+    /// Sender side of the restart executor's queue (P1-03).
+    commands: mpsc::Sender<PlayerCommand>,
+    /// `gen + 1` of a VO-fallback restart that is queued or running, `0` when none, so several
+    /// reports of the same failure step the fallback level only once.
+    pending_vo_restart: AtomicU64,
 }
 
 impl PlayerManager {
@@ -333,6 +347,7 @@ impl PlayerManager {
             .get_playback_settings()
             .map(|s| (s.audio_device, s.audio_exclusive, s.audio_passthrough))
             .unwrap_or_else(|_| ("auto".into(), false, false));
+        let (commands, command_rx) = mpsc::channel();
         let mgr = Arc::new(Self {
             app,
             db,
@@ -356,6 +371,8 @@ impl PlayerManager {
             logs: DiskPlaybackLog::open(log_path),
             last_audio_cfg: Mutex::new(init_audio_cfg),
             shutting_down: Arc::new(AtomicBool::new(false)),
+            commands,
+            pending_vo_restart: AtomicU64::new(0),
         });
 
         let weak_mgr: Weak<Self> = Arc::downgrade(&mgr);
@@ -366,7 +383,27 @@ impl PlayerManager {
         });
 
         Self::spawn_watchdog(Arc::clone(&mgr));
+        Self::spawn_restart_executor(Arc::downgrade(&mgr), command_rx);
         mgr
+    }
+
+    /// The one thread that rebuilds the primary player (P1-03). Holds only a `Weak`, so it never
+    /// keeps the manager alive, and exits on shutdown.
+    fn spawn_restart_executor(mgr: Weak<Self>, rx: mpsc::Receiver<PlayerCommand>) {
+        let _ = std::thread::Builder::new()
+            .name("player-restart-executor".into())
+            .spawn(move || loop {
+                let next = rx.recv_timeout(Duration::from_millis(250));
+                let Some(m) = mgr.upgrade() else { break };
+                if m.shutting_down.load(Ordering::SeqCst) {
+                    break;
+                }
+                match next {
+                    Ok(PlayerCommand::RestartWithVoLevel { gen }) => m.execute_vo_restart(gen),
+                    Err(RecvTimeoutError::Timeout) => {}
+                    Err(RecvTimeoutError::Disconnected) => break,
+                }
+            });
     }
 
     pub fn set_fullscreen(&self, fullscreen: bool) {
@@ -496,6 +533,13 @@ impl PlayerManager {
 
         let vo_level = self.vo_fallback_level.load(Ordering::SeqCst);
         match vo_level {
+            0 if cfg!(debug_assertions)
+                && std::env::var_os("ECHOSTREAM_DEBUG_BREAK_VO_LEVEL0").is_some() =>
+            {
+                // Test hook (debug builds only): a VO that does not exist, so level 0 fails to
+                // initialize and the fallback path runs as it does on a broken GPU driver.
+                mpv.set_option_string("vo", "echostream-debug-missing-vo")?;
+            }
             0 => {
                 mpv.set_option_string("vo", "gpu-next,gpu")?;
                 let _ = mpv.set_option_string("gpu-api", "d3d11");
@@ -958,6 +1002,15 @@ impl PlayerManager {
                                     let mut st = mgr.state.lock().unwrap();
                                     st.vo_error_seen = true;
                                 }
+                                // Every VO in the list failed: step down now instead of waiting
+                                // for the 10 s frozen-frame check. Safe from the event loop
+                                // because the restart only queues on the executor (P1-03).
+                                if info.level == "fatal"
+                                    && lower.contains("error opening/initializing the selected video_out")
+                                    && mgr.vo_fallback_level.load(Ordering::SeqCst) < 2
+                                {
+                                    mgr.trigger_vo_fallback_restart("Video output failed to initialize");
+                                }
                             }
                         }
                     }
@@ -1321,7 +1374,7 @@ impl PlayerManager {
     }
 
     fn spawn_watchdog(mgr: Arc<Self>) {
-        std::thread::spawn(move || loop {
+        let _ = std::thread::Builder::new().name("player-watchdog".into()).spawn(move || loop {
             std::thread::sleep(Duration::from_secs(1));
             if mgr.shutting_down.load(Ordering::SeqCst) {
                 break;
@@ -1454,12 +1507,35 @@ impl PlayerManager {
         });
     }
 
+    /// Steps the VO fallback level and queues the restart on the executor. Safe to call from any
+    /// thread, including the mpv event loop and the watchdog: it never blocks (P1-03).
     fn trigger_vo_fallback_restart(self: &Arc<Self>, reason: &str) {
+        let gen = self.generation.load(Ordering::SeqCst);
+        let marker = gen + 1;
+        if self.pending_vo_restart.swap(marker, Ordering::SeqCst) == marker {
+            self.push_log(&format!("{reason}; VO fallback restart already pending"));
+            return;
+        }
         let prev_level = self.vo_fallback_level.fetch_add(1, Ordering::SeqCst);
         let next_level = prev_level + 1;
         self.push_log(&format!("{reason}; stepping VO fallback to level {next_level}"));
+        if self.commands.send(PlayerCommand::RestartWithVoLevel { gen }).is_err() {
+            let _ = self.pending_vo_restart.compare_exchange(marker, 0, Ordering::SeqCst, Ordering::SeqCst);
+        }
+    }
 
-        let gen = self.generation.load(Ordering::SeqCst);
+    /// Runs on the restart executor: tears down the primary core (P1-02 pattern, no join) and
+    /// starts the target again, so the new core is created with the new VO level.
+    fn execute_vo_restart(self: &Arc<Self>, gen: u64) {
+        self.restart_primary_with_vo_level(gen);
+        let marker = gen + 1;
+        let _ = self.pending_vo_restart.compare_exchange(marker, 0, Ordering::SeqCst, Ordering::SeqCst);
+    }
+
+    fn restart_primary_with_vo_level(self: &Arc<Self>, gen: u64) {
+        if self.start_is_stale(gen) {
+            return;
+        }
         let target_opt = self.state.lock().unwrap().target.clone();
         let Some(target) = target_opt else {
             return;
