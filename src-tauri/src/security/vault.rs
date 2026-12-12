@@ -268,21 +268,95 @@ fn get_db_aes_key() -> AppResult<&'static [u8; 32]> {
     if let Some(k) = DB_AES_KEY.get() {
         return Ok(k);
     }
-    let key = match load_secret("db_aes_key")? {
+    let key = resolve_db_key(
+        || load_secret(&db_key_name()),
+        |key| store_secret(&db_key_name(), key),
+    )?;
+    let _ = DB_AES_KEY.set(key);
+    Ok(DB_AES_KEY.get().expect("DB_AES_KEY initialized"))
+}
+
+const DB_AES_KEY_NAME: &str = "db_aes_key";
+
+/// Credential Manager entry of the database key. Debug builds can point it elsewhere with
+/// `ECHOSTREAM_DEBUG_DB_KEY_NAME`, so app tests never touch the real key.
+fn db_key_name() -> String {
+    #[cfg(debug_assertions)]
+    if let Ok(name) = std::env::var("ECHOSTREAM_DEBUG_DB_KEY_NAME") {
+        if !name.is_empty() {
+            return name;
+        }
+    }
+    DB_AES_KEY_NAME.to_string()
+}
+const DB_KEY_UNREADABLE: &str = "vault key unreadable";
+
+/// Decides what to do with the stored database key (P1-22). A 32-byte entry is used; a missing
+/// entry means first run, so a key is generated and stored; anything else is an error and the
+/// entry is left alone. Overwriting it would make every secret encrypted with it unreadable for
+/// good, while the entry might still be recoverable.
+fn resolve_db_key(
+    load: impl FnOnce() -> AppResult<Option<Vec<u8>>>,
+    store: impl FnOnce(&[u8; 32]) -> AppResult<()>,
+) -> AppResult<[u8; 32]> {
+    match load()? {
         Some(bytes) if bytes.len() == 32 => {
             let mut arr = [0u8; 32];
             arr.copy_from_slice(&bytes);
-            arr
+            Ok(arr)
         }
-        _ => {
+        None => {
             let mut arr = [0u8; 32];
             rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut arr);
-            store_secret("db_aes_key", &arr)?;
-            arr
+            store(&arr)?;
+            Ok(arr)
         }
+        Some(bytes) => Err(AppError::Security(format!(
+            "{DB_KEY_UNREADABLE}: the stored database key is {} bytes, expected 32",
+            bytes.len()
+        ))),
+    }
+}
+
+/// Whether saved stream addresses can be decrypted. `Err` carries a message for the UI.
+pub fn db_key_status() -> Result<(), String> {
+    get_db_aes_key().map(|_| ()).map_err(|e| e.to_string())
+}
+
+/// Recovery for an unreadable database key, only after the user confirmed it in the UI. Refuses
+/// while the key is readable. The old entry is kept, DPAPI-protected, in
+/// `vault/db_aes_key.unreadable-<unix time>.dpapi` before a new key replaces it; secrets encrypted
+/// with the old key come back when the sources are refreshed.
+pub fn reset_unreadable_db_key() -> AppResult<()> {
+    let _guard = DB_AES_INIT_LOCK.lock();
+    if DB_AES_KEY.get().is_some() {
+        return Err(AppError::Security("the database key is readable; nothing to reset".into()));
+    }
+    let name = db_key_name();
+    let old = match load_secret(&name) {
+        Ok(Some(bytes)) if bytes.len() == 32 => {
+            return Err(AppError::Security("the database key is readable; nothing to reset".into()));
+        }
+        Ok(old) => old,
+        // DPAPI could not open the entry (for example another Windows account): nothing to back up.
+        Err(_) => None,
     };
-    let _ = DB_AES_KEY.set(key);
-    Ok(DB_AES_KEY.get().expect("DB_AES_KEY initialized"))
+    if let Some(old) = old.filter(|b| !b.is_empty()) {
+        let dir = crate::db::app_data_dir()?.join("vault");
+        std::fs::create_dir_all(&dir)?;
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let safe = name.replace(['/', '\\', ':'], "_");
+        std::fs::write(dir.join(format!("{safe}.unreadable-{stamp}.dpapi")), dpapi_encrypt(&old)?)?;
+    }
+    delete_secret(&name)?;
+    let mut arr = [0u8; 32];
+    rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut arr);
+    store_secret(&name, &arr)?;
+    let _ = DB_AES_KEY.set(arr);
+    Ok(())
 }
 
 fn get_db_aes_cipher() -> AppResult<&'static aes_gcm::Aes256Gcm> {
@@ -349,6 +423,57 @@ mod tests {
         assert_eq!(loaded, payload);
         delete_secret(key).expect("delete_secret");
         assert!(load_secret(key).expect("load after delete").is_none());
+    }
+
+    #[test]
+    fn db_key_of_the_wrong_length_is_an_error_and_is_never_overwritten() {
+        use std::cell::Cell;
+        let stored = Cell::new(false);
+        let r = resolve_db_key(|| Ok(Some(vec![7u8; 16])), |_| {
+            stored.set(true);
+            Ok(())
+        });
+        let err = r.expect_err("a 16-byte key must not be used");
+        assert!(err.to_string().contains("vault key unreadable"), "{err}");
+        assert!(!stored.get(), "store_secret must not be called when an entry exists");
+
+        // An empty entry is still an entry.
+        let r = resolve_db_key(|| Ok(Some(Vec::new())), |_| {
+            stored.set(true);
+            Ok(())
+        });
+        assert!(r.is_err());
+        assert!(!stored.get());
+
+        // A read failure (for example DPAPI refusing the entry) is passed on, never overwritten.
+        let r = resolve_db_key(|| Err(AppError::Security("CredReadW failed".into())), |_| {
+            stored.set(true);
+            Ok(())
+        });
+        assert!(r.is_err());
+        assert!(!stored.get());
+    }
+
+    #[test]
+    fn db_key_is_generated_and_stored_only_on_first_run() {
+        use std::cell::Cell;
+        let stored = Cell::new(None::<[u8; 32]>);
+        let key = resolve_db_key(|| Ok(None), |k| {
+            stored.set(Some(*k));
+            Ok(())
+        })
+        .expect("first run");
+        assert_eq!(stored.get(), Some(key));
+
+        let existing = [9u8; 32];
+        let stored = Cell::new(false);
+        let key = resolve_db_key(|| Ok(Some(existing.to_vec())), |_| {
+            stored.set(true);
+            Ok(())
+        })
+        .expect("existing key");
+        assert_eq!(key, existing);
+        assert!(!stored.get());
     }
 
     #[test]

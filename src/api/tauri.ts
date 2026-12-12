@@ -229,6 +229,8 @@ export const api = {
   applyRemoteEditBatch: (ops: unknown[]) => invoke<number>("apply_remote_edit_batch", { ops }),
 
   getSettingsBundle: () => invoke<SettingsBundle>("get_settings_bundle"),
+  getVaultStatus: () => invoke<string | null>("get_vault_status"),
+  resetUnreadableVaultKey: () => invoke<void>("reset_unreadable_vault_key"),
   savePlaybackSettings: (settings: PlaybackSettings) =>
     invoke<void>("save_playback_settings", { settings }),
   saveDisplaySettings: (settings: DisplaySettings) =>

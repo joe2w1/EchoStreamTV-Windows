@@ -390,6 +390,53 @@ export function openEditSourceModal(src: SourceSummary, onDone: () => void): voi
   document.body.appendChild(backdrop);
 }
 
+/// The database key in Windows Credential Manager could not be read (P1-22). Nothing has been
+/// overwritten; the user chooses whether to replace the key and refresh every source.
+export function openVaultKeyModal(reason: string, onReset: () => Promise<void>): void {
+  const backdrop = el("div", "modal-backdrop");
+  const card = el("div", "modal-card glass-panel");
+  const close = () => {
+    backdrop.remove();
+    store.popModal("vault-key");
+  };
+  card.append(
+    el("h3", "panel-title", "Saved stream addresses can't be opened"),
+    el(
+      "p",
+      "panel-subtitle",
+      "The encryption key EchoStreamTV keeps in Windows Credential Manager could not be read, so channels and movies will not play. Nothing has been changed."
+    ),
+    el(
+      "p",
+      "panel-subtitle",
+      "Create a new key to fix it: your accounts are kept, every source is downloaded again, and the old key is saved in a backup file."
+    ),
+    el("p", "panel-subtitle", `Details: ${reason}`)
+  );
+  const row = el("div", "transport-controls");
+  row.style.justifyContent = "flex-end";
+  const laterBtn = el("button", "btn-glass", "Not now");
+  const resetBtn = el("button", "btn-primary", "Create a new key");
+  laterBtn.onclick = close;
+  resetBtn.onclick = async () => {
+    resetBtn.disabled = true;
+    laterBtn.disabled = true;
+    try {
+      await onReset();
+      close();
+    } catch (err) {
+      resetBtn.disabled = false;
+      laterBtn.disabled = false;
+      showToast(`Could not create a new key: ${err}`, "error");
+    }
+  };
+  row.append(laterBtn, resetBtn);
+  card.appendChild(row);
+  backdrop.appendChild(card);
+  store.pushModal("vault-key", close);
+  document.body.appendChild(backdrop);
+}
+
 export function openAccountExpiryModal(
   src: SourceSummary,
   onManageAccounts: () => void
