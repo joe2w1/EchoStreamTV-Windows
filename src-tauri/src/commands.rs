@@ -1854,11 +1854,24 @@ pub async fn play_vod_episode(
         if db.is_vod_locked(&ep_key)? {
             parental::require_vod_access(&ep_key, true)?;
         }
-        if let Some(ref sid) = series_id {
+        // The owning series is looked up here, not taken from the caller (P1-27): leaving out
+        // series_id used to skip the series lock. The argument only adds a candidate.
+        let found = db.episode_series_candidates(&source_id, &episode_id)?;
+        let mut candidates = found.clone();
+        if let Some(sid) = series_id.as_deref().filter(|s| !s.is_empty()) {
+            if !candidates.iter().any(|c| c == sid) {
+                candidates.push(sid.to_string());
+            }
+        }
+        for sid in &candidates {
             let ser_key = format!("series:{source_id}:{sid}");
             if db.is_vod_locked(&ser_key)? {
                 parental::require_vod_access(&ser_key, true)?;
             }
+        }
+        // Owner unknown and something on this source is locked: fail closed.
+        if found.is_empty() && db.source_has_locked_series(&source_id)? {
+            parental::require_scope_access("vod")?;
         }
         let src = db
             .get_source_by_id(&source_id)?
