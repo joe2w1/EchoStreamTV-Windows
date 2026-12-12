@@ -737,9 +737,12 @@ impl PlayerManager {
         set_opt_warn("ytdl", "no");
         set_opt_warn("load-scripts", "no");
         set_opt_warn("tls-verify", "no");
+        // No reconnect_streamed: on live HLS it makes ffmpeg reconnect at the end of every
+        // chunked segment (IPTVnator #1682). A dropped live stream is reconnected by the
+        // player's own bounded reconnect instead (P1-12, P1-15).
         set_opt_warn(
             "stream-lavf-o",
-            "reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=5",
+            "reconnect=1,reconnect_on_network_error=1,reconnect_delay_max=5",
         );
 
         set_opt_warn("ao", "wasapi");

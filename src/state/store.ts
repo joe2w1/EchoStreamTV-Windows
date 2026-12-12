@@ -183,7 +183,7 @@ class Store {
       audioDelayMs: 0,
       pauseOnMinimize: false,
       bufferSizeMb: 64,
-      networkTimeoutSec: 20,
+      networkTimeoutSec: 10,
       autoReconnect: true,
       aspectMode: "fit",
       preferredAudioLang: "",
