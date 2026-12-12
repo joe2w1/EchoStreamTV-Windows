@@ -148,9 +148,11 @@ pub fn free_space_bytes(path: &Path) -> u64 {
         ) -> i32;
     }
 
+    // GetDiskFreeSpaceExW takes a directory: given the recording file itself it fails, which used
+    // to read as 0 bytes free and stopped every recording at once with "low disk space".
     let existing = path
         .ancestors()
-        .find(|p| p.exists())
+        .find(|p| p.is_dir())
         .unwrap_or_else(|| Path::new("."));
     let wide: Vec<u16> = existing
         .as_os_str()
@@ -395,7 +397,7 @@ where
                 }
             }
             Err(e) => {
-                note = format!("stream dropped ({e})");
+                note = format!("stream dropped ({})", crate::error::describe_reqwest_error(e));
             }
         }
 
@@ -444,7 +446,8 @@ where
         bytes,
         gap_ms,
         stopped_early,
-        note: final_note,
+        // Stored in recordings.note and shown in the UI (P1-24).
+        note: crate::security::log_scrub::scrub_sensitive(&final_note),
     }
 }
 
@@ -516,5 +519,16 @@ mod tests {
         let tmp = std::env::temp_dir();
         let avail = free_space_bytes(&tmp);
         assert!(avail > 0);
+    }
+
+    #[test]
+    fn free_space_bytes_works_for_an_existing_file_and_a_new_one() {
+        let dir = std::env::temp_dir();
+        let file = dir.join(format!("echostream-free-space-{}.ts", std::process::id()));
+        std::fs::write(&file, b"x").unwrap();
+        let on_file = free_space_bytes(&file);
+        let _ = std::fs::remove_file(&file);
+        assert!(on_file > STOP_FLOOR_BYTES, "free space read through a file path: {on_file}");
+        assert!(free_space_bytes(&dir.join("not-yet").join("rec.ts")) > STOP_FLOOR_BYTES);
     }
 }
