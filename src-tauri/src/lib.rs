@@ -324,6 +324,8 @@ pub fn run() {
             commands::end_remote_edit_session,
             commands::apply_remote_edit_batch,
             commands::get_settings_bundle,
+            commands::get_vault_status,
+            commands::reset_unreadable_vault_key,
             commands::save_playback_settings,
             commands::save_display_settings,
             commands::save_name_cleanup,

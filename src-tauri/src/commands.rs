@@ -2855,6 +2855,20 @@ pub async fn apply_remote_edit_batch(
     Ok(applied)
 }
 
+/// `None` when saved stream addresses can be decrypted, otherwise the reason (P1-22).
+#[tauri::command]
+pub async fn get_vault_status() -> AppResult<Option<String>> {
+    run_blocking(|| Ok(crate::security::vault::db_key_status().err())).await
+}
+
+/// Replaces an unreadable database key after the user confirmed it; refuses while the key is
+/// readable. The caller refreshes every source afterwards so the stream addresses are encrypted
+/// again with the new key.
+#[tauri::command]
+pub async fn reset_unreadable_vault_key() -> AppResult<()> {
+    run_blocking(crate::security::vault::reset_unreadable_db_key).await
+}
+
 #[tauri::command]
 pub async fn get_settings_bundle(state: State<'_, AppState>) -> AppResult<SettingsBundle> {
     let db = Arc::clone(&state.db);
