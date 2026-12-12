@@ -195,7 +195,7 @@ impl Default for PlaybackSettings {
             audio_delay_ms: 0,
             pause_on_minimize: false,
             buffer_size_mb: 64,
-            network_timeout_sec: 20,
+            network_timeout_sec: 10,
             auto_reconnect: true,
             aspect_mode: "fit".to_string(),
             preferred_audio_lang: String::new(),

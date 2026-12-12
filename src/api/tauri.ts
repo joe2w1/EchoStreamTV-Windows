@@ -134,6 +134,7 @@ export const api = {
       seriesId: seriesId ?? null,
     }),
   stopPlayback: () => invoke<void>("stop_playback"),
+  retryPlayback: () => invoke<void>("retry_playback"),
   togglePause: () => invoke<boolean>("toggle_pause"),
   toggleMute: () => invoke<boolean>("toggle_mute"),
   setVolume: (volume: number) => invoke<void>("set_volume", { volume }),
@@ -261,6 +262,8 @@ export const api = {
 
   onTelemetry: (cb: (t: PlayerTelemetry) => void): Promise<UnlistenFn> =>
     listen<PlayerTelemetry>("player-telemetry", (ev) => cb(ev.payload)),
+  onSyncProblem: (cb: (message: string) => void): Promise<UnlistenFn> =>
+    listen<string>("sync-problem", (ev) => cb(ev.payload)),
   onMultiviewStatus: (cb: (slots: MultiViewSlotStatusInfo[]) => void): Promise<UnlistenFn> =>
     listen<MultiViewSlotStatusInfo[]>("multiview-status", (ev) => cb(ev.payload)),
 

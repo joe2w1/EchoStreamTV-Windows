@@ -82,6 +82,9 @@ const initialTelemetry: PlayerTelemetry = {
   timeshiftBufferedSec: 0,
   timeshiftBehindLiveSec: 0,
   isRecordingChannel: false,
+  reconnectAttempt: 0,
+  reconnectMax: 6,
+  canRetry: false,
 };
 
 const UI_PREFS_STORAGE_KEY = "echostream_ui_prefs_v1";
@@ -180,7 +183,7 @@ class Store {
       audioDelayMs: 0,
       pauseOnMinimize: false,
       bufferSizeMb: 64,
-      networkTimeoutSec: 20,
+      networkTimeoutSec: 10,
       autoReconnect: true,
       aspectMode: "fit",
       preferredAudioLang: "",

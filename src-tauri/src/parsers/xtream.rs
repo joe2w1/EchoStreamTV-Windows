@@ -142,6 +142,11 @@ pub fn summarize_provider_status(http_code: i32, body: &str) -> &'static str {
     if max_cons > 0 && active_cons >= max_cons {
         return "connectionLimit";
     }
+    // Login works, the plan is active and a connection is free: the refusal was about the
+    // channel, not the account. Unknown limits (0 or missing) stay "" (P1-14).
+    if max_cons > 0 && status_str.eq_ignore_ascii_case("Active") {
+        return "free";
+    }
     ""
 }
 
@@ -287,7 +292,8 @@ pub async fn test_xtream_connection_with_headers(
                         };
 
                         return ConnectionTestResult {
-                            status: if st.is_empty() { "ok".into() } else { st.into() },
+                            // "free" (P1-14) is a healthy account with a connection to spare.
+                            status: if st.is_empty() || st == "free" { "ok".into() } else { st.into() },
                             summary,
                             resolved_server: Some(cand),
                             expiry_epoch: exp,
@@ -313,10 +319,25 @@ pub async fn test_xtream_connection_with_headers(
     })
 }
 
+/// Reads a response body that `spawn_response_reader` pumps over a channel. A download error
+/// reaches the parser as an I/O error, never as a clean end of file, so a cut-off body cannot
+/// be mistaken for a short one (P1-01).
 pub struct ChannelReader {
-    rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
+    rx: tokio::sync::mpsc::Receiver<Result<Vec<u8>, String>>,
     buf: Vec<u8>,
     pos: usize,
+}
+
+impl ChannelReader {
+    /// A reader over a fixed sequence of chunks (tests).
+    #[cfg(test)]
+    pub fn from_chunks(chunks: Vec<Result<Vec<u8>, String>>) -> Self {
+        let (tx, rx) = tokio::sync::mpsc::channel(chunks.len().max(1));
+        for c in chunks {
+            tx.try_send(c).expect("channel sized for every chunk");
+        }
+        ChannelReader { rx, buf: Vec::new(), pos: 0 }
+    }
 }
 
 impl Read for ChannelReader {
@@ -326,13 +347,20 @@ impl Read for ChannelReader {
         }
         while self.pos >= self.buf.len() {
             match self.rx.blocking_recv() {
-                Some(chunk) => {
+                Some(Ok(chunk)) => {
                     if chunk.is_empty() {
                         continue;
                     }
                     self.buf = chunk;
                     self.pos = 0;
                 }
+                Some(Err(msg)) => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::ConnectionAborted,
+                        format!("download failed: {msg}"),
+                    ))
+                }
+                // The pump drops the sender only after the body ended cleanly.
                 None => return Ok(0),
             }
         }
@@ -347,7 +375,7 @@ impl Read for ChannelReader {
 pub fn spawn_response_reader(
     mut resp: reqwest::Response,
 ) -> (ChannelReader, tokio::task::JoinHandle<Result<(), String>>) {
-    let (tx, rx) = tokio::sync::mpsc::channel::<Vec<u8>>(16);
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Vec<u8>, String>>(16);
     let handle = tokio::spawn(async move {
         loop {
             match resp.chunk().await {
@@ -355,12 +383,17 @@ pub fn spawn_response_reader(
                     if chunk.is_empty() {
                         continue;
                     }
-                    if tx.send(chunk.to_vec()).await.is_err() {
+                    if tx.send(Ok(chunk.to_vec())).await.is_err() {
                         return Ok(());
                     }
                 }
                 Ok(None) => return Ok(()),
-                Err(e) => return Err(e.to_string()),
+                Err(e) => {
+                    // without_url: the URL carries the account's username and password.
+                    let msg = e.without_url().to_string();
+                    let _ = tx.send(Err(msg.clone())).await;
+                    return Err(msg);
+                }
             }
         }
     });
@@ -748,9 +781,14 @@ pub async fn sync_xtream_vod_cache(
     let (reader, pump_handle) = spawn_response_reader(titles_resp);
     let source_id_owned = source_id.to_string();
     let cat_count = categories.len();
+    let categories_for_commit = categories;
 
+    // New titles go to a staging table; the live tables change only in one transaction after
+    // the whole body arrived and parsed (P1-01).
+    let db_for_parse = Arc::clone(&db);
     let parse_handle = tokio::task::spawn_blocking(move || {
-        db.begin_xtream_vod_replace(&source_id_owned, is_series, &categories)?;
+        let db = db_for_parse;
+        db.begin_xtream_vod_stage(&source_id_owned, is_series)?;
         let mut batch: Vec<VodTitle> = Vec::with_capacity(5000);
         let mut start_order = 0usize;
         let mut total_titles = 0usize;
@@ -759,7 +797,7 @@ pub async fn sync_xtream_vod_cache(
             if let Some(title) = parse_vod_title_from_value(&item, is_series) {
                 batch.push(title);
                 if batch.len() >= 5000 {
-                    db.insert_xtream_vod_title_batch(&source_id_owned, is_series, &batch, start_order)?;
+                    db.stage_xtream_vod_title_batch(&source_id_owned, is_series, &batch, start_order)?;
                     start_order += batch.len();
                     total_titles += batch.len();
                     batch.clear();
@@ -769,22 +807,42 @@ pub async fn sync_xtream_vod_cache(
         })?;
 
         if !batch.is_empty() {
-            db.insert_xtream_vod_title_batch(&source_id_owned, is_series, &batch, start_order)?;
+            db.stage_xtream_vod_title_batch(&source_id_owned, is_series, &batch, start_order)?;
             total_titles += batch.len();
             batch.clear();
         }
-
-        db.finish_xtream_vod_replace(&source_id_owned, is_series, now_ms)?;
         Ok::<(usize, usize), AppError>((cat_count, total_titles))
     });
 
     let parse_res = parse_handle
         .await
-        .map_err(|e| AppError::Invalid(format!("VOD cache sync task failed: {e}")))?;
-    if let Ok(Err(pump_err)) = pump_handle.await {
-        return Err(AppError::Invalid(format!("VOD cache download failed: {pump_err}")));
+        .map_err(|e| AppError::Invalid(format!("VOD cache sync task failed: {e}")));
+    let pump_res = pump_handle.await;
+    let source_id_owned = source_id.to_string();
+    let outcome = match (parse_res, pump_res) {
+        (_, Ok(Err(pump_err))) => Err(AppError::Invalid(format!("VOD download failed: {pump_err}"))),
+        (_, Err(join_err)) => Err(AppError::Invalid(format!("VOD download failed: {join_err}"))),
+        (Err(e), _) | (Ok(Err(e)), _) => Err(e),
+        (Ok(Ok(counts)), Ok(Ok(()))) => Ok(counts),
+    };
+    let db_for_commit = Arc::clone(&db);
+    match outcome {
+        Ok(counts) => {
+            tokio::task::spawn_blocking(move || {
+                db_for_commit.commit_xtream_vod_stage(&source_id_owned, is_series, &categories_for_commit, now_ms)
+            })
+            .await
+            .map_err(|e| AppError::Invalid(format!("VOD cache commit task failed: {e}")))??;
+            Ok(counts)
+        }
+        Err(e) => {
+            let _ = tokio::task::spawn_blocking(move || {
+                db_for_commit.discard_xtream_vod_stage(&source_id_owned, is_series)
+            })
+            .await;
+            Err(e)
+        }
     }
-    parse_res
 }
 
 pub fn clock_to_secs(s: &str) -> i32 {
@@ -1424,6 +1482,32 @@ impl StrFallback for String {
 mod tests {
     use super::*;
 
+    /// A body that breaks off mid-download (P1-01).
+    fn cut_off(body: &str) -> ChannelReader {
+        ChannelReader::from_chunks(vec![Ok(body.as_bytes().to_vec()), Err("connection reset".into())])
+    }
+
+    #[test]
+    fn a_cut_off_download_fails_every_parser_instead_of_ending_early() {
+        let m3u = "#EXTM3U\n#EXTINF:-1 group-title=\"G\",A\nhttp://h/a.ts\n#EXTINF:-1,B\nhttp://h/b.ts\n";
+        let err = crate::parsers::m3u::parse_m3u_reader(cut_off(m3u)).unwrap_err().to_string();
+        assert!(err.contains("download failed"), "{err}");
+
+        let xml = "<?xml version=\"1.0\"?><tv><programme start=\"20260101000000 +0000\" stop=\"20260101010000 +0000\" channel=\"c\"><title>T</title></programme>";
+        let allowed: std::collections::HashSet<String> = ["c".to_string()].into_iter().collect();
+        let res = crate::parsers::xmltv::parse_xmltv_stream("s", cut_off(xml), &allowed, 0, i64::MAX, 1, |_| Ok(()));
+        assert!(res.is_err(), "XMLTV: {res:?}");
+
+        let json = "[{\"stream_id\":1,\"name\":\"A\"},{\"stream_id\":2,";
+        assert!(stream_json_array(cut_off(json), |_| Ok(())).is_err());
+    }
+
+    #[test]
+    fn a_clean_download_still_parses() {
+        let ok = ChannelReader::from_chunks(vec![Ok(b"#EXTM3U\n#EXTINF:-1,A\nhttp://h/a.ts\n".to_vec())]);
+        assert_eq!(crate::parsers::m3u::parse_m3u_reader(ok).unwrap().channels.len(), 1);
+    }
+
     #[test]
     fn xtream_url_and_filter_spec_cases() {
         let c1 = parse_xtream_from_url(
@@ -1518,7 +1602,12 @@ mod tests {
             (
                 200,
                 r#"{"user_info":{"auth":1,"status":"Active","active_cons":"0","max_connections":"1"}}"#,
-                "",
+                "free",
+            ),
+            (
+                200,
+                r#"{"user_info":{"auth":1,"status":"Active","active_cons":1,"max_connections":3}}"#,
+                "free",
             ),
             (
                 200,

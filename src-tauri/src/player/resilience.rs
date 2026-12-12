@@ -6,6 +6,30 @@ pub const CHANNEL_MEMORY_MAX: usize = 200;
 pub const CHANNEL_MEMORY_SETTINGS_KEY: &str = "channel_memory_v1";
 
 pub const BUSY_SLOT_DELAYS_SEC: [u64; 4] = [3, 6, 10, 15];
+
+/// Reconnect budget for one playback session, shared by stream drops and busy-slot waits (P1-12).
+pub const RECONNECT_MAX_ATTEMPTS: u32 = 6;
+pub const RECONNECT_DELAYS_SEC: [u64; RECONNECT_MAX_ATTEMPTS as usize] = [2, 4, 8, 16, 30, 30];
+
+/// Delay before reconnect attempt `attempt` (1-based), or `None` once the budget is spent.
+pub fn reconnect_delay_sec(attempt: u32) -> Option<u64> {
+    if attempt == 0 || attempt > RECONNECT_MAX_ATTEMPTS {
+        return None;
+    }
+    Some(RECONNECT_DELAYS_SEC[(attempt - 1) as usize])
+}
+
+/// A dropped stream is reconnected only if this session played and auto-reconnect is on; a
+/// stream that never started fails with a Retry action instead (P1-12).
+pub fn should_reconnect(has_played_this_session: bool, auto_reconnect: bool) -> bool {
+    has_played_this_session && auto_reconnect
+}
+
+/// A VOD "end of file" more than 15 s before the known duration is a dropped connection, not
+/// the end of the movie (P1-12).
+pub fn vod_eof_is_premature(last_pos_sec: f64, duration_sec: f64) -> bool {
+    duration_sec > 0.0 && last_pos_sec >= 0.0 && last_pos_sec < duration_sec - 15.0
+}
 pub const OWN_STREAM_RELEASE_SEC: u64 = 480;
 pub const OWN_STREAM_RETRY_MIN_SEC: u64 = 20;
 
@@ -21,9 +45,26 @@ pub fn problem_hint_long(kind: &str) -> &'static str {
             "Check the internet connection, then the server address in Settings → Account & URLs"
         }
         "unplayable" => "Try another Playback Mode in Settings, or another channel",
+        "busySlot" => "Your provider still counts the previous stream: wait a moment, then try again",
+        "networkOffline" => "Check the internet connection, then try again",
+        "streamDropped" => "The stream stopped: try again, or try another channel",
         _ => "",
     }
 }
+
+/// Every problem kind the player reports. Each must have a long and a short hint (tested).
+pub const PROBLEM_KINDS: &[&str] = &[
+    "loginRejected",
+    "inactive",
+    "connectionLimit",
+    "channelRefused",
+    "noSignal",
+    "unreachable",
+    "unplayable",
+    "busySlot",
+    "networkOffline",
+    "streamDropped",
+];
 
 /// Short actionable hint for one-line HUD banners from `specs/problem_hints.json`.
 pub fn problem_hint_short(kind: &str) -> &'static str {
@@ -35,6 +76,9 @@ pub fn problem_hint_short(kind: &str) -> &'static str {
         "noSignal" => "try another channel",
         "unreachable" => "check the internet connection",
         "unplayable" => "try another Playback Mode",
+        "busySlot" => "previous stream still closing",
+        "networkOffline" => "check the internet connection",
+        "streamDropped" => "try again or another channel",
         _ => "",
     }
 }
@@ -401,6 +445,58 @@ mod tests {
     use super::*;
 
     #[test]
+    fn every_problem_kind_the_player_reports_has_hints() {
+        for kind in PROBLEM_KINDS {
+            assert!(!problem_hint_long(kind).is_empty(), "{kind}: no long hint");
+            assert!(!problem_hint_short(kind).is_empty(), "{kind}: no short hint");
+        }
+        // Kinds are camelCase string literals in manager.rs (set_problem_telemetry calls, the
+        // reconnect kind, busy_kind) and FastFail(..) values here. A new one must be listed in
+        // PROBLEM_KINDS, which the loop above then checks for hints (P1-14).
+        let literal = regex::Regex::new(r#""([a-z]+[A-Z][A-Za-z]*)""#).unwrap();
+        let fast_fail = regex::Regex::new(r#"FastFail\("([A-Za-z]+)"\)"#).unwrap();
+        let mut emitted: Vec<String> = literal
+            .captures_iter(include_str!("manager.rs"))
+            .map(|c| c[1].to_string())
+            .filter(|k| k != "camelCase")
+            .collect();
+        emitted.extend(fast_fail.captures_iter(include_str!("resilience.rs")).map(|c| c[1].to_string()));
+        assert!(emitted.len() >= 6, "the scan found too few kinds: {emitted:?}");
+        for kind in emitted {
+            assert!(PROBLEM_KINDS.contains(&kind.as_str()), "{kind} is reported but not in PROBLEM_KINDS");
+        }
+    }
+
+    #[test]
+    fn reconnect_budget_is_six_attempts_capped_at_30_s() {
+        let delays: Vec<u64> = (1..=6).map(|a| reconnect_delay_sec(a).unwrap()).collect();
+        assert_eq!(delays, vec![2, 4, 8, 16, 30, 30]);
+        assert_eq!(delays.iter().sum::<u64>(), 90);
+        assert_eq!(reconnect_delay_sec(0), None);
+        assert_eq!(reconnect_delay_sec(7), None);
+        assert!(should_reconnect(true, true));
+        assert!(!should_reconnect(false, true), "a first-load failure is terminal");
+        assert!(!should_reconnect(true, false));
+    }
+
+    #[test]
+    fn premature_vod_eof() {
+        assert!(vod_eof_is_premature(300.0, 600.0));
+        assert!(!vod_eof_is_premature(590.0, 600.0));
+        assert!(!vod_eof_is_premature(300.0, 0.0), "unknown duration: trust the EOF");
+        assert!(!vod_eof_is_premature(-1.0, 600.0));
+    }
+
+    #[test]
+    fn busy_slot_decision_for_404_410_and_free_slots() {
+        assert_eq!(decide_busy_slot_retry(404, "", false, false, 0, 0, 0), SlotRetryDecision::FastFail("channelRefused"));
+        assert_eq!(decide_busy_slot_retry(410, "free", false, true, 0, 0, 0), SlotRetryDecision::FastFail("channelRefused"));
+        assert_eq!(decide_busy_slot_retry(401, "free", false, false, 0, 0, 0), SlotRetryDecision::FastFail("loginRejected"));
+        assert_eq!(decide_busy_slot_retry(403, "loginRejected", false, false, 0, 0, 0), SlotRetryDecision::FastFail("loginRejected"));
+        assert!(matches!(decide_busy_slot_retry(403, "connectionLimit", false, false, 0, 0, 0), SlotRetryDecision::RetryAfterSec { .. }));
+    }
+
+    #[test]
     fn problem_hints_spec_cases() {
         let cases = [
             (
@@ -713,6 +809,14 @@ mod tests {
         assert_eq!(resolve_auto_format_url("m3u8", false, 0, ts, hls), hls);
         assert_eq!(resolve_auto_format_url("m3u8", false, 1, ts, hls), ts);
         assert_eq!(resolve_auto_format_url("ts", true, 0, ts, hls), hls);
+        // P1-11: once a channel falls back to HLS for audio, every format and retry stays on HLS
+        for fmt in ["ts", "m3u8", "auto"] {
+            for retry in [0, 1, 5] {
+                assert_eq!(resolve_auto_format_url(fmt, true, retry, ts, hls), hls, "{fmt} retry {retry}");
+            }
+        }
+        assert_eq!(resolve_auto_format_url("auto", false, 5, ts, hls), ts);
+        assert_eq!(resolve_auto_format_url("ts", true, 1, ts, ""), ts, "no HLS URL: fall back to TS");
         assert_eq!(resolve_auto_format_url("auto", false, 0, ts, ""), ts);
     }
 }
