@@ -603,7 +603,7 @@ impl PlayerManager {
     /// Logs a failed background catalog/guide sync and tells the UI, which shows a toast.
     pub fn notify_sync_problem(&self, message: &str) {
         self.logs.push(message);
-        let _ = self.app.emit("sync-problem", message.to_string());
+        let _ = self.app.emit("sync-problem", crate::security::log_scrub::scrub_sensitive(message));
     }
 
     pub fn get_logs(&self) -> Vec<String> {
@@ -679,6 +679,9 @@ impl PlayerManager {
     }
 
     fn apply_problem_fields(tel: &mut PlayerTelemetry, kind: &str, message: &str) {
+        // Telemetry reaches the UI: no URL or credential in the message (P1-24).
+        let scrubbed = crate::security::log_scrub::scrub_sensitive(message);
+        let message = scrubbed.as_str();
         if kind.is_empty() {
             tel.problem_kind.clear();
             tel.problem_hint.clear();
