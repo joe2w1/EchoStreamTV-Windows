@@ -192,6 +192,17 @@ export function createBottomBanner(
 
   const backToLiveBtn = el("button", "btn-primary hidden", "● Back to Live");
 
+  // Shown after a playback error the player will not retry by itself (P1-12).
+  const retryBtn = el("button", "btn-primary hidden", "↻ Retry");
+  retryBtn.title = "Try this stream again";
+  retryBtn.onclick = () => {
+    retryBtn.disabled = true;
+    api
+      .retryPlayback()
+      .catch((e) => showToast(`Retry failed: ${e}`, "error"))
+      .finally(() => (retryBtn.disabled = false));
+  };
+
   const stopVodBtn = el("button", "btn-danger hidden", "⏹ Stop (S)");
   stopVodBtn.title = "Stop VOD and return to details (Esc / S)";
   stopVodBtn.onclick = () => onStopVod?.();
@@ -239,7 +250,7 @@ export function createBottomBanner(
     store.set({ activeView: cur === "quick-guide" ? "live" : "quick-guide", drawerOpen: false });
   };
 
-  controls.append(backToLiveBtn, stopVodBtn, nextEpBtn, rewBtn, playBtn, fwdBtn, muteBtn, volRange, tracksBtn, lastBtn, qgBtn);
+  controls.append(retryBtn, backToLiveBtn, stopVodBtn, nextEpBtn, rewBtn, playBtn, fwdBtn, muteBtn, volRange, tracksBtn, lastBtn, qgBtn);
   banner.append(infoCol, controls);
 
   let epgChannelId: string | null = null;
@@ -336,6 +347,8 @@ export function createBottomBanner(
     } else {
       backToLiveBtn.classList.add("hidden");
     }
+
+    retryBtn.classList.toggle("hidden", !(t.state === "error" && t.canRetry));
 
     let pct = 0;
     if (t.errorMessage) {

@@ -82,6 +82,9 @@ const initialTelemetry: PlayerTelemetry = {
   timeshiftBufferedSec: 0,
   timeshiftBehindLiveSec: 0,
   isRecordingChannel: false,
+  reconnectAttempt: 0,
+  reconnectMax: 6,
+  canRetry: false,
 };
 
 const UI_PREFS_STORAGE_KEY = "echostream_ui_prefs_v1";

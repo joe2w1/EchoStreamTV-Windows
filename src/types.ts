@@ -208,6 +208,9 @@ export interface PlayerTelemetry {
   timeshiftBufferedSec: number;
   timeshiftBehindLiveSec: number;
   isRecordingChannel: boolean;
+  reconnectAttempt: number;
+  reconnectMax: number;
+  canRetry: boolean;
 }
 
 export interface VideoRect {

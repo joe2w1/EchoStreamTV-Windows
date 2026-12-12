@@ -27,7 +27,8 @@ use crate::player::mpv_ffi::{
 };
 use crate::player::resilience::{
     decide_busy_slot_retry, format_stream_info_lines, parse_http_status_from_mpv_log,
-    problem_hint_long, problem_hint_short, resolve_auto_format_url, with_problem_hint,
+    problem_hint_long, problem_hint_short, reconnect_delay_sec, resolve_auto_format_url,
+    should_reconnect, vod_eof_is_premature, with_problem_hint, RECONNECT_MAX_ATTEMPTS,
     ChannelMemory, SlotRetryDecision, StreamInfoInput, CHANNEL_MEMORY_SETTINGS_KEY,
 };
 use crate::player::timeshift::{TimeshiftBuffer, TimeshiftFeeder};
@@ -43,7 +44,8 @@ const STALL_LIVE_WATCHDOG_SEC: u64 = 15;
 const STALL_VOD_WATCHDOG_SEC: u64 = 60;
 const FROZEN_FRAME_WATCHDOG_SEC: u64 = 10;
 const SEEK_GRACE_SEC: u64 = 20;
-const HEALTHY_RESET_SEC: u64 = 60;
+/// The reconnect budget resets after this long of uninterrupted progress (P1-12).
+const HEALTHY_RESET_SEC: u64 = 30;
 const AUDIO_CHECK_DELAY_SEC: u64 = 4;
 const NO_AUDIO_MESSAGE: &str = "No decodable audio";
 
@@ -118,6 +120,11 @@ pub struct PlayerTelemetry {
     pub timeshift_buffered_sec: f64,
     pub timeshift_behind_live_sec: f64,
     pub is_recording_channel: bool,
+    /// Current reconnect attempt (1-based) while reconnecting, else 0 (P1-12).
+    pub reconnect_attempt: u32,
+    pub reconnect_max: u32,
+    /// The error is one the Retry action can recover from (P1-12).
+    pub can_retry: bool,
 }
 
 impl Default for PlayerTelemetry {
@@ -159,6 +166,9 @@ impl Default for PlayerTelemetry {
             timeshift_buffered_sec: 0.0,
             timeshift_behind_live_sec: 0.0,
             is_recording_channel: false,
+            reconnect_attempt: 0,
+            reconnect_max: RECONNECT_MAX_ATTEMPTS,
+            can_retry: false,
         }
     }
 }
@@ -218,6 +228,12 @@ struct ActiveStreamState {
     audio_fallback_checked: bool,
     /// The HLS alternative has no decodable audio either: the notice stays up while playing.
     no_audio_notice: bool,
+    /// When progress began after the latest (re)start; reset on every failure (P1-12).
+    progress_since: Option<Instant>,
+    /// Last playback position of this session, for resuming a VOD after a reconnect (P1-12).
+    resume_pos: Option<f64>,
+    /// Last known duration of this session; telemetry's is already 0 when END_FILE arrives.
+    known_duration: f64,
     frozen_since: Option<Instant>,
     last_http_status: Option<u16>,
     vo_error_seen: bool,
@@ -240,6 +256,9 @@ impl Default for ActiveStreamState {
             refused_with_free_slot_count: 0,
             audio_fallback_checked: false,
             no_audio_notice: false,
+            progress_since: None,
+            resume_pos: None,
+            known_duration: 0.0,
             frozen_since: None,
             last_http_status: None,
             vo_error_seen: false,
@@ -302,6 +321,25 @@ enum PlayerCommand {
     /// Recreate the primary core with the current `vo_fallback_level` and reload the target,
     /// unless a newer playback generation has started.
     RestartWithVoLevel { gen: u64 },
+    /// Load `target` into the primary player at `due` (a new play after the slot-release gap,
+    /// a reconnect, or a busy-slot retry), unless a newer generation has started. Replaces the
+    /// thread-plus-sleep each of those used to spawn (P1-12).
+    Start { gen: u64, due: Instant, hwnd: isize, target: Box<PlayTarget>, settings: Box<PlaybackSettings> },
+}
+
+impl PlayerCommand {
+    fn due(&self) -> Instant {
+        match self {
+            PlayerCommand::Start { due, .. } => *due,
+            PlayerCommand::RestartWithVoLevel { .. } => Instant::now(),
+        }
+    }
+
+    fn gen(&self) -> u64 {
+        match self {
+            PlayerCommand::Start { gen, .. } | PlayerCommand::RestartWithVoLevel { gen } => *gen,
+        }
+    }
 }
 
 /// Telemetry states in which the watchdog runs no startup, stall or frozen-frame checks.
@@ -468,18 +506,69 @@ impl PlayerManager {
     fn spawn_restart_executor(mgr: Weak<Self>, rx: mpsc::Receiver<PlayerCommand>) {
         let _ = std::thread::Builder::new()
             .name("player-restart-executor".into())
-            .spawn(move || loop {
-                let next = rx.recv_timeout(Duration::from_millis(250));
-                let Some(m) = mgr.upgrade() else { break };
-                if m.shutting_down.load(Ordering::SeqCst) {
-                    break;
-                }
-                match next {
-                    Ok(PlayerCommand::RestartWithVoLevel { gen }) => m.execute_vo_restart(gen),
-                    Err(RecvTimeoutError::Timeout) => {}
-                    Err(RecvTimeoutError::Disconnected) => break,
+            .spawn(move || {
+                // Commands wait here until due; one thread serves every delayed start (P1-12).
+                let mut pending: Vec<PlayerCommand> = Vec::new();
+                loop {
+                    let now = Instant::now();
+                    let wait = pending
+                        .iter()
+                        .map(|c| c.due().saturating_duration_since(now))
+                        .min()
+                        .unwrap_or(Duration::from_millis(250))
+                        .min(Duration::from_millis(250));
+                    let next = rx.recv_timeout(wait);
+                    let Some(m) = mgr.upgrade() else { break };
+                    if m.shutting_down.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    match next {
+                        Ok(cmd) => pending.push(cmd),
+                        Err(RecvTimeoutError::Timeout) => {}
+                        Err(RecvTimeoutError::Disconnected) => break,
+                    }
+                    let current = m.generation.load(Ordering::SeqCst);
+                    pending.retain(|c| c.gen() == current);
+                    while let Some(i) = pending
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, c)| c.due() <= Instant::now())
+                        .min_by_key(|(_, c)| c.due())
+                        .map(|(i, _)| i)
+                    {
+                        match pending.swap_remove(i) {
+                            PlayerCommand::RestartWithVoLevel { gen } => m.execute_vo_restart(gen),
+                            PlayerCommand::Start { gen, hwnd, target, settings, .. } => {
+                                m.execute_start(gen, hwnd, &target, &settings)
+                            }
+                        }
+                    }
                 }
             });
+    }
+
+    fn execute_start(self: &Arc<Self>, gen: u64, hwnd: isize, target: &PlayTarget, settings: &PlaybackSettings) {
+        if self.generation.load(Ordering::SeqCst) != gen || self.shutting_down.load(Ordering::SeqCst) {
+            return;
+        }
+        if let Err(e) = self.start_mpv_playback(gen, hwnd, target, settings) {
+            self.push_log(&format!("Playback start error: {e}"));
+            self.set_problem_telemetry("error", "", &e.to_string());
+            self.emit_telemetry();
+        }
+    }
+
+    /// Queues a start on the restart executor. Returns false once the executor has gone.
+    fn queue_start(&self, gen: u64, delay: Duration, hwnd: isize, target: PlayTarget, settings: PlaybackSettings) -> bool {
+        self.commands
+            .send(PlayerCommand::Start {
+                gen,
+                due: Instant::now() + delay,
+                hwnd,
+                target: Box::new(target),
+                settings: Box::new(settings),
+            })
+            .is_ok()
     }
 
     pub fn set_fullscreen(&self, fullscreen: bool) {
@@ -839,6 +928,9 @@ impl PlayerManager {
             st.refused_with_free_slot_count = 0;
             st.audio_fallback_checked = false;
             st.no_audio_notice = false;
+            st.progress_since = None;
+            st.resume_pos = target.start_position_sec;
+            st.known_duration = 0.0;
             st.frozen_since = None;
             st.last_http_status = None;
             st.vo_error_seen = false;
@@ -879,28 +971,34 @@ impl PlayerManager {
                 tel.catchup_offset_sec = 0.0;
             }
             tel.is_recording_channel = target.is_recording_channel;
+            tel.reconnect_attempt = 0;
+            tel.can_retry = false;
             tel.timeshift_active = false;
             tel.timeshift_buffered_sec = 0.0;
             tel.timeshift_behind_live_sec = 0.0;
         }
         self.emit_telemetry();
 
-        let mgr = Arc::clone(self);
-        std::thread::spawn(move || {
-            if wait_ms > 0 {
-                std::thread::sleep(Duration::from_millis(wait_ms));
-            }
-            if mgr.generation.load(Ordering::SeqCst) != gen || mgr.shutting_down.load(Ordering::SeqCst) {
-                return;
-            }
-            if let Err(e) = mgr.start_mpv_playback(gen, hwnd, &target, &settings) {
-                mgr.push_log(&format!("Playback start error: {e}"));
-                mgr.set_problem_telemetry("error", "", &e.to_string());
-                mgr.emit_telemetry();
-            }
-        });
-
+        if !self.queue_start(gen, Duration::from_millis(wait_ms), hwnd, target, settings) {
+            return Err(AppError::Player("Player is shutting down".into()));
+        }
         Ok(())
+    }
+
+    /// Plays the current target again after an error (the Retry action, P1-12). A VOD resumes
+    /// where it stopped.
+    pub fn retry_primary(self: &Arc<Self>) -> AppResult<()> {
+        let (target, resume) = {
+            let st = self.state.lock();
+            (st.target.clone(), st.resume_pos)
+        };
+        let Some(mut target) = target else {
+            return Err(AppError::Invalid("Nothing to retry".into()));
+        };
+        if !target.is_live {
+            target.start_position_sec = resume.or(target.start_position_sec);
+        }
+        self.play_primary(target)
     }
 
     fn start_mpv_playback(
@@ -1190,6 +1288,15 @@ impl PlayerManager {
                                     let st = mgr.state.lock();
                                     st.target.as_ref().map(|t| !t.is_live).unwrap_or(false)
                                 };
+                                let premature = is_vod && reason == MPV_END_FILE_REASON_EOF && {
+                                    let st = mgr.state.lock();
+                                    vod_eof_is_premature(st.last_time_pos, st.known_duration)
+                                };
+                                if premature {
+                                    mgr.push_log("VOD stream ended before the end of the movie; treating it as a dropped connection");
+                                    mgr.handle_stream_failure("Stream ended early", 0);
+                                    continue;
+                                }
                                 if is_vod && reason == MPV_END_FILE_REASON_EOF {
                                     mgr.push_log("VOD playback reached end of file");
                                     {
@@ -1238,8 +1345,12 @@ impl PlayerManager {
                         if (pos - st.last_time_pos).abs() > 0.01 {
                             st.last_time_pos = pos;
                             st.last_progress_at = Some(now);
+                            if st.progress_since.is_none() {
+                                st.progress_since = Some(now);
+                            }
                             if pos > 0.5 {
                                 st.has_played_this_session = true;
+                                st.resume_pos = Some(pos);
                             }
                         }
                     }
@@ -1396,7 +1507,10 @@ impl PlayerManager {
         // Read state before locking telemetry: state comes first in the lock order, and
         // toggle_pause takes state then telemetry (P1-04).
         let (catchup_base_off, no_audio_notice) = {
-            let st = self.state.lock();
+            let mut st = self.state.lock();
+            if duration > 0.0 {
+                st.known_duration = duration;
+            }
             let off = st
                 .target
                 .as_ref()
@@ -1531,6 +1645,7 @@ impl PlayerManager {
             let mut trigger_vo_fallback = false;
             let mut trigger_hls_fallback: Option<(PlayTarget, String)> = None;
             let mut trigger_no_audio = false;
+            let mut reset_reconnect_telemetry = false;
 
             {
                 let mut st = mgr.state.lock();
@@ -1539,11 +1654,17 @@ impl PlayerManager {
                 let in_seek_grace = st.seek_grace_until.map_or(false, |until| now < until);
 
                 if let Some(started) = st.started_at {
-                    if st.last_progress_at.is_some()
-                        && now.duration_since(started).as_secs() >= HEALTHY_RESET_SEC
+                    // 30 s of uninterrupted progress since the latest (re)start restores the
+                    // full reconnect budget (P1-12).
+                    let progressing = st.last_progress_at.map_or(false, |p| now.duration_since(p).as_secs() < 3);
+                    if progressing
+                        && st.progress_since.map_or(false, |p| now.duration_since(p).as_secs() >= HEALTHY_RESET_SEC)
+                        && (st.reconnect_attempt > 0 || st.slot_retry_count > 0)
                     {
                         st.reconnect_attempt = 0;
                         st.slot_retry_count = 0;
+                        st.slot_wait_started_at = None;
+                        reset_reconnect_telemetry = true;
                     }
 
                     // 4 s silent-audio check (P1-11): switch from MPEG-TS to the HLS
@@ -1635,6 +1756,11 @@ impl PlayerManager {
                 t.default_format = "m3u8".into();
                 let _ = mgr.play_primary(t);
                 continue;
+            }
+
+            if reset_reconnect_telemetry {
+                mgr.telemetry.lock().reconnect_attempt = 0;
+                mgr.emit_telemetry();
             }
 
             if trigger_no_audio {
@@ -1814,13 +1940,23 @@ impl PlayerManager {
                             }
                             SlotRetryDecision::Exhausted => {
                                 mgr.push_log("Busy-slot retries exhausted");
-                                mgr.set_problem_telemetry("error", busy_kind(provider_status), &reason_owned);
-                                mgr.emit_telemetry();
+                                mgr.fail_retryable(busy_kind(provider_status), &reason_owned);
                             }
                             SlotRetryDecision::RetryAfterSec {
                                 delay_sec,
                                 is_reconnecting,
                             } => {
+                                // Busy-slot waits spend the same reconnect budget (P1-12).
+                                let attempt = {
+                                    let mut st = mgr.state.lock();
+                                    st.reconnect_attempt += 1;
+                                    st.reconnect_attempt
+                                };
+                                if attempt > RECONNECT_MAX_ATTEMPTS {
+                                    mgr.push_log("Busy-slot retries exhausted (reconnect budget spent)");
+                                    mgr.fail_retryable(busy_kind(provider_status), &reason_owned);
+                                    return;
+                                }
                                 {
                                     let mut st = mgr.state.lock();
                                     st.slot_retry_count += 1;
@@ -1842,25 +1978,15 @@ impl PlayerManager {
                                 mgr.set_problem_telemetry(
                                     tel_state,
                                     busy_kind(provider_status),
-                                    &format!("{reason_owned} — retrying in {delay_sec}s"),
+                                    &format!("{reason_owned} — retrying in {delay_sec}s (attempt {attempt} of {RECONNECT_MAX_ATTEMPTS})"),
                                 );
+                                mgr.telemetry.lock().reconnect_attempt = attempt;
                                 mgr.emit_telemetry();
 
-                                tokio::time::sleep(Duration::from_secs(delay_sec)).await;
-                                if mgr.generation.load(Ordering::SeqCst) != gen
-                                    || mgr.shutting_down.load(Ordering::SeqCst)
+                                if let (Ok(settings), Some(hwnd)) =
+                                    (mgr.db.get_playback_settings(), mgr.host_pool.ensure_primary_hwnd())
                                 {
-                                    return;
-                                }
-                                if let Ok(settings) = mgr.db.get_playback_settings() {
-                                    if let Some(hwnd) = mgr.host_pool.ensure_primary_hwnd() {
-                                        let _ = mgr.start_mpv_playback(
-                                            gen,
-                                            hwnd,
-                                            &target_clone,
-                                            &settings,
-                                        );
-                                    }
+                                    mgr.queue_start(gen, Duration::from_secs(delay_sec), hwnd, target_clone, settings);
                                 }
                             }
                         }
@@ -1875,7 +2001,7 @@ impl PlayerManager {
             .get_playback_settings()
             .map(|s| s.auto_reconnect)
             .unwrap_or(true);
-        if target.is_live && auto_reconnect {
+        if should_reconnect(has_played, auto_reconnect) {
             self.schedule_reconnect(reason);
         } else {
             let kind = if !is_network_connected() {
@@ -1883,60 +2009,85 @@ impl PlayerManager {
             } else {
                 "streamDropped"
             };
-            self.push_log(&format!("{reason}; auto-reconnect disabled or VOD ended"));
-            self.set_problem_telemetry("error", kind, reason);
-            self.emit_telemetry();
+            let why = if has_played { "auto-reconnect is off" } else { "the stream never started" };
+            self.push_log(&format!("{reason}; not reconnecting ({why})"));
+            self.fail_retryable(kind, reason);
         }
     }
 
+    /// Terminal error that the Retry action can recover from (P1-12).
+    fn fail_retryable(&self, kind: &str, message: &str) {
+        {
+            let mut st = self.state.lock();
+            st.started_at = None;
+            st.last_progress_at = None;
+            st.frozen_since = None;
+        }
+        self.set_problem_telemetry("error", kind, message);
+        {
+            let mut tel = self.telemetry.lock();
+            tel.reconnect_attempt = 0;
+            tel.can_retry = true;
+        }
+        self.emit_telemetry();
+    }
+
+    /// Schedules the next reconnect attempt on the restart executor: at most
+    /// `RECONNECT_MAX_ATTEMPTS`, 2-30 s apart. A VOD reloads at its last position, a live
+    /// channel at the live edge (P1-12).
     fn schedule_reconnect(self: &Arc<Self>, reason: &str) {
         let gen = self.generation.load(Ordering::SeqCst);
-        let (target_opt, delay_sec) = {
-            let mut st = self.state.lock();
-            let Some(t) = st.target.clone() else {
-                return;
-            };
-            st.reconnect_attempt += 1;
-            let delay = match st.reconnect_attempt {
-                1 => 3,
-                2 => 6,
-                3 => 10,
-                _ => 15,
-            };
-            st.last_progress_at = None;
-            st.started_at = Some(Instant::now());
-            (Some(t), delay)
-        };
-
-        let Some(target) = target_opt else {
-            return;
-        };
-
         let kind = if !is_network_connected() {
             "networkOffline"
         } else {
             "streamDropped"
         };
-        self.push_log(&format!("{reason}; reconnecting in {delay_sec}s"));
+        let (target, attempt, delay_sec) = {
+            let mut st = self.state.lock();
+            let Some(mut t) = st.target.clone() else {
+                return;
+            };
+            st.reconnect_attempt += 1;
+            let attempt = st.reconnect_attempt;
+            let Some(delay) = reconnect_delay_sec(attempt) else {
+                drop(st);
+                self.push_log(&format!("{reason}; gave up after {RECONNECT_MAX_ATTEMPTS} reconnect attempts"));
+                self.fail_retryable(
+                    kind,
+                    &format!("{reason}; could not reconnect after {RECONNECT_MAX_ATTEMPTS} attempts"),
+                );
+                return;
+            };
+            st.last_progress_at = None;
+            st.progress_since = None;
+            st.frozen_since = None;
+            st.started_at = Some(Instant::now());
+            if !t.is_live {
+                t.start_position_sec = st.resume_pos.or(t.start_position_sec);
+            }
+            (t, attempt, delay)
+        };
+
+        self.push_log(&format!(
+            "{reason}; reconnect attempt {attempt} of {RECONNECT_MAX_ATTEMPTS} in {delay_sec}s{}",
+            match target.start_position_sec {
+                Some(p) if !target.is_live => format!(" (resume at {p:.1}s)"),
+                _ => String::new(),
+            }
+        ));
         self.set_problem_telemetry(
             "reconnecting",
             kind,
-            &format!("{reason} — retrying in {delay_sec}s"),
+            &format!("{reason} — reconnecting in {delay_sec}s (attempt {attempt} of {RECONNECT_MAX_ATTEMPTS})"),
         );
+        self.telemetry.lock().reconnect_attempt = attempt;
         self.emit_telemetry();
 
-        let mgr = Arc::clone(self);
-        std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_secs(delay_sec));
-            if mgr.generation.load(Ordering::SeqCst) != gen || mgr.shutting_down.load(Ordering::SeqCst) {
-                return;
-            }
-            if let Ok(settings) = mgr.db.get_playback_settings() {
-                if let Some(hwnd) = mgr.host_pool.ensure_primary_hwnd() {
-                    let _ = mgr.start_mpv_playback(gen, hwnd, &target, &settings);
-                }
-            }
-        });
+        let (Ok(settings), Some(hwnd)) = (self.db.get_playback_settings(), self.host_pool.ensure_primary_hwnd()) else {
+            self.fail_retryable(kind, reason);
+            return;
+        };
+        self.queue_start(gen, Duration::from_secs(delay_sec), hwnd, target, settings);
     }
 
     pub fn stop_primary(&self) {
