@@ -32,7 +32,21 @@ pub fn scrub_sensitive(input: &str) -> String {
                 "${1}<redacted>@",
             ),
             (
-                Regex::new(r"(?i)(Authorization:\s*Bearer\s+)[^\s,;]+").unwrap(),
+                Regex::new(r"(?i)(\bAuthorization\s*:\s*(?:(?:Bearer|Basic|Digest|Token)\s+)?)[^\s,;]+")
+                    .unwrap(),
+                "${1}<redacted>",
+            ),
+            // Cookie and Set-Cookie header values (mpv's http-header-fields is comma-separated).
+            (
+                Regex::new(r"(?i)(\b(?:Set-)?Cookie\s*:\s*)[^\r\n,]+").unwrap(),
+                "${1}<redacted>",
+            ),
+            // Credentials as JSON fields, for example in a provider's error body.
+            (
+                Regex::new(
+                    r#"(?i)("(?:password|passwd|pass|username|user|token|tv_?token|edit_?code|cookie)"\s*:\s*")[^"]*"#,
+                )
+                .unwrap(),
                 "${1}<redacted>",
             ),
         ]
@@ -42,7 +56,38 @@ pub fn scrub_sensitive(input: &str) -> String {
     for (re, rep) in pats {
         out = re.replace_all(&out, *rep).into_owned();
     }
-    out
+    redact_short_xtream_paths(&redact_fragment_keys(&out))
+}
+
+/// Relay pairing and edit links carry their key and edit code in the fragment
+/// (`#k=<key>&c=<code>`, in either order): every `k=` and `c=` value of a fragment is redacted.
+fn redact_fragment_keys(input: &str) -> String {
+    static FRAGMENT: OnceLock<Regex> = OnceLock::new();
+    static PAIR: OnceLock<Regex> = OnceLock::new();
+    let fragment = FRAGMENT.get_or_init(|| Regex::new(r"#[^\s#]+").unwrap());
+    let pair = PAIR.get_or_init(|| Regex::new(r"(?i)([#&](?:k|c)=)[^&]*").unwrap());
+    fragment
+        .replace_all(input, |c: &regex::Captures| pair.replace_all(&c[0], "${1}<redacted>").into_owned())
+        .into_owned()
+}
+
+/// Xtream also serves streams without a type prefix: `http://host:port/<user>/<pass>/<id>.ts`.
+/// A two-segment path followed by a numeric stream id is treated as credentials, unless the
+/// first segment is a known prefix (already handled above) or a placeholder.
+fn redact_short_xtream_paths(input: &str) -> String {
+    static SHORT: OnceLock<Regex> = OnceLock::new();
+    let re = SHORT.get_or_init(|| {
+        Regex::new(r"(?i)(https?://[^/\s]+/)([^/\s?#]+)/([^/\s?#]+)/(\d+(?:\.[a-z0-9]{1,5})?)(\b|$)").unwrap()
+    });
+    re.replace_all(input, |c: &regex::Captures| {
+        let first = c[2].to_ascii_lowercase();
+        if matches!(first.as_str(), "live" | "movie" | "series" | "timeshift" | "<user>") {
+            c[0].to_string()
+        } else {
+            format!("{}<user>/<pass>/{}{}", &c[1], &c[4], &c[5])
+        }
+    })
+    .into_owned()
 }
 
 /// Scrubs credentials and collapses whitespace/newlines into single spaces for log lines.
@@ -186,6 +231,84 @@ mod tests {
         assert!(!mb.contains("user1"));
         assert!(!mb.contains("pass1"));
         assert!(mb.contains("https://<redacted>@tv.example/stream.ts"));
+    }
+
+    #[test]
+    fn masks_relay_fragments() {
+        let pair = scrub_sensitive("open https://relay.example/p/abc123#k=Zm9vYmFyS2V5 now");
+        assert!(!pair.contains("Zm9vYmFyS2V5"), "{pair}");
+        assert!(pair.contains("/p/abc123#k=<redacted>"), "{pair}");
+        let edit = scrub_sensitive("https://relay.example/e/s1#k=KEYVALUE&c=EDITCODE9");
+        assert!(!edit.contains("KEYVALUE") && !edit.contains("EDITCODE9"), "{edit}");
+        let edit2 = scrub_sensitive("https://relay.example/e/s1#c=EDITCODE9&k=KEYVALUE");
+        assert!(!edit2.contains("KEYVALUE") && !edit2.contains("EDITCODE9"), "{edit2}");
+    }
+
+    #[test]
+    fn masks_xtream_type_paths() {
+        for kind in ["live", "movie", "series", "timeshift"] {
+            let s = scrub_sensitive(&format!("http://tv.example:8080/{kind}/alice/s3cr3t/42.mkv"));
+            assert!(!s.contains("alice") && !s.contains("s3cr3t"), "{s}");
+            assert!(s.contains(&format!("/{kind}/<user>/<pass>/42.mkv")), "{s}");
+        }
+    }
+
+    #[test]
+    fn masks_short_xtream_paths() {
+        let s = scrub_sensitive("Opening http://tv.example:8080/alice/s3cr3t/1234.ts failed");
+        assert!(!s.contains("alice") && !s.contains("s3cr3t"), "{s}");
+        assert!(s.contains("http://tv.example:8080/<user>/<pass>/1234.ts failed"), "{s}");
+        let bare = scrub_sensitive("http://tv.example/alice/s3cr3t/1234");
+        assert!(!bare.contains("s3cr3t"), "{bare}");
+        // A placeholder is left as it is.
+        let done = scrub_sensitive("http://tv.example/live/<user>/<pass>/1.ts");
+        assert_eq!(done, "http://tv.example/live/<user>/<pass>/1.ts");
+    }
+
+    #[test]
+    fn masks_basic_auth_and_cookies() {
+        let s = scrub_sensitive("Authorization: Basic YWxpY2U6czNjcjN0");
+        assert!(!s.contains("YWxpY2U6czNjcjN0"), "{s}");
+        assert!(s.contains("Authorization: Basic <redacted>"), "{s}");
+        let c = scrub_sensitive("http-header-fields=Cookie: session=abc123; theme=dark,Origin: https://x");
+        assert!(!c.contains("abc123"), "{c}");
+        assert!(c.contains("Cookie: <redacted>,Origin: https://x"), "{c}");
+        let sc = scrub_sensitive("Set-Cookie: sid=zzz999; HttpOnly");
+        assert!(!sc.contains("zzz999"), "{sc}");
+    }
+
+    #[test]
+    fn masks_json_credential_fields() {
+        let s = scrub_sensitive(r#"{"user_info":{"username":"alice","password":"s3cr3t","status":"Active"}}"#);
+        assert!(!s.contains("alice") && !s.contains("s3cr3t"), "{s}");
+        assert!(s.contains(r#""status":"Active""#), "{s}");
+    }
+
+    #[test]
+    fn reqwest_errors_lose_their_url() {
+        // A connection to a port that was just freed is refused at once, giving a reqwest::Error
+        // that carries the URL.
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let err = rt
+            .block_on(async {
+                let client = reqwest::Client::builder()
+                    .timeout(std::time::Duration::from_secs(5))
+                    .build()
+                    .unwrap();
+                client.get(format!("http://127.0.0.1:{port}/live/alice/s3cr3t/1.ts")).send().await
+            })
+            .expect_err("a freed port refuses");
+        assert!(err.to_string().contains("s3cr3t"), "reqwest puts the URL in its message");
+        let app: crate::error::AppError = err.into();
+        let text = app.to_string();
+        assert!(!text.contains("s3cr3t") && !text.contains("alice") && !text.contains("127.0.0.1"), "{text}");
+        assert!(text.starts_with("Network error: "), "{text}");
+        let ipc = serde_json::to_string(&crate::error::AppError::Invalid(
+            "bad url http://tv.example/live/alice/s3cr3t/1.ts".into(),
+        ))
+        .unwrap();
+        assert!(!ipc.contains("s3cr3t"), "{ipc}");
     }
 
     #[test]
