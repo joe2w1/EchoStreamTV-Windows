@@ -1455,6 +1455,69 @@ impl Database {
         Ok(count)
     }
 
+    /// Series that an episode belongs to, from data the backend holds (P1-27): the M3U VOD row,
+    /// cached Xtream series details, and the episode's watch progress. Each is only used to add
+    /// lock checks, so a stale or extra entry can never make an episode easier to play.
+    pub fn episode_series_candidates(&self, source_id: &str, episode_id: &str) -> AppResult<Vec<String>> {
+        let conn = self.read_conn();
+        let mut out: Vec<String> = Vec::new();
+        let mut push = |s: String| {
+            if !s.is_empty() && !out.contains(&s) {
+                out.push(s);
+            }
+        };
+        if let Some(name) = conn
+            .query_row(
+                "SELECT series_name FROM vod_items WHERE id = ?1 AND source_id = ?2 AND kind = 'series'",
+                params![episode_id, source_id],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+        {
+            push(name);
+        }
+        let needle = format!("\"id\":{}", serde_json::to_string(episode_id)?);
+        let mut stmt = conn.prepare_cached(
+            "SELECT item_id, payload_json FROM vod_details_cache
+             WHERE source_id = ?1 AND kind = 'series' AND instr(payload_json, ?2) > 0",
+        )?;
+        let rows = stmt.query_map(params![source_id, needle], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        for row in rows {
+            let (series_id, payload) = row?;
+            if let Ok(detail) = serde_json::from_str::<VodSeriesDetail>(&payload) {
+                if detail.seasons.iter().flat_map(|s| s.episodes.iter()).any(|e| e.id == episode_id) {
+                    push(series_id);
+                }
+            }
+        }
+        let mut stmt = conn.prepare_cached(
+            "SELECT series_id FROM watch_progress
+             WHERE source_id = ?1 AND (item_key = ?2 OR stream_id = ?3) AND series_id <> ''",
+        )?;
+        let rows = stmt.query_map(
+            params![source_id, format!("episode:{source_id}:{episode_id}"), episode_id],
+            |r| r.get::<_, String>(0),
+        )?;
+        for sid in rows {
+            push(sid?);
+        }
+        Ok(out)
+    }
+
+    /// Whether any series of this source is locked.
+    pub fn source_has_locked_series(&self, source_id: &str) -> AppResult<bool> {
+        let conn = self.read_conn();
+        let prefix = format!("series:{source_id}:");
+        Ok(conn
+            .query_row(
+                "SELECT 1 FROM vod_locks WHERE substr(item_key, 1, length(?1)) = ?1 LIMIT 1",
+                params![prefix],
+                |_| Ok(true),
+            )
+            .optional()?
+            .unwrap_or(false))
+    }
+
     pub fn is_vod_locked(&self, item_key: &str) -> AppResult<bool> {
         let conn = self.read_conn();
         let exists: bool = conn
@@ -5289,6 +5352,52 @@ mod tests {
         assert_eq!(res.programs.len(), 3);
         let epg_order: Vec<&str> = res.programs.iter().map(|p| p.when_kind.as_str()).collect();
         assert_eq!(epg_order, vec!["now", "later", "past"]);
+    }
+
+    #[test]
+    fn episode_series_is_found_from_backend_data() {
+        let db = Database::open_in_memory().unwrap();
+        db.upsert_source(&make_test_source("s1")).unwrap();
+        assert!(db.episode_series_candidates("s1", "ep77").unwrap().is_empty());
+        assert!(!db.source_has_locked_series("s1").unwrap());
+
+        // Cached Xtream series detail.
+        let detail = VodSeriesDetail {
+            id: "9".into(),
+            name: "Locked Show".into(),
+            seasons: vec![VodSeason {
+                season: 1,
+                episodes: vec![VodEpisode { id: "ep77".into(), title: "Pilot".into(), ..Default::default() }],
+            }],
+            ..Default::default()
+        };
+        db.put_cached_vod_detail("series:s1:9", "s1", "series", "9", &detail, 1).unwrap();
+        // A similar id must not match ("ep7" is a prefix of "ep77").
+        assert!(db.episode_series_candidates("s1", "ep7").unwrap().is_empty());
+        assert_eq!(db.episode_series_candidates("s1", "ep77").unwrap(), vec!["9".to_string()]);
+        // Another source never matches.
+        db.upsert_source(&make_test_source("s2")).unwrap();
+        assert!(db.episode_series_candidates("s2", "ep77").unwrap().is_empty());
+
+        // Watch progress adds a candidate (frontend key format).
+        db.save_vod_resume(&VodResumeEntry {
+            item_key: "episode:s1:ep88".into(),
+            source_id: "s1".into(),
+            kind: "episode".into(),
+            stream_id: "ep88".into(),
+            series_id: "12".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(db.episode_series_candidates("s1", "ep88").unwrap(), vec!["12".to_string()]);
+
+        db.set_vod_locked("series:s1:9", true).unwrap();
+        assert!(db.source_has_locked_series("s1").unwrap());
+        assert!(!db.source_has_locked_series("s2").unwrap());
+        // "s1" must not match a source whose id merely starts with it.
+        db.set_vod_locked("series:s10:3", true).unwrap();
+        db.set_vod_locked("series:s1:9", false).unwrap();
+        assert!(!db.source_has_locked_series("s1").unwrap());
     }
 
     #[test]
