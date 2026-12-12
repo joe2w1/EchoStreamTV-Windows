@@ -910,6 +910,13 @@ impl PlayerManager {
             let _ = mpv.set_property_string("start", "none");
         }
 
+        // A reused core keeps the previous channel's aid/sid/aspect, so a remembered "audio
+        // track 2" would silence a channel with one track. Reset to the defaults the core was
+        // created with, then apply this channel's remembered preferences (P1-10).
+        let _ = mpv.set_property_string("aid", "auto");
+        let _ = mpv.set_property_string("sid", if settings.subtitles_default_on { "auto" } else { "no" });
+        Self::apply_aspect_mode(&mpv, &settings.aspect_mode);
+
         // Apply per-channel remembered audio/subtitle/aspect preferences
         if let Some(mem_key) = target.channel_ref.as_deref().or(target.channel_id.as_deref()) {
             let mem = self.load_channel_memory();
