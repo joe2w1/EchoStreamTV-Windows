@@ -72,56 +72,70 @@ pub fn parse_prefixes(typed: &str) -> Vec<String> {
     out
 }
 
-/// Group rules matching specs/group_rules.json
+/// US category rule aligned 1:1 with `CategoryFilter.kt` (`isUsCategory`).
 pub fn is_us_category(name: &str) -> bool {
-    let up = name.trim().to_uppercase();
-    if up.is_empty() {
+    let upper = name.trim().to_ascii_uppercase();
+    // Turkish "ULUSAL" (national) contains "USA".
+    if upper.is_empty() || upper.contains("ULUSAL") {
         return false;
     }
-    if up.contains("USB") {
-        return false;
+    if upper.contains("USA") {
+        return true;
     }
-    static US_RE: OnceLock<Regex> = OnceLock::new();
-    let re = US_RE.get_or_init(|| {
-        Regex::new(r"(?:^|[^A-Z0-9])(?:US|USA)(?:$|[^A-Z0-9])").unwrap()
-    });
-    re.is_match(&up)
+    if let Some((before_bar, _)) = upper.split_once('|') {
+        return before_bar.trim() == "US";
+    }
+    false
 }
 
+/// Group quick-pick preset filter aligned 1:1 with `CategoryFilter.kt` (`presetIncludes`).
 pub fn group_preset_includes(preset: &str, name: &str) -> bool {
-    match preset {
-        "all" => true,
-        "none" => false,
-        "us" => is_us_category(name),
-        "us_sports" => {
-            if !is_us_category(name) {
-                return false;
-            }
-            let up = name.to_uppercase();
-            ["SPORT", "ESPN", "FANDUEL", "BALLY", "NFL", "NBA", "MLB", "NHL", "MLS", "SEC ", "BTN", "ACC", "GOLF", "TENNIS", "FOX SPORTS", "CBS SPORTS", "NBC SPORTS"]
-                .iter()
-                .any(|k| up.contains(k))
-        }
-        "us_movies" => {
-            if !is_us_category(name) {
-                return false;
-            }
-            let up = name.to_uppercase();
-            ["MOVIE", "CINEMA", "HBO", "SHOWTIME", "STARZ", "CINEMAX", "MGM", "AMC", "FILM", "HALLMARK", "TCM"]
-                .iter()
-                .any(|k| up.contains(k))
-        }
-        "us_ppv" => {
-            if !is_us_category(name) {
-                return false;
-            }
-            let up = name.to_uppercase();
-            ["PPV", "PAY PER VIEW", "BOXING", "UFC", "MMA", "FIGHT"]
-                .iter()
-                .any(|k| up.contains(k))
-        }
-        _ => false,
+    if preset == "all" {
+        return true;
     }
+    if preset == "none" || !is_us_category(name) {
+        return false;
+    }
+    let upper = name.to_ascii_uppercase();
+    let words: &[&str] = match preset {
+        "us" => return true,
+        "us_sports" => &[
+            "SPORT",
+            "ESPN",
+            "NFL",
+            "NBA",
+            "MLB",
+            "NHL",
+            "NCAA",
+            "UFC",
+            "FANDUEL",
+            "GOLF",
+            "TENNIS",
+            "BOXING",
+            "WWE",
+            "NASCAR",
+            "RACING",
+            "DAZN",
+            "BEIN",
+            "SEC NETWORK",
+            "BIG TEN",
+        ],
+        "us_movies" => &[
+            "MOVIE",
+            "CINEMA",
+            "FILM",
+            "HBO",
+            "CINEMAX",
+            "SHOWTIME",
+            "STARZ",
+            "EPIX",
+            "MGM",
+            "TCM",
+        ],
+        "us_ppv" => &["PPV", "PAY PER VIEW", "EVENT"],
+        _ => return false,
+    };
+    words.iter().any(|k| upper.contains(k))
 }
 
 #[cfg(test)]

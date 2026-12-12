@@ -44,6 +44,7 @@ pub struct SourceSummary {
     pub server_offset_sec: i32,
     pub has_epg_url: bool,
     pub channel_count: usize,
+    pub vod_count: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -52,6 +53,8 @@ pub struct XtreamCredentials {
     pub server: String,
     pub username: String,
     pub password: String,
+    #[serde(default)]
+    pub epg_url: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -75,6 +78,8 @@ pub struct ChannelGroup {
     pub source_id: String,
     pub raw_id: String,
     pub name: String,
+    #[serde(default)]
+    pub display_name: String,
     pub order_index: i32,
     pub is_hidden: bool,
     pub channel_count: usize,
@@ -146,14 +151,14 @@ pub struct NameCleanupConfig {
 impl Default for NameCleanupConfig {
     fn default() -> Self {
         Self {
-            country_prefixes: true,
+            country_prefixes: false,
             prefixes: Vec::new(),
         }
     }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct PlaybackSettings {
     pub hwdec: String,
     pub audio_device: String,
@@ -164,32 +169,66 @@ pub struct PlaybackSettings {
     pub single_connection_release: bool,
     pub audio_delay_ms: i32,
     pub pause_on_minimize: bool,
+    pub buffer_size_mb: u32,
+    pub network_timeout_sec: u32,
+    pub auto_reconnect: bool,
+    pub aspect_mode: String,
+    pub preferred_audio_lang: String,
+    pub preferred_sub_lang: String,
+    pub subtitles_default_on: bool,
+    pub buffer_preset: String,
+    pub sub_font: String,
+    pub sub_font_size: u32,
+    pub sub_color: String,
 }
 
 impl Default for PlaybackSettings {
     fn default() -> Self {
         Self {
-            hwdec: "auto-safe".to_string(),
+            hwdec: "d3d11va-copy,auto-safe,no".to_string(),
             audio_device: "auto".to_string(),
             audio_exclusive: false,
             audio_passthrough: false,
             deinterlace: "auto".to_string(),
             default_format: "ts".to_string(),
-            single_connection_release: true,
+            single_connection_release: false,
             audio_delay_ms: 0,
             pause_on_minimize: false,
+            buffer_size_mb: 64,
+            network_timeout_sec: 20,
+            auto_reconnect: true,
+            aspect_mode: "fit".to_string(),
+            preferred_audio_lang: String::new(),
+            preferred_sub_lang: String::new(),
+            subtitles_default_on: false,
+            buffer_preset: "BALANCED".to_string(),
+            sub_font: String::new(),
+            sub_font_size: 48,
+            sub_color: "#FFFFFFFF".to_string(),
         }
     }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct AudioDeviceInfo {
+    pub name: String,
+    pub description: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
 pub struct DisplaySettings {
     pub text_scale: f32,
     pub high_contrast: bool,
     pub safe_zone_overlay: bool,
     pub hud_timeout_sec: u32,
     pub auto_refresh_hours: u32,
+    pub global_epg_offset_minutes: i32,
+    pub parental_lock_settings: bool,
+    pub parental_lock_vod: bool,
+    #[serde(default)]
+    pub inactivity_timeout_min: u32,
 }
 
 impl Default for DisplaySettings {
@@ -199,9 +238,26 @@ impl Default for DisplaySettings {
             high_contrast: false,
             safe_zone_overlay: false,
             hud_timeout_sec: 5,
-            auto_refresh_hours: 12,
+            auto_refresh_hours: 6,
+            global_epg_offset_minutes: 0,
+            parental_lock_settings: false,
+            parental_lock_vod: false,
+            inactivity_timeout_min: 0,
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CatalogStats {
+    pub source_count: usize,
+    pub group_count: usize,
+    pub channel_count: usize,
+    pub hidden_channel_count: usize,
+    pub vod_movie_count: usize,
+    pub vod_series_count: usize,
+    pub epg_program_count: usize,
+    pub data_dir: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -223,7 +279,7 @@ pub struct VodCategory {
     pub name: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VodTitle {
     pub id: String,
@@ -234,9 +290,13 @@ pub struct VodTitle {
     pub ext: String,
     pub plot: String,
     pub is_series: bool,
+    #[serde(default)]
+    pub category_id: String,
+    #[serde(default)]
+    pub added: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VodMovieDetail {
     pub id: String,
@@ -252,9 +312,23 @@ pub struct VodMovieDetail {
     pub ext: String,
     pub picture: String,
     pub sound: String,
+    #[serde(default)]
+    pub duration_secs: i32,
+    #[serde(default)]
+    pub audio_language: String,
+    #[serde(default)]
+    pub audio_languages: Vec<String>,
+    #[serde(default)]
+    pub subtitles: Vec<String>,
+    #[serde(default)]
+    pub country: String,
+    #[serde(default)]
+    pub backdrop: String,
+    #[serde(default)]
+    pub release_date: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VodEpisode {
     pub id: String,
@@ -264,16 +338,20 @@ pub struct VodEpisode {
     pub duration: String,
     pub num: i32,
     pub image: String,
+    #[serde(default)]
+    pub season: i32,
+    #[serde(default)]
+    pub duration_secs: i32,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VodSeason {
     pub season: i32,
     pub episodes: Vec<VodEpisode>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VodSeriesDetail {
     pub id: String,
@@ -286,9 +364,15 @@ pub struct VodSeriesDetail {
     pub rating: String,
     pub poster: String,
     pub seasons: Vec<VodSeason>,
+    #[serde(default)]
+    pub backdrop: String,
+    #[serde(default)]
+    pub episode_run_time: i32,
+    #[serde(default)]
+    pub release_date: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VodResumeEntry {
     pub item_key: String,
@@ -296,6 +380,26 @@ pub struct VodResumeEntry {
     pub position_sec: f64,
     pub duration_sec: f64,
     pub updated_at_ms: i64,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub stream_id: String,
+    #[serde(default)]
+    pub ext: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub subtitle: String,
+    #[serde(default)]
+    pub poster_url: String,
+    #[serde(default)]
+    pub finished: bool,
+    #[serde(default)]
+    pub series_id: String,
+    #[serde(default)]
+    pub season: i32,
+    #[serde(default)]
+    pub episode: i32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -321,4 +425,97 @@ pub struct ChannelEditInput {
     pub custom_name: Option<String>,
     pub group_order: Option<i32>,
     pub is_locked: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VodLanguageCount {
+    pub code: String,
+    pub label: String,
+    pub count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VodTitlePage {
+    pub items: Vec<VodTitle>,
+    pub total: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChannelSearchHit {
+    pub channel: ChannelItem,
+    pub hidden_badge: Option<String>,
+    pub rank: i32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupSearchHit {
+    pub group: ChannelGroup,
+    pub rank: i32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VodSearchHit {
+    pub source_id: String,
+    pub item: VodTitle,
+    pub category_name: String,
+    pub rank: i32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EpgSearchHit {
+    pub program: EpgProgram,
+    pub channel_id: String,
+    pub channel_name: String,
+    pub channel_logo: String,
+    pub catchup_days: i32,
+    pub when_kind: String,
+    pub time_label: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UnifiedSearchResults {
+    pub query: String,
+    pub elapsed_ms: f64,
+    pub channels: Vec<ChannelSearchHit>,
+    pub groups: Vec<GroupSearchHit>,
+    pub movies: Vec<VodSearchHit>,
+    pub series: Vec<VodSearchHit>,
+    pub programs: Vec<EpgSearchHit>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MultiViewSlotStatusInfo {
+    pub index: usize,
+    pub channel_id: Option<String>,
+    pub status: String,
+    pub label: String,
+    pub is_problem: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MultiViewPersistedState {
+    pub layout: String,
+    pub channel_ids: Vec<Option<String>>,
+    pub audio_tile: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScheduleRecordingInput {
+    pub channel_id: String,
+    pub title: String,
+    pub start_utc_ms: i64,
+    pub stop_utc_ms: i64,
+    pub pre_pad_sec: Option<i64>,
+    pub post_pad_sec: Option<i64>,
+    pub repeat_rule: Option<String>,
 }

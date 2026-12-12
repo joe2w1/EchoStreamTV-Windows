@@ -1,6 +1,9 @@
 import { api } from "../api/tauri";
+import logoIcon from "../assets/logo-icon.png";
 import { store } from "../state/store";
+import { earliestExpiringSource, expiryBadgeText } from "../utils/accountExpiry";
 import { el } from "../utils/dom";
+import { openAccountExpiryModal } from "./AccountModal";
 
 export function createTitleBar(onToggleFullscreen: () => void): HTMLElement {
   const bar = el("header", "titlebar");
@@ -8,11 +11,19 @@ export function createTitleBar(onToggleFullscreen: () => void): HTMLElement {
 
   const left = el("div", "titlebar-left");
   left.setAttribute("data-tauri-drag-region", "");
-  const dot = el("span", "brand-dot");
-  const title = el("span");
-  title.append("EchoStream", el("span", "brand-accent", "TV"));
+  const logoImg = el("img", "brand-icon-img") as HTMLImageElement;
+  logoImg.src = logoIcon;
+  logoImg.alt = "EchoStreamTV";
+  logoImg.draggable = false;
+  const wordmark = el("span", "brand-wordmark");
+  wordmark.append("Echo", el("span", "brand-wordmark-accent", "StreamTV"));
   const badge = el("span", "titlebar-source-badge", "No source");
-  left.append(dot, title, badge);
+  const expiryBadge = el("button", "titlebar-source-badge hidden") as HTMLButtonElement;
+  expiryBadge.style.background = "rgba(245,158,11,0.18)";
+  expiryBadge.style.border = "1px solid rgba(245,158,11,0.55)";
+  expiryBadge.style.color = "#fbbf24";
+  expiryBadge.style.cursor = "pointer";
+  left.append(logoImg, wordmark, badge, expiryBadge);
 
   const controls = el("div", "titlebar-controls");
   const fsBtn = el("button", "win-btn", "⛶");
@@ -51,7 +62,20 @@ export function createTitleBar(onToggleFullscreen: () => void): HTMLElement {
     } else {
       badge.textContent = primary.name;
     }
-  });
+
+    const expiring = earliestExpiringSource(s.sources);
+    if (expiring && expiring.expiryEpoch != null) {
+      expiryBadge.textContent = expiryBadgeText(expiring.expiryEpoch);
+      expiryBadge.classList.remove("hidden");
+      expiryBadge.onclick = () =>
+        openAccountExpiryModal(expiring, () =>
+          store.set({ drawerOpen: true, settingsTab: "account" })
+        );
+    } else {
+      expiryBadge.classList.add("hidden");
+      expiryBadge.onclick = null;
+    }
+  }, ["sources", "installerSetupMode"]);
 
   return bar;
 }

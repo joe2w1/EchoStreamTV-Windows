@@ -1,6 +1,7 @@
 import { api } from "../api/tauri";
 import { store } from "../state/store";
 import type { IncomingPairingAccount, PairingSessionInfo, SourceSummary } from "../types";
+import { expiryDateText, expiryNoticeTitle } from "../utils/accountExpiry";
 import { appendTrustedSvg, clear, el, showToast } from "../utils/dom";
 
 export type AccountModalMode = "xtream" | "m3u" | "qr";
@@ -79,7 +80,7 @@ export function openAddAccountModal(initialMode: AccountModalMode = "xtream", on
         saveBtn.disabled = true;
         status.textContent = "Saving securely to Windows Credential Manager...";
         try {
-          await api.addXtreamSource(
+          const src = await api.addXtreamSource(
             nameIn.value,
             srvIn.value,
             usrIn.value,
@@ -87,7 +88,11 @@ export function openAddAccountModal(initialMode: AccountModalMode = "xtream", on
             store.get().sources.length === 0
           );
           await store.reloadCatalogData();
-          showToast("Xtream account added", "ok");
+          if (src.channelCount === 0 && src.vodCount === 0) {
+            showToast("Xtream saved, but 0 items synced. Use ↻ Refresh in Settings to retry.", "warn");
+          } else {
+            showToast(`Xtream added: ${src.channelCount} live, ${src.vodCount} VOD synced`, "ok");
+          }
           close();
           onDone?.();
         } catch (err) {
@@ -112,14 +117,18 @@ export function openAddAccountModal(initialMode: AccountModalMode = "xtream", on
         saveBtn.disabled = true;
         status.textContent = "Downloading and encrypting playlist...";
         try {
-          await api.addM3uSource(
+          const src = await api.addM3uSource(
             nameIn.value,
             m3uIn.value,
             epgIn.value,
             store.get().sources.length === 0
           );
           await store.reloadCatalogData();
-          showToast("M3U playlist added", "ok");
+          if (src.channelCount === 0 && src.vodCount === 0) {
+            showToast("M3U saved, but 0 channels synced. Use ↻ Refresh in Settings to retry.", "warn");
+          } else {
+            showToast(`M3U added: ${src.channelCount} live, ${src.vodCount} VOD synced`, "ok");
+          }
           close();
           onDone?.();
         } catch (err) {
@@ -142,16 +151,44 @@ export function openAddAccountModal(initialMode: AccountModalMode = "xtream", on
       const linkHint = el("p", "panel-subtitle");
       linkHint.style.wordBreak = "break-all";
 
-      const refreshBtn = el("button", "btn-glass", "↻ New QR Code");
+      const linkRow = el("div", "transport-controls");
+      linkRow.style.justifyContent = "center";
+      linkRow.style.flexWrap = "wrap";
+      const linkBtn = el("a", "btn-glass", "Open Pairing Link") as HTMLAnchorElement;
+      linkBtn.target = "_blank";
+      linkBtn.rel = "noopener noreferrer";
+      linkBtn.style.textDecoration = "none";
+      linkBtn.classList.add("hidden");
+
+      const copyLinkBtn = el("button", "btn-glass", "📋 Copy Link");
+      copyLinkBtn.classList.add("hidden");
+
+      const refreshBtn = el("button", "btn-glass", "↻ New QR Code") as HTMLButtonElement;
 
       const startQr = async () => {
         if (pollTimer !== null) window.clearInterval(pollTimer);
+        refreshBtn.disabled = true;
+        clear(qrBox);
+        linkBtn.classList.add("hidden");
+        copyLinkBtn.classList.add("hidden");
         status.textContent = "Generating encrypted pairing session...";
         try {
           session = await api.startRelayPairing();
           appendTrustedSvg(qrBox, session.qrSvg);
-          linkHint.textContent = "Scan with your phone camera (encryption key stays in #fragment).";
-          status.textContent = "Waiting for phone submission...";
+          linkHint.textContent = session.linkUrl;
+          linkBtn.href = session.linkUrl;
+          linkBtn.classList.remove("hidden");
+          copyLinkBtn.classList.remove("hidden");
+          copyLinkBtn.onclick = async () => {
+            if (!session) return;
+            try {
+              await navigator.clipboard.writeText(session.linkUrl);
+              showToast("Pairing link copied to clipboard", "ok");
+            } catch {
+              showToast("Could not copy link", "warn");
+            }
+          };
+          status.textContent = "Scan QR or open/copy the pairing link above. Waiting for submission...";
 
           pollTimer = window.setInterval(async () => {
             if (!session) return;
@@ -171,11 +208,14 @@ export function openAddAccountModal(initialMode: AccountModalMode = "xtream", on
           }, 3000);
         } catch (err) {
           status.textContent = `Relay error: ${err}`;
+        } finally {
+          refreshBtn.disabled = false;
         }
       };
 
-      refreshBtn.onclick = startQr;
-      body.append(qrBox, status, linkHint, refreshBtn);
+      refreshBtn.onclick = () => void startQr();
+      linkRow.append(linkBtn, copyLinkBtn, refreshBtn);
+      body.append(qrBox, status, linkHint, linkRow);
       void startQr();
     }
   };
@@ -183,7 +223,10 @@ export function openAddAccountModal(initialMode: AccountModalMode = "xtream", on
   renderMode();
   card.append(header, tabs, body);
   backdrop.appendChild(card);
-  store.pushModal("account");
+  backdrop.onclick = (e) => {
+    if (e.target === backdrop) close();
+  };
+  store.pushModal("account", close);
   document.body.appendChild(backdrop);
 }
 
@@ -221,13 +264,16 @@ export function openConfirmIncomingAccountModal(
     addExtraBtn.disabled = true;
     primaryBtn.disabled = true;
     try {
-      if (acc.kind === "xtream") {
-        await api.addXtreamSource("", acc.server, acc.username, acc.password, makePrimary);
-      } else {
-        await api.addM3uSource("", acc.playlistUrl, "", makePrimary);
-      }
+      const src =
+        acc.kind === "xtream"
+          ? await api.addXtreamSource("", acc.server, acc.username, acc.password, makePrimary)
+          : await api.addM3uSource("", acc.playlistUrl, "", makePrimary);
       await store.reloadCatalogData();
-      showToast("Account saved to Windows Credential Manager", "ok");
+      if (src.channelCount === 0 && src.vodCount === 0) {
+        showToast("Account saved, but 0 items synced. Use ↻ Refresh in Settings to retry.", "warn");
+      } else {
+        showToast(`Account saved: ${src.channelCount} live, ${src.vodCount} VOD synced`, "ok");
+      }
       close();
       onDone?.();
     } catch (err) {
@@ -242,7 +288,7 @@ export function openConfirmIncomingAccountModal(
   row.append(discardBtn, addExtraBtn, primaryBtn);
   card.append(desc, row);
   backdrop.appendChild(card);
-  store.pushModal("confirm-account");
+  store.pushModal("confirm-account", close);
   document.body.appendChild(backdrop);
   window.setTimeout(() => discardBtn.focus(), 20);
 }
@@ -270,6 +316,15 @@ export function openEditSourceModal(src: SourceSummary, onDone: () => void): voi
   refIn.value = src.referrer;
   refIn.placeholder = "Custom HTTP Referrer (optional)";
 
+  const epgIn = el("input", "input-field") as HTMLInputElement;
+  epgIn.placeholder = src.hasEpgUrl
+    ? "XMLTV EPG URL (configured — enter new URL to replace)"
+    : "XMLTV EPG URL (optional, http://... or https://...)";
+  let epgTouched = false;
+  epgIn.oninput = () => {
+    epgTouched = true;
+  };
+
   const row = el("div", "transport-controls");
   row.style.justifyContent = "flex-end";
   const cancelBtn = el("button", "btn-glass", "Cancel");
@@ -282,17 +337,26 @@ export function openEditSourceModal(src: SourceSummary, onDone: () => void): voi
 
   cancelBtn.onclick = close;
   saveBtn.onclick = async () => {
-    await api.updateSource(
-      src.id,
-      nameIn.value,
-      Number(offsetIn.value) || 0,
-      uaIn.value,
-      refIn.value
-    );
-    await store.reloadCatalogData();
-    showToast("Source updated", "ok");
-    close();
-    onDone();
+    saveBtn.disabled = true;
+    try {
+      await api.updateSource(
+        src.id,
+        nameIn.value,
+        Number(offsetIn.value) || 0,
+        uaIn.value,
+        refIn.value
+      );
+      if (epgTouched) {
+        await api.updateSourceEpgUrl(src.id, epgIn.value.trim());
+      }
+      await store.reloadCatalogData();
+      showToast("Source updated", "ok");
+      close();
+      onDone();
+    } catch (err) {
+      showToast(`Failed to update source: ${err}`, "error");
+      saveBtn.disabled = false;
+    }
   };
 
   row.append(cancelBtn, saveBtn);
@@ -305,10 +369,68 @@ export function openEditSourceModal(src: SourceSummary, onDone: () => void): voi
     uaIn,
     el("label", "panel-subtitle", "Referrer"),
     refIn,
-    row
+    el("label", "panel-subtitle", "XMLTV EPG URL"),
+    epgIn
   );
+  if (src.sourceType === "xtream") {
+    const clearEpgBtn = el("button", "btn-glass", "Clear Custom EPG");
+    clearEpgBtn.onclick = () => {
+      epgIn.value = "";
+      epgTouched = true;
+    };
+    card.appendChild(clearEpgBtn);
+  }
+  card.appendChild(row);
 
   backdrop.appendChild(card);
-  store.pushModal("edit-source");
+  backdrop.onclick = (e) => {
+    if (e.target === backdrop) close();
+  };
+  store.pushModal("edit-source", close);
+  document.body.appendChild(backdrop);
+}
+
+export function openAccountExpiryModal(
+  src: SourceSummary,
+  onManageAccounts: () => void
+): void {
+  const backdrop = el("div", "modal-backdrop");
+  const card = el("div", "modal-card glass-panel");
+
+  const close = () => {
+    backdrop.remove();
+    store.popModal("account-expiry");
+  };
+
+  const title =
+    src.expiryEpoch != null ? expiryNoticeTitle(src.expiryEpoch) : "Account Expiring";
+  const dateStr =
+    src.expiryEpoch != null ? expiryDateText(src.expiryEpoch) : "Unknown";
+
+  card.append(
+    el("h3", "panel-title", title),
+    el("p", "panel-subtitle", `Source: ${src.name}`),
+    el("p", "panel-subtitle", `Expiry date: ${dateStr}`)
+  );
+
+  const row = el("div", "transport-controls");
+  row.style.justifyContent = "flex-end";
+  const manageBtn = el("button", "btn-glass", "Manage Accounts");
+  const okBtn = el("button", "btn-primary", "OK");
+
+  manageBtn.onclick = () => {
+    close();
+    onManageAccounts();
+  };
+  okBtn.onclick = close;
+
+  row.append(manageBtn, okBtn);
+  card.appendChild(row);
+
+  backdrop.appendChild(card);
+  backdrop.onclick = (e) => {
+    if (e.target === backdrop) close();
+  };
+  store.pushModal("account-expiry", close);
   document.body.appendChild(backdrop);
 }

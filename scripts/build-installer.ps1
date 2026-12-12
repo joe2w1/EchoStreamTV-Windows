@@ -5,10 +5,14 @@ $env:PATH = "$env:USERPROFILE\.cargo\bin;C:\Program Files\nodejs;" + $env:PATH
 
 & "$PSScriptRoot\fetch-libmpv.ps1"
 
-Set-Location $Root
-& npm.cmd run build
-if ($LASTEXITCODE -ne 0) { throw "Frontend build failed" }
+$TauriConfPath = Join-Path $Root "src-tauri\tauri.conf.json"
+$TauriConf = Get-Content -Path $TauriConfPath -Raw | ConvertFrom-Json
+$AppVersion = $TauriConf.version
+if (-not $AppVersion) {
+  throw "Could not read version from $TauriConfPath"
+}
 
+Set-Location $Root
 & npx.cmd tauri build --bundles nsis
 if ($LASTEXITCODE -ne 0) { throw "Tauri NSIS build failed" }
 
@@ -16,9 +20,18 @@ $NsisOut = Join-Path $Root "src-tauri\target\release\bundle\nsis"
 $InstallerDir = Join-Path $Root "installer"
 New-Item -ItemType Directory -Force -Path $InstallerDir | Out-Null
 
-$SetupExe = Get-ChildItem -Path $NsisOut -Filter "*-setup.exe" | Select-Object -First 1
+$SetupExe = Get-ChildItem -Path $NsisOut -Filter "*_${AppVersion}_*-setup.exe" -File -ErrorAction SilentlyContinue |
+  Sort-Object LastWriteTimeUtc -Descending |
+  Select-Object -First 1
+
 if (-not $SetupExe) {
-  throw "No *-setup.exe found in $NsisOut"
+  $SetupExe = Get-ChildItem -Path $NsisOut -Filter "*${AppVersion}*-setup.exe" -File -ErrorAction SilentlyContinue |
+    Sort-Object LastWriteTimeUtc -Descending |
+    Select-Object -First 1
+}
+
+if (-not $SetupExe) {
+  throw "No version-matched (*${AppVersion}*-setup.exe) installer found in $NsisOut"
 }
 
 $Dest = Join-Path $InstallerDir $SetupExe.Name

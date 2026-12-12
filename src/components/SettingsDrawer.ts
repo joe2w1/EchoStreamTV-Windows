@@ -1,10 +1,13 @@
 import { save } from "@tauri-apps/plugin-dialog";
+import logoHorizontal from "../assets/logo-horizontal.png";
 import { api } from "../api/tauri";
 import { defaultKeybindings, formatKeyCode, SHORTCUT_DEFS } from "../state/shortcuts";
 import { SettingsTab, store } from "../state/store";
-import { clear, el, showToast } from "../utils/dom";
+import type { CatalogStats, ChannelItem } from "../types";
+import { expiryBadgeText, shouldWarnExpiry } from "../utils/accountExpiry";
+import { clear, el, formatTime, showToast } from "../utils/dom";
 import { openAddAccountModal, openEditSourceModal } from "./AccountModal";
-import { promptParentalPin } from "./PinModal";
+import { promptParentalPin, promptPinEntryModal } from "./PinModal";
 import { openRemoteEditModal } from "./RemoteEditModal";
 
 export function createSettingsDrawer(): HTMLElement {
@@ -14,10 +17,13 @@ export function createSettingsDrawer(): HTMLElement {
   const titleWrap = el("div");
   titleWrap.append(
     el("h2", "panel-title", "Settings"),
-    el("p", "panel-subtitle", "Accounts, hardware playback, guide tools, shortcuts & safety")
+    el("p", "panel-subtitle", "Accounts, hardware playback, guide tools, shortcuts, safety & diagnostics")
   );
   const closeBtn = el("button", "btn-glass", "✕ Close");
-  closeBtn.onclick = () => store.set({ drawerOpen: false });
+  closeBtn.onclick = () => {
+    cancelActiveRebind();
+    store.set({ drawerOpen: false });
+  };
   header.append(titleWrap, closeBtn);
 
   const tabsRow = el("div", "drawer-tabs");
@@ -30,9 +36,33 @@ export function createSettingsDrawer(): HTMLElement {
     ["guide", "Guide & Backup"],
     ["shortcuts", "Input & Shortcuts"],
     ["display", "Display & Safety"],
+    ["about", "About & Diagnostics"],
   ];
 
+  let groupSearchQuery = "";
+  let hiddenExpanded = false;
+  let sleepCountdownTimer: number | null = null;
+  let activeRebindCleanup: (() => void) | null = null;
+
+  const cancelActiveRebind = () => {
+    if (activeRebindCleanup) {
+      const fn = activeRebindCleanup;
+      activeRebindCleanup = null;
+      fn();
+    }
+  };
+  window.addEventListener("beforeunload", cancelActiveRebind);
+
+  const clearTimers = () => {
+    cancelActiveRebind();
+    if (sleepCountdownTimer !== null) {
+      window.clearInterval(sleepCountdownTimer);
+      sleepCountdownTimer = null;
+    }
+  };
+
   const render = () => {
+    clearTimers();
     const s = store.get();
     drawer.classList.toggle("hidden", !s.drawerOpen);
     if (!s.drawerOpen) return;
@@ -49,19 +79,95 @@ export function createSettingsDrawer(): HTMLElement {
     else if (s.settingsTab === "playback") renderPlaybackTab();
     else if (s.settingsTab === "guide") renderGuideTab();
     else if (s.settingsTab === "shortcuts") renderShortcutsTab();
-    else renderDisplayTab();
+    else if (s.settingsTab === "display") renderDisplayTab();
+    else renderAboutTab();
+  };
+
+  const buildDiagnosticsText = async (): Promise<string> => {
+    const [lines, stats, logPath] = await Promise.all([
+      api.getPlayerLogs().catch(() => [] as string[]),
+      api.getCatalogStats().catch(() => null),
+      api.getPlaybackLogPath().catch(() => ""),
+    ]);
+    const headerLines = [
+      "=== EchoStreamTV Diagnostics ===",
+      `Exported: ${new Date().toISOString()}`,
+      `Playback Log Path: ${logPath || "Unknown"}`,
+    ];
+    if (stats) {
+      headerLines.push(
+        `Sources: ${stats.sourceCount} | Groups: ${stats.groupCount} | Channels: ${stats.channelCount} (Hidden: ${stats.hiddenChannelCount})`,
+        `VOD Movies: ${stats.vodMovieCount} | VOD Series: ${stats.vodSeriesCount} | EPG Programs: ${stats.epgProgramCount}`,
+        `Data Directory: ${stats.dataDir}`
+      );
+    }
+    headerLines.push("", "=== Scrubbed Playback Logs ===", lines.length ? lines.join("\n") : "No logs recorded yet.");
+    return headerLines.join("\n");
+  };
+
+  const copyDiagnostics = async () => {
+    try {
+      const text = await buildDiagnosticsText();
+      await navigator.clipboard.writeText(text);
+      showToast("Diagnostics copied to clipboard", "ok");
+    } catch {
+      showToast("Failed to copy diagnostics", "warn");
+    }
+  };
+
+  const exportDiagnostics = async () => {
+    const path = await save({
+      defaultPath: "echostream-diagnostics.txt",
+      filters: [{ name: "Text", extensions: ["txt", "log"] }],
+    });
+    if (!path) return;
+    try {
+      const text = await buildDiagnosticsText();
+      await api.writeExportFile(path, text);
+      showToast("Diagnostics exported", "ok");
+    } catch (err) {
+      showToast(`Export failed: ${err}`, "error");
+    }
+  };
+
+  const refreshAllActiveSources = async (btn?: HTMLButtonElement) => {
+    const active = store.get().sources.filter((x) => x.isActive);
+    if (!active.length) {
+      showToast("No active sources to refresh", "warn");
+      return;
+    }
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = "Syncing all...";
+    }
+    let okCount = 0;
+    for (const src of active) {
+      try {
+        await api.refreshSourceCatalog(src.id);
+        okCount++;
+      } catch (err) {
+        showToast(`Failed to refresh ${src.name}: ${err}`, "error");
+      }
+    }
+    await store.reloadCatalogData();
+    showToast(`Refreshed ${okCount}/${active.length} active source(s)`, okCount > 0 ? "ok" : "warn");
   };
 
   const renderAccountsTab = () => {
     const s = store.get();
     const topActions = el("div", "transport-controls");
+    topActions.style.flexWrap = "wrap";
+
     const addXc = el("button", "btn-primary", "+ Add Xtream");
     addXc.onclick = () => openAddAccountModal("xtream", render);
     const addM3u = el("button", "btn-glass", "+ Add M3U");
     addM3u.onclick = () => openAddAccountModal("m3u", render);
     const addQr = el("button", "btn-glass", "📱 Link via Phone QR");
     addQr.onclick = () => openAddAccountModal("qr", render);
-    topActions.append(addXc, addM3u, addQr);
+    const refreshAllBtn = el("button", "btn-glass", "↻ Refresh All Accounts & EPG");
+    refreshAllBtn.onclick = () => void refreshAllActiveSources(refreshAllBtn);
+
+    topActions.append(addXc, addM3u, addQr, refreshAllBtn);
     body.appendChild(topActions);
 
     if (!s.sources.length) {
@@ -73,21 +179,63 @@ export function createSettingsDrawer(): HTMLElement {
       const card = el("div", "setting-card");
       const top = el("div", "setting-row");
       const left = el("div");
+      const titleLine = el("div");
+      titleLine.style.display = "flex";
+      titleLine.style.alignItems = "center";
+      titleLine.style.gap = "8px";
+      titleLine.style.flexWrap = "wrap";
+      titleLine.appendChild(el("strong", undefined, `${src.name}${src.isPrimary ? " (Primary)" : ""}`));
+
+      const epgBadge = el(
+        "span",
+        "titlebar-source-badge",
+        src.hasEpgUrl || src.sourceType === "xtream" ? "EPG ✓" : "No EPG"
+      );
+      titleLine.appendChild(epgBadge);
+
+      if (shouldWarnExpiry(src.expiryEpoch) && src.expiryEpoch != null) {
+        const expBadge = el("span", "titlebar-source-badge", expiryBadgeText(src.expiryEpoch));
+        expBadge.style.background = "rgba(245, 158, 11, 0.18)";
+        expBadge.style.borderColor = "rgba(245, 158, 11, 0.5)";
+        expBadge.style.color = "var(--accent-amber, #fbbf24)";
+        titleLine.appendChild(expBadge);
+      }
+
+      const lastSynced = src.lastSyncMs > 0 ? new Date(src.lastSyncMs).toLocaleString() : "Never";
+      const expiryStr = src.expiryEpoch ? new Date(src.expiryEpoch * 1000).toLocaleDateString() : "—";
+      const maxConnStr = src.maxConnections !== null ? String(src.maxConnections) : "—";
+
       left.append(
-        el("strong", undefined, `${src.name} ${src.isPrimary ? "(Primary)" : ""}`),
+        titleLine,
         el(
           "div",
           "ch-sub",
-          `${src.sourceType.toUpperCase()} · ${src.displayHost} · ${src.channelCount} channels`
+          `${src.sourceType.toUpperCase()} · ${src.displayHost} · ${src.channelCount} live · ${src.vodCount} VOD`
+        ),
+        el(
+          "div",
+          "ch-sub",
+          `Synced: ${lastSynced} · Expires: ${expiryStr} · Max Conn: ${maxConnStr}`
         )
       );
+
       const activeChk = el("input") as HTMLInputElement;
       activeChk.type = "checkbox";
       activeChk.checked = src.isActive;
       activeChk.title = "Enable / Disable Source";
       activeChk.onchange = async () => {
-        await api.toggleSourceActive(src.id, activeChk.checked);
-        await store.reloadCatalogData();
+        if (!activeChk.checked && store.get().sources.filter((x) => x.isActive).length <= 1) {
+          activeChk.checked = true;
+          showToast("At least one source must remain active.", "warn");
+          return;
+        }
+        try {
+          await api.toggleSourceActive(src.id, activeChk.checked);
+          await store.reloadCatalogData();
+        } catch (err) {
+          activeChk.checked = !activeChk.checked;
+          showToast(String(err), "error");
+        }
       };
       top.append(left, activeChk);
 
@@ -99,11 +247,13 @@ export function createSettingsDrawer(): HTMLElement {
         refreshBtn.disabled = true;
         refreshBtn.textContent = "Syncing...";
         try {
-          await api.refreshSourceCatalog(src.id);
+          const updated = await api.refreshSourceCatalog(src.id);
           await store.reloadCatalogData();
-          showToast(`Refreshed ${src.name}`, "ok");
+          showToast(`Refreshed ${src.name}: ${updated.channelCount} live, ${updated.vodCount} VOD`, "ok");
         } catch (err) {
           showToast(`Refresh failed: ${err}`, "error");
+          refreshBtn.disabled = false;
+          refreshBtn.textContent = "↻ Refresh";
         }
       };
 
@@ -138,7 +288,7 @@ export function createSettingsDrawer(): HTMLElement {
       const row = el("div", "setting-row");
       row.appendChild(el("span", undefined, label));
       const sel = el("select", "input-field") as HTMLSelectElement;
-      sel.style.width = "200px";
+      sel.style.width = "210px";
       for (const [ov, ol] of opts) {
         const opt = el("option", undefined, ol) as HTMLOptionElement;
         opt.value = ov;
@@ -151,7 +301,7 @@ export function createSettingsDrawer(): HTMLElement {
     };
 
     const addToggle = (label: string, checked: boolean, onChange: (v: boolean) => void) => {
-      const row = el("div", "setting-row");
+      const row = el("label", "setting-row");
       row.appendChild(el("span", undefined, label));
       const chk = el("input") as HTMLInputElement;
       chk.type = "checkbox";
@@ -161,32 +311,46 @@ export function createSettingsDrawer(): HTMLElement {
       card.appendChild(row);
     };
 
-    const save = async (next: typeof p) => {
+    const savePlayback = async (patch: Partial<typeof p>) => {
+      const next = { ...store.get().playback, ...patch };
       store.set({ playback: next });
-      await api.savePlaybackSettings(next);
-      showToast("Playback setting saved", "ok");
+      try {
+        await api.savePlaybackSettings(next);
+        showToast("Playback setting saved", "ok");
+      } catch (err) {
+        showToast(`Failed to save playback setting: ${err}`, "error");
+      }
     };
 
+    const normalizedHwdec =
+      !p.hwdec ||
+      p.hwdec === "auto" ||
+      p.hwdec === "d3d11va-copy" ||
+      p.hwdec === "d3d11va,d3d11va-copy,auto-safe,no"
+        ? "d3d11va-copy,auto-safe,no"
+        : p.hwdec;
     addSelect(
       "Hardware Video Decode",
-      p.hwdec,
+      normalizedHwdec,
       [
+        ["d3d11va-copy,auto-safe,no", "D3D11VA Copy (Recommended)"],
         ["auto-safe", "Auto Safe (D3D11VA)"],
         ["d3d11va", "D3D11VA Native"],
         ["dxva2", "DXVA2"],
         ["no", "Software (CPU)"],
       ],
-      (v) => void save({ ...p, hwdec: v })
+      (v) => void savePlayback({ hwdec: v })
     );
 
     addSelect(
       "Default Stream Format",
       p.defaultFormat,
       [
+        ["auto", "Auto (HLS → MPEG-TS)"],
         ["ts", "MPEG-TS (.ts)"],
         ["m3u8", "HLS (.m3u8)"],
       ],
-      (v) => void save({ ...p, defaultFormat: v })
+      (v) => void savePlayback({ defaultFormat: v })
     );
 
     addSelect(
@@ -197,13 +361,189 @@ export function createSettingsDrawer(): HTMLElement {
         ["yes", "Always On"],
         ["no", "Off"],
       ],
-      (v) => void save({ ...p, deinterlace: v })
+      (v) => void savePlayback({ deinterlace: v })
     );
 
-    addToggle("WASAPI Exclusive Audio Mode", p.audioExclusive, (v) => void save({ ...p, audioExclusive: v }));
-    addToggle("AC-3 / E-AC-3 / DTS Bitstream Passthrough", p.audioPassthrough, (v) => void save({ ...p, audioPassthrough: v }));
-    addToggle("1.5s Single-Connection Slot Release", p.singleConnectionRelease, (v) => void save({ ...p, singleConnectionRelease: v }));
-    addToggle("Stop Stream When Minimized", p.pauseOnMinimize, (v) => void save({ ...p, pauseOnMinimize: v }));
+    const presetMbMap: Record<string, number> = {
+      FAST: 32,
+      BALANCED: 64,
+      STEADY: 128,
+    };
+    addSelect(
+      "Buffer Preset",
+      p.bufferPreset || "BALANCED",
+      [
+        ["FAST", "Fast (Quick Start)"],
+        ["BALANCED", "Balanced (Default)"],
+        ["STEADY", "Steady (Weak Connection)"],
+      ],
+      (v) =>
+        void savePlayback({
+          bufferPreset: v as "FAST" | "BALANCED" | "STEADY",
+          bufferSizeMb: presetMbMap[v] ?? store.get().playback.bufferSizeMb,
+        })
+    );
+
+    addSelect(
+      "Stream Buffer Size",
+      String(p.bufferSizeMb),
+      [
+        ["16", "16 MiB"],
+        ["32", "32 MiB"],
+        ["64", "64 MiB"],
+        ["128", "128 MiB"],
+        ["256", "256 MiB"],
+      ],
+      (v) => void savePlayback({ bufferSizeMb: Number(v) })
+    );
+
+    addSelect(
+      "Network Timeout",
+      String(p.networkTimeoutSec),
+      [
+        ["10", "10s"],
+        ["15", "15s"],
+        ["20", "20s"],
+        ["30", "30s"],
+        ["45", "45s"],
+      ],
+      (v) => void savePlayback({ networkTimeoutSec: Number(v) })
+    );
+
+    addToggle("Auto-Reconnect on Stream Drop", p.autoReconnect, (v) => void savePlayback({ autoReconnect: v }));
+
+    addSelect(
+      "Picture Aspect Mode",
+      p.aspectMode,
+      [
+        ["fit", "Fit (Letterbox)"],
+        ["stretch", "Stretch"],
+        ["zoom", "Zoom / Fill"],
+        ["16:9", "Force 16:9"],
+        ["4:3", "Force 4:3"],
+      ],
+      (v) => void savePlayback({ aspectMode: v })
+    );
+
+    const audioDevRow = el("div", "setting-row");
+    audioDevRow.appendChild(el("span", undefined, "Audio Output Device"));
+    const audioDevWrap = el("div", "transport-controls");
+    const audioDevSel = el("select", "input-field") as HTMLSelectElement;
+    audioDevSel.style.width = "180px";
+    const audioDevRefreshBtn = el("button", "btn-glass", "↻");
+    audioDevRefreshBtn.title = "Refresh audio devices";
+
+    const populateAudioDevices = async () => {
+      const currentVal = store.get().playback.audioDevice || "auto";
+      let devices: { name?: string; id?: string; description?: string; label?: string }[] = [];
+      try {
+        const res = await api.listAudioDevices();
+        devices = (res as unknown as typeof devices) || [];
+      } catch {
+        devices = [];
+      }
+
+      clear(audioDevSel);
+      const seen = new Set<string>();
+      const addOpt = (val: string, label: string) => {
+        if (!val || seen.has(val)) return;
+        seen.add(val);
+        const opt = el("option", undefined, label) as HTMLOptionElement;
+        opt.value = val;
+        if (val === currentVal) opt.selected = true;
+        audioDevSel.appendChild(opt);
+      };
+
+      addOpt("auto", "Auto (System Default)");
+      for (const dev of devices) {
+        const val = dev.name ?? dev.id ?? "";
+        const label = dev.description || dev.label || val;
+        addOpt(val, label);
+      }
+      if (currentVal && !seen.has(currentVal)) {
+        addOpt(currentVal, currentVal);
+      }
+      audioDevSel.value = seen.has(currentVal) ? currentVal : "auto";
+    };
+
+    audioDevSel.onchange = () =>
+      void savePlayback({ audioDevice: audioDevSel.value || "auto" });
+    audioDevRefreshBtn.onclick = () => void populateAudioDevices();
+    audioDevWrap.append(audioDevSel, audioDevRefreshBtn);
+    audioDevRow.appendChild(audioDevWrap);
+    card.appendChild(audioDevRow);
+    void populateAudioDevices();
+
+    const langOpts: [string, string][] = [
+      ["", "Default / Auto"],
+      ["eng", "English (eng)"],
+      ["spa", "Spanish (spa)"],
+      ["fra", "French (fra)"],
+      ["deu", "German (deu)"],
+      ["ita", "Italian (ita)"],
+      ["por", "Portuguese (por)"],
+    ];
+
+    addSelect("Preferred Audio Language", p.preferredAudioLang, langOpts, (v) =>
+      void savePlayback({ preferredAudioLang: v })
+    );
+    addToggle("Subtitles Default On", p.subtitlesDefaultOn, (v) =>
+      void savePlayback({ subtitlesDefaultOn: v })
+    );
+    addSelect("Preferred Subtitle Language", p.preferredSubLang, langOpts, (v) =>
+      void savePlayback({ preferredSubLang: v })
+    );
+    addSelect(
+      "Subtitle Font",
+      p.subFont ?? "",
+      [
+        ["", "Default Sans-Serif"],
+        ["Segoe UI", "Segoe UI"],
+        ["Arial", "Arial"],
+        ["Verdana", "Verdana"],
+        ["Consolas", "Consolas"],
+      ],
+      (v) => void savePlayback({ subFont: v })
+    );
+    addSelect(
+      "Subtitle Size",
+      String(p.subFontSize ?? 48),
+      [
+        ["32", "32 px (Small)"],
+        ["40", "40 px"],
+        ["48", "48 px (Default)"],
+        ["56", "56 px"],
+        ["64", "64 px"],
+        ["72", "72 px (Large)"],
+      ],
+      (v) => void savePlayback({ subFontSize: Number(v) })
+    );
+    addSelect(
+      "Subtitle Color",
+      p.subColor || "#FFFFFFFF",
+      [
+        ["#FFFFFFFF", "White"],
+        ["#FFFFE040", "Yellow"],
+        ["#FF40F0FF", "Cyan"],
+        ["#FF70FF80", "Green"],
+      ],
+      (v) => void savePlayback({ subColor: v })
+    );
+
+    addToggle("WASAPI Exclusive Audio Mode", p.audioExclusive, (v) => void savePlayback({ audioExclusive: v }));
+    addToggle(
+      "AC-3 / E-AC-3 / DTS Bitstream Passthrough",
+      p.audioPassthrough,
+      (v) => void savePlayback({ audioPassthrough: v })
+    );
+    addToggle(
+      "1.5s Single-Connection Slot Release (Only if provider blocks rapid zapping)",
+      p.singleConnectionRelease,
+      (v) => void savePlayback({ singleConnectionRelease: v })
+    );
+    addToggle("Stop Stream When Minimized", p.pauseOnMinimize, (v) =>
+      void savePlayback({ pauseOnMinimize: v })
+    );
 
     const delayRow = el("div", "setting-row");
     delayRow.appendChild(el("span", undefined, `Audio Delay (${p.audioDelayMs} ms)`));
@@ -213,72 +553,238 @@ export function createSettingsDrawer(): HTMLElement {
     delayIn.max = "1000";
     delayIn.step = "50";
     delayIn.value = String(p.audioDelayMs);
-    delayIn.onchange = () => void save({ ...p, audioDelayMs: Number(delayIn.value) });
+    delayIn.onchange = () => void savePlayback({ audioDelayMs: Number(delayIn.value) });
     delayRow.appendChild(delayIn);
     card.appendChild(delayRow);
 
-    const logsBtn = el("button", "btn-glass", "View Scrubbed Diagnostic Logs");
+    // Sleep Timer Card
+    const sleepCard = el("div", "setting-card");
+    const sleepHeader = el("div", "setting-row");
+    sleepHeader.appendChild(el("strong", undefined, "Sleep Timer"));
+    const sleepStatus = el("span", "panel-subtitle", "Off");
+    sleepHeader.appendChild(sleepStatus);
+    sleepCard.appendChild(sleepHeader);
+
+    const updateSleepStatus = () => {
+      const endMs = store.get().sleepTimerEndMs;
+      if (!endMs) {
+        sleepStatus.textContent = "Off";
+        return;
+      }
+      const remSec = Math.max(0, Math.ceil((endMs - Date.now()) / 1000));
+      if (remSec <= 0) {
+        sleepStatus.textContent = "Stopping...";
+        return;
+      }
+      const m = Math.floor(remSec / 60);
+      const sec = remSec % 60;
+      sleepStatus.textContent = `${m}m ${sec < 10 ? "0" : ""}${sec}s remaining`;
+    };
+    updateSleepStatus();
+    sleepCountdownTimer = window.setInterval(updateSleepStatus, 1000);
+
+    const sleepChips = el("div", "chip-row");
+    const sleepOptions: [number, string][] = [
+      [0, "Off"],
+      [15, "15m"],
+      [30, "30m"],
+      [45, "45m"],
+      [60, "60m"],
+      [90, "90m"],
+      [120, "120m"],
+    ];
+    for (const [mins, label] of sleepOptions) {
+      const chip = el("button", "chip", label);
+      chip.onclick = () => {
+        store.set({ sleepTimerEndMs: mins > 0 ? Date.now() + mins * 60_000 : null });
+        showToast(mins > 0 ? `Sleep timer set for ${mins} minutes` : "Sleep timer turned off", "info");
+      };
+      sleepChips.appendChild(chip);
+    }
+    sleepCard.appendChild(sleepChips);
+
+    const inactivityRow = el("div", "setting-row");
+    inactivityRow.appendChild(el("span", undefined, "Auto-Stop on Inactivity"));
+    const inactivitySel = el("select", "input-field") as HTMLSelectElement;
+    inactivitySel.style.width = "160px";
+    for (const [val, label] of [
+      [0, "Off"],
+      [60, "1 hour"],
+      [120, "2 hours"],
+      [180, "3 hours"],
+      [240, "4 hours"],
+    ] as [number, string][]) {
+      const opt = el("option", undefined, label) as HTMLOptionElement;
+      opt.value = String(val);
+      if (val === store.get().display.inactivityTimeoutMin) opt.selected = true;
+      inactivitySel.appendChild(opt);
+    }
+    inactivitySel.onchange = async () => {
+      const nextDisplay = { ...store.get().display, inactivityTimeoutMin: Number(inactivitySel.value) };
+      store.set({ display: nextDisplay });
+      await api.saveDisplaySettings(nextDisplay);
+      showToast("Inactivity timeout saved", "ok");
+    };
+    inactivityRow.appendChild(inactivitySel);
+    sleepCard.appendChild(inactivityRow);
+
+    // Diagnostic Logs
+    const logActions = el("div", "transport-controls");
+    logActions.style.flexWrap = "wrap";
+    const logsBtn = el("button", "btn-glass", "View Scrubbed Logs");
+    const copyLogsBtn = el("button", "btn-glass", "📋 Copy Diagnostics");
+    const exportLogsBtn = el("button", "btn-glass", "💾 Export Diagnostics");
     const logBox = el("pre", "setting-card");
     logBox.style.maxHeight = "160px";
     logBox.style.overflowY = "auto";
     logBox.style.fontSize = "11px";
     logBox.classList.add("hidden");
+
     logsBtn.onclick = async () => {
       const lines = await api.getPlayerLogs();
       logBox.textContent = lines.length ? lines.join("\n") : "No logs recorded yet.";
       logBox.classList.toggle("hidden");
     };
+    copyLogsBtn.onclick = () => void copyDiagnostics();
+    exportLogsBtn.onclick = () => void exportDiagnostics();
+    logActions.append(logsBtn, copyLogsBtn, exportLogsBtn);
 
-    body.append(card, logsBtn, logBox);
+    body.append(card, sleepCard, logActions, logBox);
   };
 
   const renderGuideTab = () => {
     const s = store.get();
+    const d = { ...s.display };
 
-    // Category Quick Presets
+    // Sync & EPG Timing
+    const syncCard = el("div", "setting-card");
+    syncCard.appendChild(el("strong", undefined, "Catalog Auto-Refresh & EPG Timing"));
+
+    const refreshRow = el("div", "setting-row");
+    refreshRow.appendChild(el("span", undefined, "Auto-Refresh Interval"));
+    const refreshSel = el("select", "input-field") as HTMLSelectElement;
+    refreshSel.style.width = "180px";
+    for (const [val, label] of [
+      [0, "Manual Only"],
+      [3, "Every 3 hours"],
+      [6, "Every 6 hours"],
+      [12, "Every 12 hours"],
+      [24, "Every 24 hours"],
+    ] as [number, string][]) {
+      const opt = el("option", undefined, label) as HTMLOptionElement;
+      opt.value = String(val);
+      if (val === d.autoRefreshHours) opt.selected = true;
+      refreshSel.appendChild(opt);
+    }
+    refreshSel.onchange = async () => {
+      const next = { ...store.get().display, autoRefreshHours: Number(refreshSel.value) };
+      store.set({ display: next });
+      try {
+        await api.saveDisplaySettings(next);
+        showToast("Auto-refresh interval saved", "ok");
+      } catch (err) {
+        showToast(`Failed to save auto-refresh interval: ${err}`, "error");
+      }
+    };
+    refreshRow.appendChild(refreshSel);
+
+    const epgOffsetRow = el("div", "setting-row");
+    epgOffsetRow.appendChild(el("span", undefined, "Global EPG Time Offset (minutes)"));
+    const epgOffsetIn = el("input", "input-field") as HTMLInputElement;
+    epgOffsetIn.type = "number";
+    epgOffsetIn.min = "-720";
+    epgOffsetIn.max = "720";
+    epgOffsetIn.step = "15";
+    epgOffsetIn.style.width = "120px";
+    epgOffsetIn.value = String(d.globalEpgOffsetMinutes);
+    epgOffsetIn.onchange = async () => {
+      const clamped = Math.max(-720, Math.min(720, Number(epgOffsetIn.value) || 0));
+      epgOffsetIn.value = String(clamped);
+      const next = { ...store.get().display, globalEpgOffsetMinutes: clamped };
+      store.set({ display: next });
+      try {
+        await api.saveDisplaySettings(next);
+        showToast(`Global EPG offset set to ${clamped} min`, "ok");
+      } catch (err) {
+        showToast(`Failed to save EPG offset: ${err}`, "error");
+      }
+    };
+    epgOffsetRow.appendChild(epgOffsetIn);
+
+    const refreshNowBtn = el("button", "btn-glass", "↻ Refresh All Channels & EPG Now");
+    refreshNowBtn.onclick = () => void refreshAllActiveSources(refreshNowBtn);
+
+    syncCard.append(refreshRow, epgOffsetRow, refreshNowBtn);
+
+    // Category Quick Presets + Searchable Full Checklist
     const catCard = el("div", "setting-card");
-    catCard.appendChild(el("strong", undefined, "Category Visibility Presets"));
+    catCard.appendChild(el("strong", undefined, `Category Visibility (${s.groups.length} groups)`));
     const presetRow = el("div", "chip-row");
     const presets: [string, string][] = [
-      ["all", "All"],
+      ["all", "Show All"],
       ["us", "US Only"],
       ["us_sports", "US Sports"],
       ["us_movies", "US Movies"],
       ["us_ppv", "US PPV"],
-      ["none", "None"],
+      ["none", "Hide All"],
     ];
     for (const [id, label] of presets) {
-      const b = el("button", "chip", label);
+      const b = el("button", s.uiPrefs.activeGroupPreset === id ? "chip active" : "chip", label);
       b.onclick = async () => {
         await api.applyGroupPreset(id);
+        store.updateUiPrefs({
+          activeGroupPreset: id,
+          ...(id.startsWith("us") ? { vodLang: "EN" } : id === "all" ? { vodLang: "all" } : {}),
+        });
         await store.reloadCatalogData();
         showToast(`Applied "${label}" category filter`, "ok");
       };
       presetRow.appendChild(b);
     }
-    catCard.appendChild(presetRow);
 
-    // Individual group toggles (first 60)
+    const searchIn = el("input", "input-field") as HTMLInputElement;
+    searchIn.placeholder = "Search all categories...";
+    searchIn.value = groupSearchQuery;
+
     const grpScroll = el("div");
-    grpScroll.style.maxHeight = "170px";
+    grpScroll.style.maxHeight = "220px";
     grpScroll.style.overflowY = "auto";
     grpScroll.style.display = "flex";
     grpScroll.style.flexDirection = "column";
     grpScroll.style.gap = "4px";
-    for (const g of s.groups.slice(0, 80)) {
-      const row = el("label", "setting-row");
-      row.appendChild(el("span", undefined, `${g.name} (${g.channelCount})`));
-      const chk = el("input") as HTMLInputElement;
-      chk.type = "checkbox";
-      chk.checked = !g.isHidden;
-      chk.onchange = async () => {
-        await api.setGroupHidden(g.id, !chk.checked);
-        await store.reloadCatalogData();
-      };
-      row.appendChild(chk);
-      grpScroll.appendChild(row);
-    }
-    catCard.appendChild(grpScroll);
+
+    const renderGroupList = () => {
+      clear(grpScroll);
+      const q = groupSearchQuery.trim().toLowerCase();
+      const filtered = q
+        ? s.groups.filter((g) => (g.displayName || g.name).toLowerCase().includes(q))
+        : s.groups;
+      if (!filtered.length) {
+        grpScroll.appendChild(el("p", "panel-subtitle", "No categories match your filter."));
+        return;
+      }
+      for (const g of filtered) {
+        const row = el("label", "setting-row");
+        row.appendChild(el("span", undefined, `${g.displayName || g.name} (${g.channelCount})`));
+        const chk = el("input") as HTMLInputElement;
+        chk.type = "checkbox";
+        chk.checked = !g.isHidden;
+        chk.onchange = async () => {
+          await api.setGroupHidden(g.id, !chk.checked);
+          store.updateUiPrefs({ activeGroupPreset: null });
+          await store.reloadCatalogData();
+        };
+        row.appendChild(chk);
+        grpScroll.appendChild(row);
+      }
+    };
+    searchIn.oninput = () => {
+      groupSearchQuery = searchIn.value;
+      renderGroupList();
+    };
+    renderGroupList();
+
+    catCard.append(presetRow, searchIn, grpScroll);
 
     // Name Cleanup
     const cleanCard = el("div", "setting-card");
@@ -305,6 +811,172 @@ export function createSettingsDrawer(): HTMLElement {
     };
     cleanCard.append(ctryRow, prefIn, saveCleanBtn);
 
+    // Hidden Channels Manager
+    const hiddenCard = el("div", "setting-card");
+    const hiddenHeader = el("div", "setting-row");
+    const hiddenTitle = el("strong", undefined, "Hidden Channels");
+    const hiddenBtns = el("div", "transport-controls");
+    const toggleHiddenBtn = el("button", "btn-glass", hiddenExpanded ? "Hide List" : "Manage Hidden");
+    const unhideAllBtn = el("button", "btn-glass", "Unhide All");
+    hiddenBtns.append(toggleHiddenBtn, unhideAllBtn);
+    hiddenHeader.append(hiddenTitle, hiddenBtns);
+    hiddenCard.appendChild(hiddenHeader);
+
+    const hiddenListEl = el("div");
+    hiddenListEl.style.maxHeight = "160px";
+    hiddenListEl.style.overflowY = "auto";
+    hiddenListEl.style.display = hiddenExpanded ? "flex" : "none";
+    hiddenListEl.style.flexDirection = "column";
+    hiddenListEl.style.gap = "4px";
+
+    const loadHidden = async () => {
+      const items: ChannelItem[] = await api.listHiddenChannels();
+      hiddenTitle.textContent = `Hidden Channels (${items.length})`;
+      clear(hiddenListEl);
+      if (!items.length) {
+        hiddenListEl.appendChild(el("p", "panel-subtitle", "No individually hidden channels."));
+        return;
+      }
+      for (const ch of items) {
+        const row = el("div", "setting-row");
+        row.appendChild(el("span", undefined, `${ch.displayName} (${ch.groupTitle})`));
+        const unhideBtn = el("button", "btn-glass", "Unhide");
+        unhideBtn.onclick = async () => {
+          store.patchChannelEdit(ch.channelRef, { isHidden: false });
+          await api.saveChannelEdit({ channelRef: ch.channelRef, isHidden: false });
+          void loadHidden();
+          showToast(`Unhid ${ch.displayName}`, "ok");
+        };
+        row.appendChild(unhideBtn);
+        hiddenListEl.appendChild(row);
+      }
+    };
+    void loadHidden();
+
+    toggleHiddenBtn.onclick = () => {
+      hiddenExpanded = !hiddenExpanded;
+      hiddenListEl.style.display = hiddenExpanded ? "flex" : "none";
+      toggleHiddenBtn.textContent = hiddenExpanded ? "Hide List" : "Manage Hidden";
+    };
+
+    unhideAllBtn.onclick = async () => {
+      const count = await api.unhideAllChannelsAndGroups();
+      store.updateUiPrefs({ activeGroupPreset: "all" });
+      await store.reloadCatalogData();
+      showToast(`Unhid ${count} hidden channel(s) and all groups`, "ok");
+    };
+    hiddenCard.appendChild(hiddenListEl);
+
+    // Reminders Manager
+    const remCard = el("div", "setting-card");
+    remCard.appendChild(el("strong", undefined, `Program Reminders (${s.reminders.length})`));
+    if (!s.reminders.length) {
+      remCard.appendChild(el("p", "panel-subtitle", "No program reminders scheduled."));
+    } else {
+      for (const r of s.reminders) {
+        const row = el("div", "setting-row");
+        const remTitle = el("span");
+        remTitle.append(document.createTextNode(`${r.title} · ${r.channelName} (${formatTime(r.startUtcMs)})`));
+        if (r.fired) {
+          const firedBadge = el("span", "search-badge", "(Fired)");
+          firedBadge.style.marginLeft = "8px";
+          remTitle.appendChild(firedBadge);
+        }
+        row.appendChild(remTitle);
+        const rmBtn = el("button", "btn-danger", "Remove");
+        rmBtn.onclick = async () => {
+          store.removeReminder(r.id);
+          await api.deleteReminder(r.id);
+          showToast("Reminder removed", "info");
+        };
+        row.appendChild(rmBtn);
+        remCard.appendChild(row);
+      }
+    }
+
+    // DVR Recordings Manager
+    const recCard = el("div", "setting-card");
+    const recHeader = el("div", "setting-row");
+    recHeader.appendChild(el("strong", undefined, `DVR Recordings (${s.recordings.length})`));
+    const refreshRecBtn = el("button", "btn-glass", "↻ Refresh");
+    refreshRecBtn.onclick = async () => {
+      try {
+        const recs = await api.listRecordings();
+        store.set({ recordings: recs });
+      } catch (err) {
+        showToast(`Failed to refresh recordings: ${err}`, "error");
+      }
+    };
+    recHeader.appendChild(refreshRecBtn);
+    recCard.appendChild(recHeader);
+
+    if (!s.recordings.length) {
+      recCard.appendChild(el("p", "panel-subtitle", "No DVR recordings yet."));
+    } else {
+      for (const rec of s.recordings) {
+        const row = el("div", "setting-row");
+        row.style.flexWrap = "wrap";
+        row.style.gap = "8px";
+
+        const info = el("div");
+        info.style.display = "flex";
+        info.style.alignItems = "center";
+        info.style.gap = "8px";
+        info.style.flexWrap = "wrap";
+        const sizeMb = (rec.bytesWritten / (1024 * 1024)).toFixed(1);
+        info.append(
+          el("span", undefined, `${rec.title} · ${rec.channelName} (${sizeMb} MB)`),
+          el("span", "search-badge", rec.state)
+        );
+
+        const actions = el("div", "transport-controls");
+        const playBtn = el("button", "btn-glass", "▶ Play");
+        playBtn.onclick = async () => {
+          const ch = store.get().channels.find((c) => c.id === rec.channelId);
+          if (ch?.isLocked) {
+            const ok = await promptParentalPin(`"${ch.displayName}" is locked.`, {
+              channelId: ch.id,
+            });
+            if (!ok) return;
+          }
+          try {
+            await api.playRecording(rec.id);
+            store.set({ activeView: "live", drawerOpen: false });
+          } catch (err) {
+            showToast(`Play failed: ${err}`, "error");
+          }
+        };
+
+        const stopBtn = el("button", "btn-glass", "⏹ Stop");
+        stopBtn.disabled = rec.state !== "recording" && rec.state !== "scheduled";
+        stopBtn.onclick = async () => {
+          try {
+            await api.stopRecording(rec.id);
+            const recs = await api.listRecordings();
+            store.set({ recordings: recs });
+            showToast("Recording stopped", "info");
+          } catch (err) {
+            showToast(`Stop failed: ${err}`, "error");
+          }
+        };
+
+        const delBtn = el("button", "btn-danger", "🗑 Delete");
+        delBtn.onclick = async () => {
+          try {
+            await api.deleteRecording(rec.id);
+            store.removeRecording(rec.id);
+            showToast("Recording deleted", "info");
+          } catch (err) {
+            showToast(`Delete failed: ${err}`, "error");
+          }
+        };
+
+        actions.append(playBtn, stopBtn, delBtn);
+        row.append(info, actions);
+        recCard.appendChild(row);
+      }
+    }
+
     // Remote Edit & Universal Backup v2
     const toolsCard = el("div", "setting-card");
     toolsCard.appendChild(el("strong", undefined, "Remote Edit & Universal Backup v2"));
@@ -321,14 +993,13 @@ export function createSettingsDrawer(): HTMLElement {
         filters: [{ name: "JSON", extensions: ["json"] }],
       });
       if (!path) return;
-      const json = await api.exportBackupV2Json();
-      // Save via Tauri fs or download anchor fallback
-      const blob = new Blob([json], { type: "application/json" });
-      const a = document.createElement("a");
-      a.href = URL.createObjectURL(blob);
-      a.download = "echostream-backup-v2.json";
-      a.click();
-      showToast("Backup v2 exported (no passwords included)", "ok");
+      try {
+        const json = await api.exportBackupV2Json();
+        await api.writeExportFile(path, json);
+        showToast("Backup v2 exported (no passwords included)", "ok");
+      } catch (err) {
+        showToast(`Export failed: ${err}`, "error");
+      }
     };
 
     const impBtn = el("button", "btn-glass", "Import Backup v2");
@@ -345,13 +1016,12 @@ export function createSettingsDrawer(): HTMLElement {
         showToast(`Restored ${count} item(s) from backup`, "ok");
       };
       fileInput.click();
-      void open; // keep import clean
     };
 
     row.append(remoteBtn, expBtn, impBtn);
     toolsCard.appendChild(row);
 
-    body.append(catCard, cleanCard, toolsCard);
+    body.append(syncCard, catCard, cleanCard, hiddenCard, remCard, recCard, toolsCard);
   };
 
   const renderShortcutsTab = () => {
@@ -365,18 +1035,54 @@ export function createSettingsDrawer(): HTMLElement {
       const btn = el("button", "btn-glass", formatKeyCode(kb[def.action]));
       btn.style.minWidth = "100px";
       btn.onclick = () => {
-        btn.textContent = "Press key...";
-        const onKey = async (e: KeyboardEvent) => {
-          e.preventDefault();
-          e.stopPropagation();
+        cancelActiveRebind();
+        const origLabel = formatKeyCode(kb[def.action]);
+        btn.textContent = "Press key... (Esc to cancel)";
+
+        const cleanup = () => {
           window.removeEventListener("keydown", onKey, true);
+          window.removeEventListener("blur", cancelActiveRebind);
+          btn.removeEventListener("blur", cancelActiveRebind);
+          if (btn.isConnected) {
+            btn.textContent = origLabel;
+          }
+        };
+
+        const onKey = async (e: KeyboardEvent) => {
+          if (!btn.isConnected || !store.get().drawerOpen) {
+            cancelActiveRebind();
+            return;
+          }
+          if (
+            e.code === "ShiftLeft" ||
+            e.code === "ShiftRight" ||
+            e.code === "ControlLeft" ||
+            e.code === "ControlRight" ||
+            e.code === "AltLeft" ||
+            e.code === "AltRight" ||
+            e.code === "MetaLeft" ||
+            e.code === "MetaRight"
+          ) {
+            return;
+          }
+          e.preventDefault();
+          e.stopImmediatePropagation();
+          cancelActiveRebind();
+          if (e.code === "Escape") {
+            showToast("Shortcut rebind cancelled", "info");
+            return;
+          }
           kb[def.action] = e.code;
           store.set({ keybindings: kb });
           await api.saveKeybindings(kb);
           render();
           showToast(`Bound ${def.label} → ${formatKeyCode(e.code)}`, "ok");
         };
+
+        activeRebindCleanup = cleanup;
         window.addEventListener("keydown", onKey, true);
+        window.addEventListener("blur", cancelActiveRebind);
+        btn.addEventListener("blur", cancelActiveRebind);
       };
       row.appendChild(btn);
       card.appendChild(row);
@@ -390,16 +1096,32 @@ export function createSettingsDrawer(): HTMLElement {
       render();
       showToast("Shortcuts reset to defaults", "info");
     };
-    body.append(card, resetBtn);
+
+    const refCard = el("div", "setting-card");
+    refCard.append(
+      el("strong", undefined, "Built-In Key & Mouse Reference"),
+      el("div", "ch-sub", "0–9: Direct channel number entry"),
+      el("div", "ch-sub", "1–4 (in Multi-View): Switch active audio tile"),
+      el("div", "ch-sub", "F11 / Double-Click Live TV: Toggle fullscreen"),
+      el("div", "ch-sub", "Mouse Wheel (on Live TV): Adjust volume (0–150%)"),
+      el("div", "ch-sub", "Single-Click Live TV: Toggle HUD visibility")
+    );
+
+    body.append(card, resetBtn, refCard);
   };
 
   const renderDisplayTab = () => {
     const d = { ...store.get().display };
     const card = el("div", "setting-card");
 
-    const save = async (next: typeof d) => {
+    const saveDisplay = async (patch: Partial<typeof d>) => {
+      const next = { ...store.get().display, ...patch };
       store.set({ display: next });
-      await api.saveDisplaySettings(next);
+      try {
+        await api.saveDisplaySettings(next);
+      } catch (err) {
+        showToast(`Failed to save display setting: ${err}`, "error");
+      }
     };
 
     const scaleRow = el("div", "setting-row");
@@ -410,16 +1132,36 @@ export function createSettingsDrawer(): HTMLElement {
     scaleIn.max = "1.35";
     scaleIn.step = "0.05";
     scaleIn.value = String(d.textScale);
-    scaleIn.onchange = () => void save({ ...d, textScale: Number(scaleIn.value) });
+    scaleIn.onchange = () => void saveDisplay({ textScale: Number(scaleIn.value) });
     scaleRow.appendChild(scaleIn);
     card.appendChild(scaleRow);
+
+    const hudRow = el("div", "setting-row");
+    hudRow.appendChild(el("span", undefined, "HUD Auto-Hide Timeout"));
+    const hudSel = el("select", "input-field") as HTMLSelectElement;
+    hudSel.style.width = "160px";
+    for (const [val, label] of [
+      [3, "3 seconds"],
+      [5, "5 seconds"],
+      [8, "8 seconds"],
+      [12, "12 seconds"],
+      [0, "Never"],
+    ] as [number, string][]) {
+      const opt = el("option", undefined, label) as HTMLOptionElement;
+      opt.value = String(val);
+      if (val === d.hudTimeoutSec) opt.selected = true;
+      hudSel.appendChild(opt);
+    }
+    hudSel.onchange = () => void saveDisplay({ hudTimeoutSec: Number(hudSel.value) });
+    hudRow.appendChild(hudSel);
+    card.appendChild(hudRow);
 
     const hcRow = el("label", "setting-row");
     hcRow.appendChild(el("span", undefined, "High Contrast Mode"));
     const hcChk = el("input") as HTMLInputElement;
     hcChk.type = "checkbox";
     hcChk.checked = d.highContrast;
-    hcChk.onchange = () => void save({ ...d, highContrast: hcChk.checked });
+    hcChk.onchange = () => void saveDisplay({ highContrast: hcChk.checked });
     hcRow.appendChild(hcChk);
     card.appendChild(hcRow);
 
@@ -428,49 +1170,239 @@ export function createSettingsDrawer(): HTMLElement {
     const szChk = el("input") as HTMLInputElement;
     szChk.type = "checkbox";
     szChk.checked = d.safeZoneOverlay;
-    szChk.onchange = () => void save({ ...d, safeZoneOverlay: szChk.checked });
+    szChk.onchange = () => void saveDisplay({ safeZoneOverlay: szChk.checked });
     szRow.appendChild(szChk);
     card.appendChild(szRow);
 
     // Parental PIN Card
     const pinCard = el("div", "setting-card");
-    pinCard.appendChild(el("strong", undefined, "Parental PIN Lock (6 Digits)"));
+    const pinHeader = el("div", "setting-row");
+    pinHeader.appendChild(el("strong", undefined, "Parental PIN Lock (6 Digits)"));
+    const pinStatusText = el("span", "panel-subtitle", "Checking...");
+    pinHeader.appendChild(pinStatusText);
+    pinCard.appendChild(pinHeader);
+
+    void api.getParentalStatus().then((st) => {
+      pinStatusText.textContent = st.isSet
+        ? st.remainingLockoutSec > 0
+          ? `Set (Locked for ${st.remainingLockoutSec}s)`
+          : "PIN Active"
+        : "Not Set";
+    });
+
+    const handleLockToggle = async (
+      chk: HTMLInputElement,
+      key: "parentalLockSettings" | "parentalLockVod"
+    ) => {
+      const nextChecked = chk.checked;
+      const status = await api.getParentalStatus();
+      if (!status.isSet) {
+        if (nextChecked) {
+          chk.checked = false;
+          showToast("Set a 6-digit Parental PIN first.", "warn");
+        }
+        return;
+      }
+      const ok = await promptParentalPin("Confirm Parental PIN to change lock settings.", {
+        scope: "lock_toggle",
+        forcePrompt: !nextChecked,
+      });
+      if (!ok) {
+        chk.checked = !nextChecked;
+        return;
+      }
+      await saveDisplay({ [key]: nextChecked });
+    };
+
+    const lockSettingsRow = el("label", "setting-row");
+    lockSettingsRow.appendChild(el("span", undefined, "Lock Settings Behind PIN"));
+    const lockSettingsChk = el("input") as HTMLInputElement;
+    lockSettingsChk.type = "checkbox";
+    lockSettingsChk.checked = d.parentalLockSettings;
+    lockSettingsChk.onchange = () => void handleLockToggle(lockSettingsChk, "parentalLockSettings");
+    lockSettingsRow.appendChild(lockSettingsChk);
+
+    const lockVodRow = el("label", "setting-row");
+    lockVodRow.appendChild(el("span", undefined, "Lock On-Demand (VOD) Behind PIN"));
+    const lockVodChk = el("input") as HTMLInputElement;
+    lockVodChk.type = "checkbox";
+    lockVodChk.checked = d.parentalLockVod;
+    lockVodChk.onchange = () => void handleLockToggle(lockVodChk, "parentalLockVod");
+    lockVodRow.appendChild(lockVodChk);
+
     const pinRow = el("div", "transport-controls");
+    pinRow.style.flexWrap = "wrap";
     const setPinBtn = el("button", "btn-primary", "Set / Change PIN");
     setPinBtn.onclick = async () => {
-      const ok = await promptParentalPin("Verify current PIN before changing.");
-      if (!ok) return;
-      const next = window.prompt("Enter new 6-digit numeric PIN:");
-      if (!next) return;
-      try {
-        const status = await api.getParentalStatus();
-        let cur: string | undefined;
-        if (status.isSet) {
-          cur = window.prompt("Re-enter current PIN to confirm:") ?? undefined;
+      const status = await api.getParentalStatus();
+      let cur: string | undefined;
+      if (status.isSet) {
+        const enteredCur = await promptPinEntryModal({
+          title: "Verify Current PIN",
+          description: "Enter your current Parental PIN before setting a new one.",
+          allowLegacyLength: true,
+        });
+        if (!enteredCur) return;
+        const ver = await api.verifyParentalPin(enteredCur);
+        if (!ver.ok) {
+          showToast(
+            ver.lockedOut
+              ? `Locked for ${ver.remainingLockoutSec}s.`
+              : `Incorrect PIN (${ver.remainingTries} tries left).`,
+            "error"
+          );
+          return;
         }
-        await api.setParentalPin(next.trim(), cur);
+        cur = enteredCur;
+      }
+
+      const next = await promptPinEntryModal({
+        title: status.isSet ? "Set New Parental PIN" : "Create Parental PIN",
+        description: "Enter a new 6-digit numeric PIN.",
+      });
+      if (!next) return;
+
+      const confirmNext = await promptPinEntryModal({
+        title: "Confirm New Parental PIN",
+        description: "Re-enter your new 6-digit PIN to confirm.",
+      });
+      if (!confirmNext) return;
+      if (next !== confirmNext) {
+        showToast("PINs do not match. Please try again.", "error");
+        return;
+      }
+
+      try {
+        await api.setParentalPin(next, confirmNext, cur);
         showToast("Parental PIN updated", "ok");
+        render();
       } catch (err) {
         showToast(String(err), "error");
       }
     };
+
     const clearPinBtn = el("button", "btn-danger", "Remove PIN");
     clearPinBtn.onclick = async () => {
-      const cur = window.prompt("Enter current 6-digit PIN to remove:");
+      const status = await api.getParentalStatus();
+      if (!status.isSet) {
+        showToast("No Parental PIN is currently set", "info");
+        return;
+      }
+      const cur = await promptPinEntryModal({
+        title: "Remove Parental PIN",
+        description: "Enter your current Parental PIN to remove it.",
+        allowLegacyLength: true,
+      });
       if (!cur) return;
       try {
-        await api.clearParentalPin(cur.trim());
+        await api.clearParentalPin(cur);
+        await store.reloadCatalogData();
         showToast("Parental PIN removed", "info");
+        render();
       } catch (err) {
         showToast(String(err), "error");
       }
     };
-    pinRow.append(setPinBtn, clearPinBtn);
-    pinCard.appendChild(pinRow);
+
+    const relockBtn = el("button", "btn-glass", "🔒 Re-Lock Session");
+    relockBtn.onclick = async () => {
+      try {
+        await api.lockParentalSession();
+        showToast("Parental session re-locked", "info");
+      } catch (err) {
+        showToast(String(err), "error");
+      }
+    };
+
+    pinRow.append(setPinBtn, clearPinBtn, relockBtn);
+    pinCard.append(lockSettingsRow, lockVodRow, pinRow);
 
     body.append(card, pinCard);
   };
 
-  store.subscribe(render);
+  const renderAboutTab = () => {
+    const brandCard = el("div", "setting-card");
+    brandCard.style.alignItems = "center";
+    brandCard.style.textAlign = "center";
+
+    const logo = el("img") as HTMLImageElement;
+    logo.src = logoHorizontal;
+    logo.alt = "EchoStreamTV";
+    logo.style.maxWidth = "260px";
+    logo.style.height = "auto";
+    logo.style.marginBottom = "4px";
+
+    brandCard.append(
+      logo,
+      el("strong", undefined, "EchoStreamTV for Windows · v1.7.0"),
+      el("p", "panel-subtitle", "Native Tauri v2 + libmpv Hardware IPTV & On-Demand Player"),
+      el("p", "ch-sub", "Licensed under the Apache License, Version 2.0")
+    );
+
+    const statsCard = el("div", "setting-card");
+    statsCard.appendChild(el("strong", undefined, "Catalog & Storage Diagnostics"));
+    const statsBody = el("div");
+    statsBody.style.display = "flex";
+    statsBody.style.flexDirection = "column";
+    statsBody.style.gap = "6px";
+    statsBody.appendChild(el("p", "panel-subtitle", "Loading catalog statistics..."));
+    statsCard.appendChild(statsBody);
+
+    void Promise.all([api.getCatalogStats(), api.getPlaybackLogPath().catch(() => "")])
+      .then(([st, logPath]: [CatalogStats, string]) => {
+        clear(statsBody);
+        const rows: [string, string][] = [
+          ["Configured Sources", String(st.sourceCount)],
+          ["Channel Groups", String(st.groupCount)],
+          ["Live Channels", String(st.channelCount)],
+          ["Hidden Channels", String(st.hiddenChannelCount)],
+          ["VOD Movies", String(st.vodMovieCount)],
+          ["VOD Series", String(st.vodSeriesCount)],
+          ["EPG Programs", String(st.epgProgramCount)],
+          ["Data Directory", st.dataDir],
+          ["Playback Log", logPath || "—"],
+        ];
+        for (const [k, v] of rows) {
+          const r = el("div", "setting-row");
+          r.appendChild(el("span", "panel-subtitle", k));
+          const valEl = el("span", undefined, v);
+          valEl.style.fontSize = "12px";
+          valEl.style.wordBreak = "break-all";
+          valEl.style.textAlign = "right";
+          r.appendChild(valEl);
+          statsBody.appendChild(r);
+        }
+      })
+      .catch((err) => {
+        clear(statsBody);
+        statsBody.appendChild(el("p", "panel-subtitle", `Failed to load stats: ${err}`));
+      });
+
+    const diagActions = el("div", "transport-controls");
+    diagActions.style.flexWrap = "wrap";
+    const copyDiagBtn = el("button", "btn-glass", "📋 Copy Diagnostics");
+    copyDiagBtn.onclick = () => void copyDiagnostics();
+    const exportDiagBtn = el("button", "btn-glass", "💾 Export Diagnostics");
+    exportDiagBtn.onclick = () => void exportDiagnostics();
+    diagActions.append(copyDiagBtn, exportDiagBtn);
+
+    body.append(brandCard, statsCard, diagActions);
+  };
+
+  store.subscribe(render, [
+    "drawerOpen",
+    "settingsTab",
+    "sources",
+    "groups",
+    "channels",
+    "reminders",
+    "recordings",
+    "playback",
+    "display",
+    "nameCleanup",
+    "keybindings",
+    "uiPrefs",
+    "sleepTimerEndMs",
+  ]);
   return drawer;
 }

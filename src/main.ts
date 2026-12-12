@@ -1,5 +1,6 @@
 import { isPermissionGranted, requestPermission, sendNotification } from "@tauri-apps/plugin-notification";
 import { api } from "./api/tauri";
+import { openAccountExpiryModal } from "./components/AccountModal";
 import { createBottomBanner } from "./components/BottomBanner";
 import { createEpgGrid } from "./components/EpgGrid";
 import { createLeftRail } from "./components/LeftRail";
@@ -11,8 +12,11 @@ import { createSettingsDrawer } from "./components/SettingsDrawer";
 import { createSetupWizard } from "./components/SetupWizard";
 import { createTitleBar } from "./components/TitleBar";
 import { createTopHud } from "./components/TopHud";
+import { createVodView } from "./components/VodView";
 import { store } from "./state/store";
-import type { ChannelItem } from "./types";
+import { vodContinuity } from "./state/vodContinuity";
+import type { ChannelItem, ReminderItem, VodTitle } from "./types";
+import { dayNumber, earliestExpiringSource } from "./utils/accountExpiry";
 import { clear, el, showToast } from "./utils/dom";
 
 async function boot(): Promise<void> {
@@ -22,11 +26,15 @@ async function boot(): Promise<void> {
   const isSetup = await api.isInstallerSetupMode();
   store.set({ installerSetupMode: isSetup });
 
+  let lastInteractionAt = Date.now();
   let hudTimer: number | null = null;
   const wakeHud = () => {
-    store.set({ hudVisible: true });
+    lastInteractionAt = Date.now();
+    if (!store.get().hudVisible) store.set({ hudVisible: true });
     if (hudTimer !== null) window.clearTimeout(hudTimer);
-    const timeoutSec = store.get().display.hudTimeoutSec || 5;
+    const rawTimeout = store.get().display.hudTimeoutSec;
+    if (rawTimeout === 0) return;
+    const timeoutSec = rawTimeout > 0 ? rawTimeout : 5;
     hudTimer = window.setTimeout(() => {
       if (store.get().activeView === "live" && !store.get().drawerOpen && store.get().modalStack.length === 0) {
         store.set({ hudVisible: false });
@@ -54,13 +62,16 @@ async function boot(): Promise<void> {
     return;
   }
 
+  await store.hydrateSettingsAndPrefs();
+
   const tuneChannel = async (channelId: string) => {
-    const ch = store.get().channels.find((c) => c.id === channelId);
+    const ch = store.getChannelById(channelId);
     if (!ch) return;
     if (ch.isLocked) {
-      const ok = await promptParentalPin(`"${ch.displayName}" is locked.`);
+      const ok = await promptParentalPin(`"${ch.displayName}" is locked.`, { channelId: ch.id });
       if (!ok) return;
     }
+    void vodContinuity.flushAndClear();
     const prev = store.get().currentChannelId;
     store.set({
       currentChannelId: ch.id,
@@ -68,6 +79,7 @@ async function boot(): Promise<void> {
       activeView: "live",
       drawerOpen: false,
     });
+    store.recordRecentChannel(ch.id);
     try {
       await api.playChannel(ch.id);
       wakeHud();
@@ -76,10 +88,41 @@ async function boot(): Promise<void> {
     }
   };
 
+  const returnToLiveTv = async () => {
+    while (store.closeTopModal()) {}
+    const wasVod = vodContinuity.isActive();
+    if (wasVod) {
+      await vodContinuity.flushAndClear();
+    }
+    const cur = store.get();
+    store.set({ activeView: "live", drawerOpen: false });
+    const needsLiveTune =
+      wasVod || cur.telemetry.state === "idle" || cur.telemetry.channelId === null;
+    if (needsLiveTune && cur.currentChannelId) {
+      await tuneChannel(cur.currentChannelId);
+    } else {
+      wakeHud();
+    }
+  };
+
+  const stopVodAndReturnToDetail = async () => {
+    const info = await vodContinuity.stopAndReturnToDetail();
+    bypassVodLock = true;
+    store.set({ activeView: "vod", drawerOpen: false });
+    bypassVodLock = false;
+    if (info) {
+      vodView.openItem(info.sourceId, info.item);
+    }
+  };
+
   const shell = el("div", "app-shell");
   const topHud = createTopHud(() => void toggleFullscreen());
-  const leftRail = createLeftRail();
+  const leftRail = createLeftRail(() => void returnToLiveTv());
   const stage = el("main", "overlay-stage");
+
+  let bypassSettingsLock = false;
+  let bypassVodLock = false;
+  let pinPromptPending = false;
 
   const quickGuide = createQuickGuide(
     (id) => void tuneChannel(id),
@@ -90,12 +133,39 @@ async function boot(): Promise<void> {
   );
   const epgGrid = createEpgGrid((id) => void tuneChannel(id));
   const multiview = createMultiView((id) => void tuneChannel(id));
-  const vodView = createVodViewSafe();
-  const searchView = createSearchView((id) => void tuneChannel(id));
+  const vodView = createVodView();
+  const searchView = createSearchView(
+    (id) => void tuneChannel(id),
+    (groupId) => store.set({ selectedGroupId: groupId, activeView: "quick-guide", drawerOpen: false }),
+    async (sourceId, item: VodTitle) => {
+      if (store.get().display.parentalLockVod) {
+        const ok = await promptParentalPin("On-Demand (VOD) is locked behind Parental PIN.", { scope: "vod" });
+        if (!ok) return;
+      }
+      bypassVodLock = true;
+      store.set({ activeView: "vod", drawerOpen: false });
+      bypassVodLock = false;
+      vodView.openItem(sourceId, item);
+    },
+    async (chId, title, startMs, stopMs) => {
+      const ch = store.getChannelById(chId);
+      if (ch?.isLocked) {
+        const ok = await promptParentalPin(`"${ch.displayName}" is locked.`, { channelId: ch.id });
+        if (!ok) return;
+      }
+      void api
+        .playCatchup(chId, title, startMs, stopMs)
+        .then(() => store.set({ activeView: "live", drawerOpen: false }))
+        .catch((err) => showToast(`Catch-up error: ${err}`, "error"));
+    }
+  );
 
-  stage.append(quickGuide, epgGrid, multiview.element, vodView, searchView);
+  stage.append(quickGuide, epgGrid, multiview.element, vodView.element, searchView);
 
-  const bottomBanner = createBottomBanner((id) => void tuneChannel(id));
+  const bottomBanner = createBottomBanner(
+    (id) => void tuneChannel(id),
+    () => void stopVodAndReturnToDetail()
+  );
   shell.append(topHud, leftRail, stage, bottomBanner);
 
   const settingsDrawer = createSettingsDrawer();
@@ -108,22 +178,113 @@ async function boot(): Promise<void> {
   toast.id = "toast";
 
   root.append(shell, settingsDrawer, safeZone, osdNum, toast);
+  vodContinuity.init(root);
+  window.addEventListener("beforeunload", () => {
+    void vodContinuity.flushAndClear();
+  });
+
+  let prevDrawerOpen = store.get().drawerOpen;
+  let prevActiveView = store.get().activeView;
 
   store.subscribe((s) => {
+    if (!prevDrawerOpen && s.drawerOpen) {
+      prevDrawerOpen = true;
+      if (s.display.parentalLockSettings && !bypassSettingsLock && !pinPromptPending) {
+        pinPromptPending = true;
+        store.set({ drawerOpen: false });
+        void promptParentalPin("Settings are locked behind Parental PIN.", { scope: "settings" }).then((ok) => {
+          pinPromptPending = false;
+          if (ok) {
+            bypassSettingsLock = true;
+            store.set({ drawerOpen: true });
+            bypassSettingsLock = false;
+          }
+        });
+        return;
+      }
+    } else {
+      prevDrawerOpen = s.drawerOpen;
+    }
+
+    if (prevActiveView !== "vod" && s.activeView === "vod") {
+      const returnView = prevActiveView;
+      prevActiveView = "vod";
+      if (s.display.parentalLockVod && !bypassVodLock && !pinPromptPending) {
+        pinPromptPending = true;
+        store.set({ activeView: returnView });
+        void promptParentalPin("On-Demand (VOD) is locked behind Parental PIN.", { scope: "vod" }).then((ok) => {
+          pinPromptPending = false;
+          if (ok) {
+            bypassVodLock = true;
+            store.set({ activeView: "vod", drawerOpen: false });
+            bypassVodLock = false;
+          }
+        });
+        return;
+      }
+    } else {
+      prevActiveView = s.activeView;
+    }
+
     quickGuide.classList.toggle("hidden", s.activeView !== "quick-guide");
     epgGrid.classList.toggle("hidden", s.activeView !== "epg");
     multiview.element.classList.toggle("hidden", s.activeView !== "multiview");
-    vodView.classList.toggle("hidden", s.activeView !== "vod");
+    vodView.element.classList.toggle("hidden", s.activeView !== "vod");
     searchView.classList.toggle("hidden", s.activeView !== "search");
     safeZone.classList.toggle("hidden", !s.display.safeZoneOverlay);
-  });
+  }, ["activeView", "drawerOpen", "display"]);
+  safeZone.classList.toggle("hidden", !store.get().display.safeZoneOverlay);
 
   // Subscribe to native libmpv telemetry
   await api.onTelemetry((tel) => {
     store.set({ telemetry: tel });
   });
 
+  const maybeWarnAccountExpiry = () => {
+    const expiring = earliestExpiringSource(store.get().sources);
+    if (!expiring) return;
+    const todayKey = String(dayNumber(Date.now()));
+    try {
+      if (localStorage.getItem("echostream_expiry_warn_day") === todayKey) return;
+      localStorage.setItem("echostream_expiry_warn_day", todayKey);
+    } catch {
+      // ignore localStorage errors
+    }
+    openAccountExpiryModal(expiring, () => store.set({ drawerOpen: true, settingsTab: "account" }));
+  };
+
   await store.reloadCatalogData();
+  maybeWarnAccountExpiry();
+
+  let refreshInFlight = false;
+  const runAutoRefreshIfNeeded = async (forceCheckInitial: boolean) => {
+    if (refreshInFlight) return;
+    const cur = store.get();
+    const hours = cur.display.autoRefreshHours;
+    const now = Date.now();
+    const staleSources = cur.sources.filter((src) => {
+      if (!src.isActive) return false;
+      if (forceCheckInitial && (src.lastSyncMs === 0 || (src.channelCount === 0 && src.vodCount === 0))) return true;
+      if (hours > 0 && now - src.lastSyncMs > hours * 3600_000) return true;
+      return false;
+    });
+    if (!staleSources.length) return;
+    refreshInFlight = true;
+    try {
+      for (const src of staleSources) {
+        try {
+          await api.refreshSourceCatalog(src.id);
+        } catch {
+          // ignore background refresh failures
+        }
+      }
+      await store.reloadCatalogData();
+      maybeWarnAccountExpiry();
+    } finally {
+      refreshInFlight = false;
+    }
+  };
+  window.setTimeout(() => void runAutoRefreshIfNeeded(true), 20_000);
 
   if (store.get().sources.length === 0) {
     root.appendChild(
@@ -136,19 +297,27 @@ async function boot(): Promise<void> {
   // Mouse & Touch ergonomics on Live TV background
   let lastTapAt = 0;
   document.addEventListener("pointermove", () => {
+    lastInteractionAt = Date.now();
     if (store.get().activeView === "live") wakeHud();
   });
 
   document.addEventListener("click", (e) => {
-    if (store.get().activeView !== "live" || store.get().drawerOpen || store.get().modalStack.length > 0) return;
-    if ((e.target as HTMLElement).closest(".left-rail, .top-hud, .bottom-banner, .titlebar")) return;
+    lastInteractionAt = Date.now();
+    const s = store.get();
+    if (s.activeView !== "live" || s.drawerOpen || store.hasActiveModal()) return;
+    if (
+      (e.target as HTMLElement).closest(
+        ".left-rail, .top-hud, .bottom-banner, .titlebar, .modal-backdrop, .context-menu, .settings-drawer"
+      )
+    )
+      return;
     const now = Date.now();
     if (now - lastTapAt < 300) {
       void toggleFullscreen();
       lastTapAt = 0;
     } else {
       lastTapAt = now;
-      if (store.get().hudVisible) store.set({ hudVisible: false });
+      if (s.hudVisible) store.set({ hudVisible: false });
       else wakeHud();
     }
   });
@@ -156,9 +325,16 @@ async function boot(): Promise<void> {
   document.addEventListener(
     "wheel",
     (e) => {
-      if (store.get().activeView !== "live" || store.get().drawerOpen) return;
-      if ((e.target as HTMLElement).closest(".left-rail, .top-hud, .bottom-banner")) return;
-      const curVol = store.get().telemetry.volume;
+      const s = store.get();
+      if (s.activeView !== "live" || s.drawerOpen || store.hasActiveModal()) return;
+      if (document.querySelector(".modal-backdrop, .context-menu")) return;
+      if (
+        (e.target as HTMLElement).closest(
+          ".left-rail, .top-hud, .bottom-banner, .titlebar, .modal-backdrop, .context-menu, .settings-drawer"
+        )
+      )
+        return;
+      const curVol = s.telemetry.volume;
       const next = Math.max(0, Math.min(150, curVol + (e.deltaY < 0 ? 5 : -5)));
       void api.setVolume(next);
       wakeHud();
@@ -167,43 +343,163 @@ async function boot(): Promise<void> {
   );
 
   // Keyboard shortcuts + multi-digit channel entry
+  const MAX_DIGITS = 5;
+  const COMMIT_DELAY_MS = 1800;
   let digitBuf = "";
   let digitTimer: number | null = null;
+  const clearDigitTimer = () => {
+    if (digitTimer !== null) {
+      window.clearTimeout(digitTimer);
+      digitTimer = null;
+    }
+  };
+  const cancelDigits = () => {
+    clearDigitTimer();
+    digitBuf = "";
+    osdNum.classList.add("hidden");
+  };
+  store.subscribe((s) => {
+    if (s.drawerOpen || s.modalStack.length > 0) {
+      cancelDigits();
+    }
+  }, ["modalStack", "drawerOpen"]);
   const commitDigits = () => {
+    clearDigitTimer();
     osdNum.classList.add("hidden");
     const num = Number(digitBuf);
     digitBuf = "";
     if (!Number.isFinite(num) || num <= 0) return;
-    const ch = store.get().channels.find((c) => c.channelNumber === num);
+
+    const s = store.get();
+    const preferSource = store.getChannelById(s.currentChannelId)?.sourceId ?? null;
+    const pickMatch = (list: ChannelItem[]): ChannelItem | undefined => {
+      const matches = list.filter((c) => c.channelNumber === num);
+      if (!matches.length) return undefined;
+      if (preferSource) {
+        const sameSource = matches.find((c) => c.sourceId === preferSource);
+        if (sameSource) return sameSource;
+      }
+      return matches[0];
+    };
+    const shown = s.channels.filter((c) => !c.isHidden);
+    const hidden = s.channels.filter((c) => c.isHidden);
+    const ch = pickMatch(shown) ?? pickMatch(hidden);
     if (ch) void tuneChannel(ch.id);
     else showToast(`Channel ${num} not found`, "warn");
   };
 
   window.addEventListener("keydown", (e) => {
-    const tag = (e.target as HTMLElement)?.tagName;
-    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") {
-      if (e.key === "Escape") (e.target as HTMLElement).blur();
-      return;
-    }
+    lastInteractionAt = Date.now();
+    const targetEl = e.target as HTMLElement | null;
+    const tag = targetEl?.tagName;
+    const isFormControl =
+      tag === "INPUT" ||
+      tag === "TEXTAREA" ||
+      tag === "SELECT" ||
+      Boolean(targetEl?.isContentEditable);
+    const modalOpen =
+      store.hasActiveModal() ||
+      Boolean(document.querySelector(".modal-backdrop, .context-menu"));
 
     const s = store.get();
     const kb = s.keybindings;
 
-    // Multi-View quick audio tile keys 1-4
-    if (s.activeView === "multiview" && ["Digit1", "Digit2", "Digit3", "Digit4"].includes(e.code)) {
-      e.preventDefault();
-      void multiview.setAudioTile(Number(e.code.replace("Digit", "")) - 1);
+    if (e.key === "Escape" || e.code === "Escape") {
+      if (digitBuf.length > 0) {
+        e.preventDefault();
+        cancelDigits();
+        return;
+      }
+      if (store.hasActiveModal()) {
+        e.preventDefault();
+        if (isFormControl) targetEl?.blur();
+        store.closeTopModal();
+        return;
+      }
+      if (isFormControl) {
+        e.preventDefault();
+        targetEl?.blur();
+        return;
+      }
+      if (s.drawerOpen) {
+        e.preventDefault();
+        store.set({ drawerOpen: false });
+        return;
+      }
+      if (s.activeView !== "live") {
+        e.preventDefault();
+        store.set({ activeView: "live" });
+        return;
+      }
+      if (vodContinuity.isActive()) {
+        e.preventDefault();
+        void stopVodAndReturnToDetail();
+        return;
+      }
+      if (s.fullscreen) {
+        e.preventDefault();
+        void toggleFullscreen();
+        return;
+      }
       return;
     }
 
-    // Channel number entry 0-9
-    if (/^Digit[0-9]$/.test(e.code) && !e.ctrlKey && !e.altKey) {
+    if (isFormControl) return;
+    if (modalOpen) return;
+
+    if (s.drawerOpen) {
+      if (e.code === kb.back || e.code === kb.settings) {
+        e.preventDefault();
+        store.set({ drawerOpen: false });
+      }
+      return;
+    }
+
+    // Multi-View quick audio tile keys 1-9 (top row + numpad)
+    const mvMatch = /^(?:Digit|Numpad)([1-9])$/.exec(e.code);
+    if (s.activeView === "multiview" && mvMatch && !e.ctrlKey && !e.altKey && !e.metaKey) {
       e.preventDefault();
-      digitBuf += e.code.replace("Digit", "");
+      void multiview.setAudioTile(Number(mvMatch[1]) - 1);
+      return;
+    }
+
+    // Active numeric channel entry controls
+    if (digitBuf.length > 0) {
+      if (e.code === "Enter" || e.code === "NumpadEnter") {
+        e.preventDefault();
+        commitDigits();
+        return;
+      }
+      if (e.code === "Backspace") {
+        e.preventDefault();
+        digitBuf = digitBuf.slice(0, -1);
+        if (digitBuf.length === 0) {
+          cancelDigits();
+        } else {
+          osdNum.textContent = digitBuf;
+          clearDigitTimer();
+          digitTimer = window.setTimeout(commitDigits, COMMIT_DELAY_MS);
+        }
+        return;
+      }
+      if (e.code === "Escape") {
+        e.preventDefault();
+        cancelDigits();
+        return;
+      }
+    }
+
+    // Channel number entry 0-9 (top row + numpad)
+    const digitMatch = /^(?:Digit|Numpad)([0-9])$/.exec(e.code);
+    if (digitMatch && !e.ctrlKey && !e.altKey && !e.metaKey) {
+      e.preventDefault();
+      const next = (digitBuf + digitMatch[1]).replace(/^0+(?=\d)/, "");
+      if (next.length > MAX_DIGITS) return;
+      digitBuf = next;
       osdNum.textContent = digitBuf;
       osdNum.classList.remove("hidden");
-      if (digitTimer !== null) window.clearTimeout(digitTimer);
-      digitTimer = window.setTimeout(commitDigits, 1500);
+      clearDigitTimer();
+      digitTimer = window.setTimeout(commitDigits, COMMIT_DELAY_MS);
       return;
     }
 
@@ -254,10 +550,23 @@ async function boot(): Promise<void> {
       wakeHud();
     } else if (e.code === kb.favorite && s.currentChannelId) {
       e.preventDefault();
-      const ch = s.channels.find((c) => c.id === s.currentChannelId);
+      const ch = store.getChannelById(s.currentChannelId);
       if (ch) {
-        void api.saveChannelEdit({ channelRef: ch.channelRef, isFavorite: !ch.isFavorite }).then(() => store.reloadCatalogData());
+        const nextFav = !ch.isFavorite;
+        store.patchChannelEdit(ch.channelRef, { isFavorite: nextFav });
+        void api.saveChannelEdit({ channelRef: ch.channelRef, isFavorite: nextFav });
       }
+    } else if (
+      e.code === "KeyS" &&
+      !e.ctrlKey &&
+      !e.altKey &&
+      !e.metaKey &&
+      s.activeView === "live" &&
+      vodContinuity.isActive()
+    ) {
+      e.preventDefault();
+      void stopVodAndReturnToDetail();
+      return;
     } else if (e.code === kb.safeZone) {
       e.preventDefault();
       const next = { ...s.display, safeZoneOverlay: !s.display.safeZoneOverlay };
@@ -271,13 +580,203 @@ async function boot(): Promise<void> {
     }
   });
 
-  // Reminder scheduler (every 15s)
+  const stopAllPlayback = async () => {
+    try {
+      await api.stopPlayback();
+      await api.stopMultiview();
+    } catch {
+      // ignore stop errors
+    }
+  };
+
+  const openReminderCountdownModal = (r: ReminderItem) => {
+    const modalId = `reminder-${r.id}`;
+    const backdrop = el("div", "modal-backdrop");
+    const card = el("div", "modal-card glass-panel");
+    card.style.width = "min(420px, 92vw)";
+
+    const TOTAL_SEC = 15;
+    let remainingSec = TOTAL_SEC;
+    let timerId: number | null = null;
+
+    card.appendChild(el("h3", "panel-title", `🔔 Starting Now: ${r.title}`));
+    card.appendChild(el("p", "panel-subtitle", r.channelName));
+    const countdownLabel = el("p", "panel-subtitle", `Auto-tuning in ${remainingSec}s...`);
+
+    const bar = el("div", "countdown-modal-bar");
+    const fill = el("div", "countdown-modal-fill");
+    fill.style.width = "100%";
+    bar.appendChild(fill);
+
+    const row = el("div", "transport-controls");
+    row.style.justifyContent = "flex-end";
+    const dismissBtn = el("button", "btn-glass", "Dismiss");
+    const tuneBtn = el("button", "btn-primary", "▶ Tune Now");
+
+    const close = () => {
+      if (timerId !== null) {
+        window.clearInterval(timerId);
+        timerId = null;
+      }
+      backdrop.remove();
+      store.popModal(modalId);
+    };
+
+    dismissBtn.onclick = () => close();
+    tuneBtn.onclick = () => {
+      close();
+      void tuneChannel(r.channelId);
+    };
+
+    row.append(dismissBtn, tuneBtn);
+    card.append(countdownLabel, bar, row);
+    backdrop.appendChild(card);
+    store.pushModal(modalId, close);
+    document.body.appendChild(backdrop);
+
+    timerId = window.setInterval(() => {
+      remainingSec -= 1;
+      if (remainingSec <= 0) {
+        close();
+        void tuneChannel(r.channelId);
+        return;
+      }
+      countdownLabel.textContent = `Auto-tuning in ${remainingSec}s...`;
+      fill.style.width = `${(remainingSec / TOTAL_SEC) * 100}%`;
+    }, 1000);
+  };
+
+  let activeWarningModal: { reason: "sleep" | "inactivity"; close: () => void } | null = null;
+  const openStopWarningModal = (reason: "sleep" | "inactivity", initialSec = 60) => {
+    if (activeWarningModal) return;
+    const modalId = `stop-warning-${reason}`;
+    const backdrop = el("div", "modal-backdrop");
+    const card = el("div", "modal-card glass-panel");
+    card.style.width = "min(440px, 92vw)";
+
+    const totalSec = Math.max(1, initialSec);
+    let remainingSec = totalSec;
+    let timerId: number | null = null;
+
+    const titleText = reason === "sleep" ? "⏱ Sleep Timer Ending" : "💤 Inactivity Timeout";
+    const descText =
+      reason === "sleep"
+        ? "Playback will stop soon unless you extend the sleep timer."
+        : "No recent activity detected. Playback will stop soon.";
+
+    card.appendChild(el("h3", "panel-title", titleText));
+    card.appendChild(el("p", "panel-subtitle", descText));
+    const countdownLabel = el("p", "panel-subtitle", `Stopping playback in ${remainingSec}s...`);
+
+    const bar = el("div", "countdown-modal-bar");
+    const fill = el("div", "countdown-modal-fill");
+    fill.style.width = "100%";
+    bar.appendChild(fill);
+
+    const row = el("div", "transport-controls");
+    row.style.justifyContent = "flex-end";
+    const stopNowBtn = el("button", "btn-danger", "Stop Playback Now");
+    const keepBtn = el("button", "btn-primary", "Keep Watching (+30m)");
+
+    const close = () => {
+      if (timerId !== null) {
+        window.clearInterval(timerId);
+        timerId = null;
+      }
+      if (activeWarningModal?.reason === reason) {
+        activeWarningModal = null;
+      }
+      backdrop.remove();
+      store.popModal(modalId);
+    };
+
+    activeWarningModal = { reason, close };
+
+    const handleExpireOrStop = async () => {
+      close();
+      if (reason === "sleep") {
+        store.set({ sleepTimerEndMs: null });
+      }
+      lastInteractionAt = Date.now();
+      await stopAllPlayback();
+      showToast(
+        reason === "sleep" ? "Sleep timer expired — playback stopped" : "Stopped playback due to inactivity",
+        "info"
+      );
+    };
+
+    stopNowBtn.onclick = () => void handleExpireOrStop();
+    keepBtn.onclick = () => {
+      close();
+      lastInteractionAt = Date.now();
+      if (reason === "sleep") {
+        store.set({ sleepTimerEndMs: Date.now() + 30 * 60_000 });
+        showToast("Sleep timer extended by 30 minutes", "ok");
+      } else {
+        showToast("Playback kept active", "ok");
+      }
+    };
+
+    row.append(stopNowBtn, keepBtn);
+    card.append(countdownLabel, bar, row);
+    backdrop.appendChild(card);
+    store.pushModal(modalId, close);
+    document.body.appendChild(backdrop);
+
+    timerId = window.setInterval(() => {
+      if (reason === "sleep") {
+        const endMs = store.get().sleepTimerEndMs;
+        if (endMs === null) {
+          close();
+          return;
+        }
+        remainingSec = Math.max(0, Math.ceil((endMs - Date.now()) / 1000));
+      } else {
+        remainingSec -= 1;
+      }
+      if (remainingSec <= 0) {
+        void handleExpireOrStop();
+        return;
+      }
+      countdownLabel.textContent = `Stopping playback in ${remainingSec}s...`;
+      fill.style.width = `${Math.min(100, (remainingSec / totalSec) * 100)}%`;
+    }, 1000);
+  };
+
+  // Reminder, Sleep Timer, Inactivity & Auto-Refresh scheduler (every 1s; auto-refresh throttled to 15s)
+  let lastAutoRefreshCheckAt = 0;
   window.setInterval(async () => {
     const now = Date.now();
-    for (const r of store.get().reminders) {
+    const cur = store.get();
+
+    if (cur.sleepTimerEndMs !== null) {
+      const remainingMs = cur.sleepTimerEndMs - now;
+      if (remainingMs <= 0 && !activeWarningModal) {
+        store.set({ sleepTimerEndMs: null });
+        await stopAllPlayback();
+        showToast("Sleep timer expired — playback stopped", "info");
+      } else if (remainingMs > 0 && remainingMs <= 60_000 && !activeWarningModal) {
+        openStopWarningModal("sleep", Math.ceil(remainingMs / 1000));
+      }
+    }
+
+    const inactivityMin = cur.display.inactivityTimeoutMin;
+    const isPlayingOrMv = cur.telemetry.state !== "idle" || cur.activeView === "multiview";
+    if (
+      inactivityMin > 0 &&
+      isPlayingOrMv &&
+      !activeWarningModal &&
+      now - lastInteractionAt >= inactivityMin * 60_000
+    ) {
+      openStopWarningModal("inactivity", 60);
+    }
+
+    for (const r of cur.reminders) {
       if (!r.fired && r.startUtcMs <= now && r.stopUtcMs > now) {
-        r.fired = true;
+        store.markReminderFiredLocal(r.id);
+        void api.markReminderFired(r.id);
         showToast(`🔔 Starting now: ${r.title} (${r.channelName})`, "ok");
+        openReminderCountdownModal(r);
         try {
           let granted = await isPermissionGranted();
           if (!granted) {
@@ -295,12 +794,18 @@ async function boot(): Promise<void> {
         }
       }
     }
-  }, 15_000);
-}
 
-import { createVodView } from "./components/VodView";
-function createVodViewSafe(): HTMLElement {
-  return createVodView();
+    if (now - lastAutoRefreshCheckAt >= 15_000) {
+      lastAutoRefreshCheckAt = now;
+      if (
+        !cur.drawerOpen &&
+        cur.modalStack.length === 0 &&
+        (cur.activeView === "live" || now - lastInteractionAt >= 60_000)
+      ) {
+        void runAutoRefreshIfNeeded(false);
+      }
+    }
+  }, 1000);
 }
 
 void boot();

@@ -15,10 +15,10 @@
       {
         "label": "main",
         "title": "EchoStreamTV",
-        "width": 1440,
-        "height": 860,
-        "minWidth": 960,
-        "minHeight": 600,
+        "width": 1280,
+        "height": 720,
+        "minWidth": 800,
+        "minHeight": 540,
         "decorations": false,
         "transparent": true,
         "center": true,
@@ -32,6 +32,11 @@
   "bundle": {
     "active": true,
     "targets": ["nsis"],
+    "publisher": "EchoStreamTV Project",
+    "shortDescription": "EchoStreamTV Native Windows IPTV & On-Demand Player",
+    "longDescription": "Native Windows desktop IPTV, Live TV Guide, Catch-Up, Multi-View, and On-Demand player powered by libmpv and hardware D3D11 acceleration.",
+    "copyright": "Copyright (c) 2026 EchoStreamTV Contributors",
+    "category": "Video",
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
@@ -49,7 +54,11 @@
       "nsis": {
         "installMode": "currentUser",
         "installerHooks": "./nsis/installer-hooks.nsh",
-        "displayLanguageSelector": false
+        "displayLanguageSelector": false,
+        "installerIcon": "icons/icon.ico",
+        "uninstallerIcon": "icons/icon.ico",
+        "startMenuFolder": "EchoStreamTV",
+        "compression": "lzma"
       }
     }
   }

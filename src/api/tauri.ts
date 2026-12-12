@@ -2,12 +2,16 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen, UnlistenFn } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import type {
+  AudioDeviceInfo,
+  CatalogStats,
   ChannelGroup,
   ChannelItem,
   ConnectionTestResult,
   DisplaySettings,
   EditSessionInfo,
   EpgProgram,
+  MultiViewPersistedState,
+  MultiViewSlotStatusInfo,
   NameCleanupConfig,
   PairingPollResponse,
   PairingSessionInfo,
@@ -16,15 +20,21 @@ import type {
   PinVerifyResult,
   PlaybackSettings,
   PlayerTelemetry,
+  RecordingItem,
   ReminderItem,
+  ScheduleRecordingInput,
   SettingsBundle,
   SourceSummary,
+  UiPreferences,
+  UnifiedSearchResults,
   VideoRect,
   VodCategory,
+  VodLanguageCount,
   VodMovieDetail,
   VodResumeEntry,
   VodSeriesDetail,
   VodTitle,
+  VodTitlePage,
   VodWatchlistEntry,
 } from "../types";
 
@@ -41,6 +51,8 @@ export const api = {
     invoke<SourceSummary>("add_m3u_source", { name, playlistUrl, epgUrl, makePrimary }),
   updateSource: (sourceId: string, name: string, epgOffsetMinutes: number, userAgent: string, referrer: string) =>
     invoke<SourceSummary>("update_source", { sourceId, name, epgOffsetMinutes, userAgent, referrer }),
+  updateSourceEpgUrl: (sourceId: string, epgUrl: string) =>
+    invoke<SourceSummary>("update_source_epg_url", { sourceId, epgUrl }),
   toggleSourceActive: (sourceId: string, active: boolean) =>
     invoke<void>("toggle_source_active", { sourceId, active }),
   setSourcePrimary: (sourceId: string) =>
@@ -59,6 +71,9 @@ export const api = {
 
   listChannels: (includeHiddenGroups = false) =>
     invoke<ChannelItem[]>("list_channels", { includeHiddenGroups }),
+  listHiddenChannels: () => invoke<ChannelItem[]>("list_hidden_channels"),
+  unhideAllChannelsAndGroups: () => invoke<number>("unhide_all_channels_and_groups"),
+  getCatalogStats: () => invoke<CatalogStats>("get_catalog_stats"),
   saveChannelEdit: (edit: {
     channelRef: string;
     isFavorite?: boolean;
@@ -70,23 +85,54 @@ export const api = {
   }) => invoke<void>("save_channel_edit", { edit }),
   listRecentChannelIds: (limit = 40) =>
     invoke<string[]>("list_recent_channel_ids", { limit }),
+  reorderChannels: (scope: "favorite" | "group", orderedRefs: string[]) =>
+    invoke<void>("reorder_channels", { scope, orderedRefs }),
 
-  queryEpgWindow: (tvgIds: string[], fromMs: number, toMs: number) =>
-    invoke<EpgProgram[]>("query_epg_window", { tvgIds, fromMs, toMs }),
+  unifiedSearch: (query: string, vodLanguages?: string[], limitPerKind?: number) =>
+    invoke<UnifiedSearchResults>("unified_search", {
+      query,
+      vodLanguages: vodLanguages ?? null,
+      limitPerKind: limitPerKind ?? null,
+    }),
+
+  queryEpgWindow: (tvgIds: string[], fromMs: number, toMs: number, marginMs?: number) =>
+    invoke<EpgProgram[]>("query_epg_window", { tvgIds, fromMs, toMs, marginMs: marginMs ?? null }),
+  fetchChannelEpgFallback: (channelId: string, mode: "short" | "table", fromMs?: number, toMs?: number) =>
+    invoke<EpgProgram[]>("fetch_channel_epg_fallback", {
+      channelId,
+      mode,
+      fromMs: fromMs ?? null,
+      toMs: toMs ?? null,
+    }),
   searchEpg: (query: string, limit = 60) =>
     invoke<EpgProgram[]>("search_epg", { query, limit }),
 
   listReminders: () => invoke<ReminderItem[]>("list_reminders"),
   addReminder: (reminder: ReminderItem) => invoke<void>("add_reminder", { reminder }),
   deleteReminder: (id: string) => invoke<void>("delete_reminder", { id }),
+  markReminderFired: (id: string) => invoke<void>("mark_reminder_fired", { id }),
 
   playChannel: (channelId: string) => invoke<void>("play_channel", { channelId }),
   playCatchup: (channelId: string, programTitle: string, startUtcMs: number, stopUtcMs: number) =>
     invoke<void>("play_catchup", { channelId, programTitle, startUtcMs, stopUtcMs }),
   playVodMovie: (sourceId: string, vodId: string, title: string, ext: string, resumeSec?: number) =>
     invoke<void>("play_vod_movie", { sourceId, vodId, title, ext, resumeSec: resumeSec ?? null }),
-  playVodEpisode: (sourceId: string, episodeId: string, title: string, ext: string, resumeSec?: number) =>
-    invoke<void>("play_vod_episode", { sourceId, episodeId, title, ext, resumeSec: resumeSec ?? null }),
+  playVodEpisode: (
+    sourceId: string,
+    episodeId: string,
+    title: string,
+    ext: string,
+    resumeSec?: number,
+    seriesId?: string,
+  ) =>
+    invoke<void>("play_vod_episode", {
+      sourceId,
+      episodeId,
+      title,
+      ext,
+      resumeSec: resumeSec ?? null,
+      seriesId: seriesId ?? null,
+    }),
   stopPlayback: () => invoke<void>("stop_playback"),
   togglePause: () => invoke<boolean>("toggle_pause"),
   toggleMute: () => invoke<boolean>("toggle_mute"),
@@ -96,26 +142,73 @@ export const api = {
   selectTrack: (kind: "audio" | "sub", id: number) => invoke<void>("select_track", { kind, id }),
   getTelemetry: () => invoke<PlayerTelemetry>("get_telemetry"),
   getPlayerLogs: () => invoke<string[]>("get_player_logs"),
+  getPlaybackLogPath: () => invoke<string>("get_playback_log_path"),
+  listAudioDevices: () => invoke<AudioDeviceInfo[]>("list_audio_devices"),
   syncVideoBounds: () => invoke<void>("sync_video_bounds"),
+  startLiveTimeshift: () => invoke<void>("start_live_timeshift"),
+  timeshiftBackToLive: () => invoke<void>("timeshift_back_to_live"),
 
-  setMultiviewTile: (index: number, rect: VideoRect, channelId: string) =>
-    invoke<void>("set_multiview_tile", { index, rect, channelId }),
-  updateMultiviewRects: (rects: VideoRect[]) =>
+  listRecordings: () => invoke<RecordingItem[]>("list_recordings"),
+  scheduleRecording: (input: ScheduleRecordingInput) =>
+    invoke<RecordingItem>("schedule_recording", { input }),
+  stopRecording: (id: string) => invoke<void>("stop_recording", { id }),
+  deleteRecording: (id: string) => invoke<void>("delete_recording", { id }),
+  playRecording: (id: string) => invoke<void>("play_recording", { id }),
+
+  setMultiviewTile: (index: number, rect: VideoRect, channelId: string, pinUnlocked?: boolean) =>
+    invoke<void>("set_multiview_tile", { index, rect, channelId, pinUnlocked: pinUnlocked ?? false }),
+  clearMultiviewTile: (index: number) => invoke<void>("clear_multiview_tile", { index }),
+  setMultiviewLayout: (count: number, rects: (VideoRect | null)[]) =>
+    invoke<void>("set_multiview_layout", { count, rects }),
+  swapMultiviewTiles: (a: number, b: number) => invoke<void>("swap_multiview_tiles", { a, b }),
+  updateMultiviewRects: (rects: (VideoRect | null)[]) =>
     invoke<void>("update_multiview_rects", { rects }),
   setMultiviewAudioTile: (index: number) =>
     invoke<void>("set_multiview_audio_tile", { index }),
   stopMultiview: () => invoke<void>("stop_multiview"),
+  getMultiviewState: () => invoke<MultiViewPersistedState | null>("get_multiview_state"),
+  saveMultiviewState: (layout: string, channelIds: (string | null)[], audioTile: number) =>
+    invoke<void>("save_multiview_state", { mvState: { layout, channelIds, audioTile } }),
+  getMultiviewStatuses: () => invoke<MultiViewSlotStatusInfo[]>("get_multiview_statuses"),
 
   fetchVodCategories: (sourceId: string, isSeries: boolean) =>
     invoke<VodCategory[]>("fetch_vod_categories_cmd", { sourceId, isSeries }),
   fetchVodTitles: (sourceId: string, categoryId: string, isSeries: boolean) =>
     invoke<VodTitle[]>("fetch_vod_titles_cmd", { sourceId, categoryId, isSeries }),
+  listVodLanguages: (sourceId: string, isSeries: boolean) =>
+    invoke<VodLanguageCount[]>("list_vod_languages_cmd", { sourceId, isSeries }),
+  fetchVodTitlesFiltered: (
+    sourceId: string,
+    categoryId: string,
+    isSeries: boolean,
+    languages: string[],
+    sortBy: string,
+    limit: number,
+    offset: number,
+  ) =>
+    invoke<VodTitlePage>("fetch_vod_titles_filtered_cmd", {
+      sourceId,
+      categoryId,
+      isSeries,
+      languages,
+      sortBy,
+      limit,
+      offset,
+    }),
   fetchMovieDetail: (sourceId: string, vodId: string) =>
     invoke<VodMovieDetail>("fetch_movie_detail_cmd", { sourceId, vodId }),
   fetchSeriesDetail: (sourceId: string, seriesId: string) =>
     invoke<VodSeriesDetail>("fetch_series_detail_cmd", { sourceId, seriesId }),
   saveVodResume: (entry: VodResumeEntry) => invoke<void>("save_vod_resume", { entry }),
   getVodResume: (itemKey: string) => invoke<VodResumeEntry | null>("get_vod_resume", { itemKey }),
+  listWatchProgress: (unfinishedOnly: boolean, limit?: number) =>
+    invoke<VodResumeEntry[]>("list_watch_progress", {
+      unfinishedOnly,
+      limit: limit ?? null,
+    }),
+  listSeriesProgress: (sourceId: string, seriesId: string) =>
+    invoke<VodResumeEntry[]>("list_series_progress", { sourceId, seriesId }),
+  deleteWatchProgress: (itemKey: string) => invoke<void>("delete_watch_progress", { itemKey }),
   toggleWatchlist: (entry: VodWatchlistEntry) => invoke<boolean>("toggle_watchlist", { entry }),
   listWatchlist: () => invoke<VodWatchlistEntry[]>("list_watchlist"),
 
@@ -130,6 +223,8 @@ export const api = {
     invoke<void>("ack_remote_edit_change", { baseUrl, sessionId, tvToken, n, outcome }),
   endRemoteEditSession: (baseUrl: string, sessionId: string, tvToken: string) =>
     invoke<void>("end_remote_edit_session", { baseUrl, sessionId, tvToken }),
+  uploadRemoteEditSnapshot: (baseUrl: string, sessionId: string, key: string, tvToken: string, rev: number) =>
+    invoke<void>("upload_remote_edit_snapshot", { baseUrl, sessionId, key, tvToken, rev }),
   applyRemoteEditBatch: (ops: unknown[]) => invoke<number>("apply_remote_edit_batch", { ops }),
 
   getSettingsBundle: () => invoke<SettingsBundle>("get_settings_bundle"),
@@ -141,21 +236,33 @@ export const api = {
     invoke<void>("save_name_cleanup", { config }),
   saveKeybindings: (keybindings: Record<string, string>) =>
     invoke<void>("save_keybindings", { keybindings }),
+  saveUiPrefs: (prefs: UiPreferences) => invoke<void>("save_ui_prefs", { prefs }),
 
   getParentalStatus: () => invoke<ParentalStatus>("get_parental_status"),
-  setParentalPin: (newPin: string, currentPin?: string) =>
-    invoke<void>("set_parental_pin", { newPin, currentPin: currentPin ?? null }),
+  setParentalPin: (newPin: string, confirmPin: string, currentPin?: string) =>
+    invoke<void>("set_parental_pin", { newPin, confirmPin, currentPin: currentPin ?? null }),
   clearParentalPin: (currentPin: string) =>
     invoke<void>("clear_parental_pin", { currentPin }),
-  verifyParentalPin: (pin: string) =>
-    invoke<PinVerifyResult>("verify_parental_pin", { pin }),
+  verifyParentalPin: (pin: string, scope?: string, channelId?: string) =>
+    invoke<PinVerifyResult>("verify_parental_pin", { pin, scope: scope ?? null, channelId: channelId ?? null }),
+  isParentalUnlocked: (scope?: string, channelId?: string) =>
+    invoke<boolean>("is_parental_unlocked", { scope: scope ?? null, channelId: channelId ?? null }),
+  lockParentalSession: () => invoke<void>("lock_parental_session"),
+  isVodLocked: (sourceId: string, kind: "movie" | "series", itemId: string) =>
+    invoke<boolean>("is_vod_locked", { sourceId, kind, itemId }),
+  setVodLocked: (sourceId: string, kind: "movie" | "series", itemId: string, locked: boolean) =>
+    invoke<boolean>("set_vod_locked", { sourceId, kind, itemId, locked }),
 
   exportBackupV2Json: () => invoke<string>("export_backup_v2_json"),
   importBackupV2Json: (jsonText: string) =>
     invoke<number>("import_backup_v2_json", { jsonText }),
+  writeExportFile: (path: string, contents: string) =>
+    invoke<void>("write_export_file", { path, contents }),
 
   onTelemetry: (cb: (t: PlayerTelemetry) => void): Promise<UnlistenFn> =>
     listen<PlayerTelemetry>("player-telemetry", (ev) => cb(ev.payload)),
+  onMultiviewStatus: (cb: (slots: MultiViewSlotStatusInfo[]) => void): Promise<UnlistenFn> =>
+    listen<MultiViewSlotStatusInfo[]>("multiview-status", (ev) => cb(ev.payload)),
 
   win: () => getCurrentWindow(),
 };

@@ -1,4 +1,6 @@
 import { api } from "../api/tauri";
+import logoHorizontal from "../assets/logo-horizontal.png";
+import logoIcon from "../assets/logo-icon.png";
 import { store } from "../state/store";
 import type { PairingSessionInfo } from "../types";
 import { appendTrustedSvg, clear, el, showToast } from "../utils/dom";
@@ -13,6 +15,17 @@ export function createSetupWizard(
   let tab: "xtream" | "m3u" | "qr" = "xtream";
   let pollTimer: number | null = null;
   let session: PairingSessionInfo | null = null;
+
+  const wizardBrand = el("div", "setup-brand");
+  const iconImg = el("img", "setup-icon-img") as HTMLImageElement;
+  iconImg.src = logoIcon;
+  iconImg.alt = "";
+  iconImg.draggable = false;
+  const logoImg = el("img", "setup-logo-img") as HTMLImageElement;
+  logoImg.src = logoHorizontal;
+  logoImg.alt = "EchoStreamTV";
+  logoImg.draggable = false;
+  wizardBrand.append(iconImg, logoImg);
 
   const title = el("h2", "panel-title", "Welcome to EchoStreamTV");
   const subtitle = el(
@@ -140,11 +153,14 @@ export function createSetupWizard(
       qrBox.style.padding = "6px";
 
       const row = el("div", "transport-controls");
-      const newBtn = el("button", "btn-glass", "↻ New Code");
+      const newBtn = el("button", "btn-glass", "↻ New Code") as HTMLButtonElement;
       const skipBtn = el("button", "btn-glass", "Skip for Now");
 
       const startQr = async () => {
         if (pollTimer !== null) window.clearInterval(pollTimer);
+        newBtn.disabled = true;
+        clear(qrBox);
+        status.textContent = "Generating encrypted pairing session...";
         try {
           session = await api.startRelayPairing();
           appendTrustedSvg(qrBox, session.qrSvg);
@@ -179,6 +195,9 @@ export function createSetupWizard(
                 cRow.append(discardBtn, acceptBtn);
                 body.appendChild(cRow);
                 discardBtn.focus();
+              } else if (res.status === "expired") {
+                if (pollTimer !== null) window.clearInterval(pollTimer);
+                status.textContent = "QR code expired. Click ↻ New Code.";
               }
             } catch {
               // ignore transient
@@ -186,10 +205,12 @@ export function createSetupWizard(
           }, 3000);
         } catch (err) {
           status.textContent = `Could not reach relay: ${err}`;
+        } finally {
+          newBtn.disabled = false;
         }
       };
 
-      newBtn.onclick = startQr;
+      newBtn.onclick = () => void startQr();
       skipBtn.onclick = finish;
       row.append(newBtn, skipBtn);
       body.append(qrBox, status, row);
@@ -198,7 +219,7 @@ export function createSetupWizard(
   };
 
   renderBody();
-  card.append(title, subtitle, tabs, body);
+  card.append(wizardBrand, title, subtitle, tabs, body);
   wrap.appendChild(card);
   return wrap;
 }

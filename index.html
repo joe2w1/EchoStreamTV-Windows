@@ -4,10 +4,17 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>EchoStreamTV</title>
+  <link rel="icon" type="image/png" href="/src/assets/logo-icon.png" />
   <link rel="stylesheet" href="/src/styles/main.css" />
 </head>
 <body class="no-video">
-  <div id="app"></div>
+  <div id="app">
+    <div class="boot-splash">
+      <img class="boot-splash-icon" src="/src/assets/logo-icon.png" alt="" draggable="false" />
+      <img class="boot-splash-logo" src="/src/assets/logo-horizontal.png" alt="EchoStreamTV" draggable="false" />
+      <div class="boot-splash-sub">Loading EchoStreamTV…</div>
+    </div>
+  </div>
   <script type="module" src="/src/main.ts"></script>
 </body>
 </html>

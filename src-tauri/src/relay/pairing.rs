@@ -83,6 +83,69 @@ pub async fn start_pairing(client: &Client) -> AppResult<PairingSessionInfo> {
     Err(AppError::Relay(last_err))
 }
 
+pub(crate) fn parse_pairing_payload(payload: &Value) -> AppResult<IncomingPairingAccount> {
+    let v = payload.get("v").and_then(|x| x.as_u64()).unwrap_or(0);
+    if v != 1 {
+        return Err(AppError::Relay("Unsupported pairing payload version".into()));
+    }
+    let playlist_url = payload
+        .get("playlistUrl")
+        .or_else(|| payload.get("playlist_url"))
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let server = payload
+        .get("server")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let username = payload
+        .get("username")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let password = payload
+        .get("password")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .to_string();
+
+    if !playlist_url.is_empty() {
+        if let Some(xc) = crate::parsers::xtream::parse_xtream_from_url(&playlist_url) {
+            Ok(IncomingPairingAccount {
+                kind: "xtream".into(),
+                server: xc.server,
+                username: xc.username,
+                password: xc.password,
+                playlist_url,
+            })
+        } else {
+            Ok(IncomingPairingAccount {
+                kind: "m3u".into(),
+                server: String::new(),
+                username: String::new(),
+                password: String::new(),
+                playlist_url,
+            })
+        }
+    } else if !server.is_empty() {
+        Ok(IncomingPairingAccount {
+            kind: "xtream".into(),
+            server,
+            username,
+            password,
+            playlist_url: String::new(),
+        })
+    } else {
+        Err(AppError::Relay(
+            "Pairing payload missing server or playlistUrl".into(),
+        ))
+    }
+}
+
 pub async fn poll_pairing(
     client: &Client,
     base_url: &str,
@@ -104,68 +167,60 @@ pub async fn poll_pairing(
         200 => {
             let blob: SealedBlob = resp.json().await?;
             let payload: Value = decrypt_v1(key_b64u, pairing_id, &blob)?;
-            let v = payload.get("v").and_then(|x| x.as_u64()).unwrap_or(0);
-            if v != 1 {
-                return Err(AppError::Relay("Unsupported pairing payload version".into()));
-            }
-            let playlist_url = payload
-                .get("playlistUrl")
-                .or_else(|| payload.get("playlist_url"))
-                .and_then(|x| x.as_str())
-                .unwrap_or("")
-                .trim()
-                .to_string();
-            let server = payload
-                .get("server")
-                .and_then(|x| x.as_str())
-                .unwrap_or("")
-                .trim()
-                .to_string();
-            let username = payload
-                .get("username")
-                .and_then(|x| x.as_str())
-                .unwrap_or("")
-                .trim()
-                .to_string();
-            let password = payload
-                .get("password")
-                .and_then(|x| x.as_str())
-                .unwrap_or("")
-                .to_string();
-
-            let account = if !playlist_url.is_empty() {
-                if let Some(xc) = crate::parsers::xtream::parse_xtream_from_url(&playlist_url) {
-                    IncomingPairingAccount {
-                        kind: "xtream".into(),
-                        server: xc.server,
-                        username: xc.username,
-                        password: xc.password,
-                        playlist_url,
-                    }
-                } else {
-                    IncomingPairingAccount {
-                        kind: "m3u".into(),
-                        server: String::new(),
-                        username: String::new(),
-                        password: String::new(),
-                        playlist_url,
-                    }
-                }
-            } else {
-                IncomingPairingAccount {
-                    kind: "xtream".into(),
-                    server,
-                    username,
-                    password,
-                    playlist_url: String::new(),
-                }
-            };
-
+            let account = parse_pairing_payload(&payload)?;
             Ok(PairingPollResponse {
                 status: "received".into(),
                 account: Some(account),
             })
         }
         _ => Err(AppError::Relay(format!("Unexpected HTTP {code}"))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn render_qr_svg_produces_valid_svg() {
+        let svg = render_qr_svg("https://echostream-relay.example/p/abc#k=xyz")
+            .expect("render QR SVG");
+        assert!(svg.contains("<svg"));
+        assert!(svg.contains("</svg>"));
+    }
+
+    #[test]
+    fn parse_pairing_payload_handles_m3u_xtream_and_errors() {
+        let m3u = parse_pairing_payload(&serde_json::json!({
+            "v": 1,
+            "playlistUrl": "https://lists.example.com/tv.m3u"
+        }))
+        .expect("m3u payload");
+        assert_eq!(m3u.kind, "m3u");
+        assert_eq!(m3u.playlist_url, "https://lists.example.com/tv.m3u");
+
+        let xc_url = parse_pairing_payload(&serde_json::json!({
+            "v": 1,
+            "playlist_url": "http://line.example.com:8080/get.php?username=alice&password=secret&type=m3u_plus"
+        }))
+        .expect("xtream url payload");
+        assert_eq!(xc_url.kind, "xtream");
+        assert_eq!(xc_url.username, "alice");
+        assert_eq!(xc_url.password, "secret");
+
+        let xc_fields = parse_pairing_payload(&serde_json::json!({
+            "v": 1,
+            "server": "http://line.example.com:8080",
+            "username": "bob",
+            "password": "pw"
+        }))
+        .expect("xtream fields payload");
+        assert_eq!(xc_fields.kind, "xtream");
+        assert_eq!(xc_fields.server, "http://line.example.com:8080");
+        assert_eq!(xc_fields.username, "bob");
+        assert_eq!(xc_fields.password, "pw");
+
+        assert!(parse_pairing_payload(&serde_json::json!({ "v": 2, "server": "http://h" })).is_err());
+        assert!(parse_pairing_payload(&serde_json::json!({ "v": 1 })).is_err());
     }
 }
