@@ -26,6 +26,7 @@ use crate::player::mpv_ffi::{
     MPV_FORMAT_NONE,
 };
 use crate::player::resilience::{
+    is_tls_cert_error,
     decide_busy_slot_retry, format_stream_info_lines, parse_http_status_from_mpv_log,
     problem_hint_long, problem_hint_short, reconnect_delay_sec, resolve_auto_format_url,
     should_reconnect, vod_eof_is_premature, with_problem_hint, RECONNECT_MAX_ATTEMPTS,
@@ -118,6 +119,8 @@ pub struct PlayerTelemetry {
     pub problem_kind: String,
     pub problem_hint: String,
     pub problem_hint_short: String,
+    /// Source of the stream behind a "certUntrusted" problem, for "Trust anyway" (P1-31).
+    pub problem_source_id: String,
     pub stream_info_lines: Vec<String>,
     pub video_bitrate: i64,
     pub bandwidth: i64,
@@ -164,6 +167,7 @@ impl Default for PlayerTelemetry {
             problem_kind: String::new(),
             problem_hint: String::new(),
             problem_hint_short: String::new(),
+            problem_source_id: String::new(),
             stream_info_lines: Vec::new(),
             video_bitrate: 0,
             bandwidth: 0,
@@ -218,6 +222,8 @@ pub struct PlayTarget {
     pub user_agent: String,
     pub referrer: String,
     pub extra_headers: Vec<(String, String)>,
+    /// The source is trusted despite an untrusted certificate (P1-31).
+    pub allow_insecure_tls: bool,
     pub is_single_connection_source: bool,
     pub is_live: bool,
     pub start_position_sec: Option<f64>,
@@ -250,6 +256,8 @@ struct ActiveStreamState {
     frozen_since: Option<Instant>,
     last_http_status: Option<u16>,
     vo_error_seen: bool,
+    /// The stream failed certificate verification (P1-31).
+    tls_cert_error: bool,
 }
 
 impl Default for ActiveStreamState {
@@ -275,6 +283,7 @@ impl Default for ActiveStreamState {
             frozen_since: None,
             last_http_status: None,
             vo_error_seen: false,
+            tls_cert_error: false,
         }
     }
 }
@@ -291,6 +300,7 @@ struct TileRuntimeState {
     user_agent: String,
     referrer: String,
     extra_headers: Vec<(String, String)>,
+    allow_insecure_tls: bool,
     reconnect_attempt: u32,
     last_http_status: Option<u16>,
 }
@@ -313,6 +323,7 @@ impl Default for TileRuntimeState {
             user_agent: String::new(),
             referrer: String::new(),
             extra_headers: Vec::new(),
+            allow_insecure_tls: false,
             reconnect_attempt: 0,
             last_http_status: None,
         }
@@ -682,6 +693,7 @@ impl PlayerManager {
         // Telemetry reaches the UI: no URL or credential in the message (P1-24).
         let scrubbed = crate::security::log_scrub::scrub_sensitive(message);
         let message = scrubbed.as_str();
+        tel.problem_source_id.clear();
         if kind.is_empty() {
             tel.problem_kind.clear();
             tel.problem_hint.clear();
@@ -696,6 +708,7 @@ impl PlayerManager {
     }
 
     fn clear_problem_fields(tel: &mut PlayerTelemetry) {
+        tel.problem_source_id.clear();
         tel.error_message.clear();
         tel.problem_kind.clear();
         tel.problem_hint.clear();
@@ -782,7 +795,10 @@ impl PlayerManager {
         for builtin in BUILTIN_MPV_SCRIPTS {
             set_opt_warn(builtin, "no");
         }
-        set_opt_warn("tls-verify", "no");
+        // Stream certificates are verified (P1-31). HTTPS in the bundled libmpv goes through
+        // mpv's curl backend, which checks them against the Windows trust store. Each load turns
+        // this off only for a source the user chose to trust anyway.
+        set_opt_warn("tls-verify", "yes");
         // No reconnect_streamed: on live HLS it makes ffmpeg reconnect at the end of every
         // chunked segment (IPTVnator #1682). A dropped live stream is reconnected by the
         // player's own bounded reconnect instead (P1-12, P1-15).
@@ -999,6 +1015,7 @@ impl PlayerManager {
             st.frozen_since = None;
             st.last_http_status = None;
             st.vo_error_seen = false;
+            st.tls_cert_error = false;
             gap_ms
         };
 
@@ -1063,6 +1080,12 @@ impl PlayerManager {
         if !target.is_live {
             target.start_position_sec = resume.or(target.start_position_sec);
         }
+        // Pick up a "Trust anyway" made since the failed attempt (P1-31).
+        if let Some(sid) = target.source_id.as_deref() {
+            if let Ok(Some(src)) = self.db.get_source_by_id(sid) {
+                target.allow_insecure_tls = src.allow_insecure_tls;
+            }
+        }
         self.play_primary(target)
     }
 
@@ -1111,6 +1134,7 @@ impl PlayerManager {
         };
         let _ = mpv.set_property_string("user-agent", ua);
         let _ = mpv.set_property_string("referrer", target.referrer.trim());
+        let _ = mpv.set_property_string("tls-verify", if target.allow_insecure_tls { "no" } else { "yes" });
 
         let header_list: Vec<String> = target
             .extra_headers
@@ -1175,6 +1199,7 @@ impl PlayerManager {
             st.active_url = effective_url.clone();
             st.last_http_status = None;
             st.vo_error_seen = false;
+            st.tls_cert_error = false;
         }
         {
             let mut tel = self.telemetry.lock();
@@ -1263,6 +1288,9 @@ impl PlayerManager {
                             if let Some(code) = parse_http_status_from_mpv_log(&info.text) {
                                 let mut st = mgr.state.lock();
                                 st.last_http_status = Some(code);
+                            }
+                            if is_tls_cert_error(&info.text) {
+                                mgr.state.lock().tls_cert_error = true;
                             }
 
                             let lower = info.text.to_ascii_lowercase();
@@ -1906,7 +1934,7 @@ impl PlayerManager {
 
     fn handle_stream_failure(self: &Arc<Self>, reason: &str, _err_code: i32) {
         let gen = self.generation.load(Ordering::SeqCst);
-        let (target_opt, http_status, vo_err, has_played, refused_count, slot_retry, slot_elapsed) = {
+        let (target_opt, http_status, vo_err, has_played, refused_count, slot_retry, slot_elapsed, tls_cert_error) = {
             let st = self.state.lock();
             let Some(t) = st.target.clone() else {
                 return;
@@ -1924,6 +1952,7 @@ impl PlayerManager {
                 st.refused_with_free_slot_count,
                 st.slot_retry_count,
                 elapsed,
+                st.tls_cert_error,
             )
         };
 
@@ -1934,6 +1963,19 @@ impl PlayerManager {
         // VO fallback if D3D11/VO error occurred
         if vo_err && self.vo_fallback_level.load(Ordering::SeqCst) < 2 {
             self.trigger_vo_fallback_restart(reason);
+            return;
+        }
+
+        // Untrusted certificate: retrying cannot help. The UI offers "Trust anyway" for the
+        // source (P1-31).
+        if tls_cert_error {
+            self.push_log(&format!("{reason} (certificate not trusted); not retrying"));
+            self.set_problem_telemetry("error", "certUntrusted", "This server's certificate is not trusted");
+            {
+                let mut tel = self.telemetry.lock();
+                tel.problem_source_id = target.source_id.clone().unwrap_or_default();
+            }
+            self.emit_telemetry();
             return;
         }
 
@@ -2276,6 +2318,7 @@ impl PlayerManager {
             st.last_progress_at = None;
             st.frozen_since = None;
             st.last_http_status = None;
+            st.tls_cert_error = false;
         }
 
         let mpv_opt = self.primary_mpv.lock().as_ref().map(Arc::clone);
@@ -2663,6 +2706,7 @@ impl PlayerManager {
         user_agent: String,
         referrer: String,
         extra_headers: Vec<(String, String)>,
+        allow_insecure_tls: bool,
         locked_blocked: bool,
     ) -> AppResult<()> {
         if index >= MAX_MULTIVIEW_TILES {
@@ -2703,6 +2747,7 @@ impl PlayerManager {
             s.user_agent = user_agent.clone();
             s.referrer = referrer.clone();
             s.extra_headers = extra_headers.clone();
+            s.allow_insecure_tls = allow_insecure_tls;
             s.reconnect_attempt = 0;
             s.last_http_status = None;
             s.gen
@@ -2740,6 +2785,7 @@ impl PlayerManager {
                 &user_agent,
                 &referrer,
                 &extra_headers,
+                allow_insecure_tls,
             ) {
                 mgr.push_log(&format!("Multi-View tile {index} start error: {e}"));
                 let mut slots = mgr.multiview_slots.lock();
@@ -2765,6 +2811,7 @@ impl PlayerManager {
         user_agent: &str,
         referrer: &str,
         extra_headers: &[(String, String)],
+        allow_insecure_tls: bool,
     ) -> AppResult<()> {
         let settings = self.db.get_playback_settings()?;
         let Some(hwnd) = self.host_pool.ensure_tile_hwnd(index, rect) else {
@@ -2801,6 +2848,7 @@ impl PlayerManager {
         };
         let _ = mpv.set_property_string("user-agent", ua);
         let _ = mpv.set_property_string("referrer", referrer.trim());
+        let _ = mpv.set_property_string("tls-verify", if allow_insecure_tls { "no" } else { "yes" });
         let header_list: Vec<String> = extra_headers
             .iter()
             .filter(|(k, _)| !k.trim().is_empty())
@@ -3073,6 +3121,7 @@ impl PlayerManager {
                     slot_b.user_agent,
                     slot_b.referrer,
                     slot_b.extra_headers,
+                    slot_b.allow_insecure_tls,
                     locked,
                 )?;
             }
@@ -3090,6 +3139,7 @@ impl PlayerManager {
                     slot_a.user_agent,
                     slot_a.referrer,
                     slot_a.extra_headers,
+                    slot_a.allow_insecure_tls,
                     locked,
                 )?;
             }

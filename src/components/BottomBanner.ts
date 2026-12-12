@@ -3,6 +3,7 @@ import { store } from "../state/store";
 import { vodContinuity } from "../state/vodContinuity";
 import type { ChannelItem, EpgProgram } from "../types";
 import { clear, el, formatDurationSec, formatTime, showToast } from "../utils/dom";
+import { promptParentalPin } from "./PinModal";
 
 const LANGUAGE_NAMES: Record<string, string> = {
   eng: "English",
@@ -203,6 +204,64 @@ export function createBottomBanner(
       .finally(() => (retryBtn.disabled = false));
   };
 
+  // Untrusted certificate (P1-31): trust this provider only after a clear warning.
+  const trustBtn = el("button", "btn-glass hidden", "Trust anyway…");
+  trustBtn.title = "This provider's certificate is not trusted";
+  let trustSourceId = "";
+  trustBtn.onclick = () => {
+    const sourceId = trustSourceId;
+    if (!sourceId) return;
+    const name = store.get().sources.find((s) => s.id === sourceId)?.name || "this provider";
+    const backdrop = el("div", "modal-backdrop");
+    const card = el("div", "modal-card glass-panel");
+    card.setAttribute("role", "alertdialog");
+    card.appendChild(el("h3", "panel-title", "This server's certificate is not trusted"));
+    card.appendChild(
+      el(
+        "p",
+        "panel-subtitle",
+        `EchoStreamTV can't confirm that streams from ${name} really come from that server. ` +
+          "If you trust it anyway, anyone on the network between you and the server could see or change what you watch from it. " +
+          "Only do this for a provider you trust. You can undo it in Settings → Account & URLs → Edit.",
+      ),
+    );
+    const row = el("div", "transport-controls");
+    row.style.justifyContent = "flex-end";
+    const cancel = el("button", "btn-primary", "Cancel");
+    const trust = el("button", "btn-danger", `Trust ${name}`);
+    const close = () => {
+      backdrop.remove();
+      store.popModal("trust-cert");
+    };
+    cancel.onclick = close;
+    trust.onclick = async () => {
+      trust.disabled = true;
+      try {
+        if (store.get().display.parentalLockSettings) {
+          const ok = await promptParentalPin("Confirm Parental PIN to change provider security.", { scope: "settings" });
+          if (!ok) {
+            trust.disabled = false;
+            return;
+          }
+        }
+        await api.setSourceInsecureTls(sourceId, true);
+        await store.reloadCatalogData();
+        close();
+        showToast(`Certificate checks are off for ${name}`, "warn");
+        await api.retryPlayback();
+      } catch (e) {
+        showToast(`Could not trust ${name}: ${e}`, "error");
+        trust.disabled = false;
+      }
+    };
+    row.append(cancel, trust);
+    card.appendChild(row);
+    backdrop.appendChild(card);
+    document.body.appendChild(backdrop);
+    store.pushModal("trust-cert", close);
+    window.setTimeout(() => cancel.focus(), 20);
+  };
+
   const stopVodBtn = el("button", "btn-danger hidden", "⏹ Stop (S)");
   stopVodBtn.title = "Stop VOD and return to details (Esc / S)";
   stopVodBtn.onclick = () => onStopVod?.();
@@ -250,7 +309,7 @@ export function createBottomBanner(
     store.set({ activeView: cur === "quick-guide" ? "live" : "quick-guide", drawerOpen: false });
   };
 
-  controls.append(retryBtn, backToLiveBtn, stopVodBtn, nextEpBtn, rewBtn, playBtn, fwdBtn, muteBtn, volRange, tracksBtn, lastBtn, qgBtn);
+  controls.append(retryBtn, trustBtn, backToLiveBtn, stopVodBtn, nextEpBtn, rewBtn, playBtn, fwdBtn, muteBtn, volRange, tracksBtn, lastBtn, qgBtn);
   banner.append(infoCol, controls);
 
   let epgChannelId: string | null = null;
@@ -349,6 +408,8 @@ export function createBottomBanner(
     }
 
     retryBtn.classList.toggle("hidden", !(t.state === "error" && t.canRetry));
+    trustSourceId = t.state === "error" && t.problemKind === "certUntrusted" ? t.problemSourceId : "";
+    trustBtn.classList.toggle("hidden", !trustSourceId);
 
     let pct = 0;
     if (t.errorMessage) {

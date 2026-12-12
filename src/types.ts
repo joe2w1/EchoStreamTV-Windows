@@ -18,6 +18,8 @@ export interface SourceSummary {
   hasEpgUrl: boolean;
   channelCount: number;
   vodCount: number;
+  /** "Trust anyway" was chosen for this provider's untrusted certificate. */
+  allowInsecureTls: boolean;
 }
 
 export interface ChannelGroup {
@@ -192,6 +194,7 @@ export interface PlayerTelemetry {
   problemKind: string;
   problemHint: string;
   problemHintShort: string;
+  problemSourceId: string;
   streamInfoLines: string[];
   videoBitrate: number;
   bandwidth: number;

@@ -188,7 +188,8 @@ impl Database {
                    s.last_sync_ms, s.expiry_epoch, s.max_connections, s.server_offset_sec,
                    s.has_epg_url,
                    COALESCE(cc.cnt, 0) AS ch_count,
-                   COALESCE(vc.cnt, 0) + COALESCE(xc.cnt, 0) AS vod_count
+                   COALESCE(vc.cnt, 0) + COALESCE(xc.cnt, 0) AS vod_count,
+                   s.allow_insecure_tls
             FROM sources s
             LEFT JOIN (SELECT source_id, COUNT(*) AS cnt FROM channels GROUP BY source_id) cc
                 ON cc.source_id = s.id
@@ -231,6 +232,17 @@ impl Database {
         Ok(())
     }
 
+    /// Per-source "Trust anyway" for an untrusted certificate (P1-31). Kept out of
+    /// `upsert_source`, so a refresh or edit never changes it.
+    pub fn set_source_insecure_tls(&self, source_id: &str, allow: bool) -> AppResult<bool> {
+        let conn = self.writer.lock();
+        let n = conn.execute(
+            "UPDATE sources SET allow_insecure_tls = ?2 WHERE id = ?1",
+            params![source_id, allow as i32],
+        )?;
+        Ok(n > 0)
+    }
+
     pub fn get_source_by_id(&self, source_id: &str) -> AppResult<Option<SourceSummary>> {
         let conn = self.read_conn();
         let mut stmt = conn.prepare_cached(
@@ -240,7 +252,8 @@ impl Database {
                    s.last_sync_ms, s.expiry_epoch, s.max_connections, s.server_offset_sec,
                    s.has_epg_url,
                    COALESCE(cc.cnt, 0) AS ch_count,
-                   COALESCE(vc.cnt, 0) + COALESCE(xc.cnt, 0) AS vod_count
+                   COALESCE(vc.cnt, 0) + COALESCE(xc.cnt, 0) AS vod_count,
+                   s.allow_insecure_tls
             FROM sources s
             LEFT JOIN (SELECT source_id, COUNT(*) AS cnt FROM channels GROUP BY source_id) cc
                 ON cc.source_id = s.id
@@ -3682,7 +3695,8 @@ fn migrate_conn(conn: &mut Connection) -> AppResult<()> {
             expiry_epoch INTEGER,
             max_connections INTEGER,
             server_offset_sec INTEGER NOT NULL DEFAULT 0,
-            has_epg_url INTEGER NOT NULL DEFAULT 0
+            has_epg_url INTEGER NOT NULL DEFAULT 0,
+            allow_insecure_tls INTEGER NOT NULL DEFAULT 0
         );
 
         CREATE TABLE IF NOT EXISTS groups (
@@ -4011,6 +4025,17 @@ fn migrate_conn(conn: &mut Connection) -> AppResult<()> {
         }
         conn.execute_batch("PRAGMA user_version = 5;")?;
     }
+    if user_version < 6 {
+        let has_col: bool = conn
+            .prepare("PRAGMA table_info(sources)")?
+            .query_map([], |r| r.get::<_, String>(1))?
+            .filter_map(Result::ok)
+            .any(|c| c == "allow_insecure_tls");
+        if !has_col {
+            conn.execute_batch("ALTER TABLE sources ADD COLUMN allow_insecure_tls INTEGER NOT NULL DEFAULT 0;")?;
+        }
+        conn.execute_batch("PRAGMA user_version = 6;")?;
+    }
     // Needs the vault key, so it is not part of a versioned step: a key that cannot be read
     // leaves the plain text in place until the next start instead of failing the open.
     let _ = encrypt_plaintext_recording_urls(conn);
@@ -4238,6 +4263,7 @@ fn map_source_summary_row(r: &rusqlite::Row) -> rusqlite::Result<SourceSummary> 
         has_epg_url: r.get::<_, i32>(14)? != 0,
         channel_count: cnt.max(0) as usize,
         vod_count: vod_cnt.max(0) as usize,
+        allow_insecure_tls: r.get::<_, i32>(17)? != 0,
     })
 }
 
@@ -4784,6 +4810,7 @@ mod tests {
             has_epg_url: true,
             channel_count: 0,
             vod_count: 0,
+            allow_insecure_tls: false,
         };
         db.upsert_source(&src).unwrap();
         db.replace_catalog(
@@ -4863,6 +4890,7 @@ mod tests {
             has_epg_url: false,
             channel_count: 0,
             vod_count: 0,
+            allow_insecure_tls: false,
         };
         db.upsert_source(&src).unwrap();
         db.replace_catalog(
@@ -4907,7 +4935,7 @@ mod tests {
         {
             let conn = db.read_conn();
             let uv: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-            assert_eq!(uv, 5);
+            assert_eq!(uv, 6);
             let mut tbl_stmt = conn
                 .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
                 .unwrap();
@@ -4990,6 +5018,7 @@ mod tests {
                 has_epg_url: false,
                 channel_count: 0,
                 vod_count: 0,
+                allow_insecure_tls: false,
             };
             db.upsert_source(&src).unwrap();
 
@@ -5096,6 +5125,7 @@ mod tests {
             has_epg_url: false,
             channel_count: 0,
             vod_count: 0,
+            allow_insecure_tls: false,
         }
     }
 
@@ -5352,6 +5382,24 @@ mod tests {
         assert_eq!(res.programs.len(), 3);
         let epg_order: Vec<&str> = res.programs.iter().map(|p| p.when_kind.as_str()).collect();
         assert_eq!(epg_order, vec!["now", "later", "past"]);
+    }
+
+    #[test]
+    fn insecure_tls_flag_is_per_source_and_survives_refresh() {
+        let db = Database::open_in_memory().unwrap();
+        db.upsert_source(&make_test_source("s1")).unwrap();
+        db.upsert_source(&make_test_source("s2")).unwrap();
+        assert!(!db.get_source_by_id("s1").unwrap().unwrap().allow_insecure_tls, "off by default");
+        assert!(db.set_source_insecure_tls("s1", true).unwrap());
+        // A refresh or edit rewrites the row through upsert_source: the choice must stay.
+        db.upsert_source(&make_test_source("s1")).unwrap();
+        assert!(db.get_source_by_id("s1").unwrap().unwrap().allow_insecure_tls);
+        assert!(!db.get_source_by_id("s2").unwrap().unwrap().allow_insecure_tls, "other source untouched");
+        let listed = db.list_sources().unwrap();
+        assert_eq!(listed.iter().filter(|s| s.allow_insecure_tls).count(), 1);
+        assert!(db.set_source_insecure_tls("s1", false).unwrap());
+        assert!(!db.get_source_by_id("s1").unwrap().unwrap().allow_insecure_tls);
+        assert!(!db.set_source_insecure_tls("missing", true).unwrap());
     }
 
     #[test]
@@ -5961,6 +6009,7 @@ mod tests {
             has_epg_url: true,
             channel_count: 0,
             vod_count: 0,
+            allow_insecure_tls: false,
         })
         .unwrap();
 

@@ -276,6 +276,7 @@ pub fn run() {
             commands::toggle_source_active,
             commands::set_source_primary,
             commands::delete_source,
+            commands::set_source_insecure_tls,
             commands::refresh_source_catalog,
             commands::list_groups,
             commands::set_group_hidden,

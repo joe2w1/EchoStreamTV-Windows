@@ -66,6 +66,7 @@ const initialTelemetry: PlayerTelemetry = {
   problemKind: "",
   problemHint: "",
   problemHintShort: "",
+  problemSourceId: "",
   streamInfoLines: [],
   videoBitrate: 0,
   bandwidth: 0,

@@ -45,6 +45,10 @@ pub struct SourceSummary {
     pub has_epg_url: bool,
     pub channel_count: usize,
     pub vod_count: usize,
+    /// The user chose "Trust anyway" for this provider's untrusted certificate (P1-31):
+    /// playback from it skips certificate checks. Off by default.
+    #[serde(default)]
+    pub allow_insecure_tls: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -216,6 +216,8 @@ export const api = {
   startRelayPairing: () => invoke<PairingSessionInfo>("start_relay_pairing"),
   pollRelayPairing: (handle: string) => invoke<PairingPollResponse>("poll_relay_pairing", { handle }),
   cancelRelayPairing: (handle: string) => invoke<void>("cancel_relay_pairing", { handle }),
+  setSourceInsecureTls: (sourceId: string, allow: boolean) =>
+    invoke<void>("set_source_insecure_tls", { sourceId, allow }),
 
   startRemoteEditSession: () => invoke<EditSessionInfo>("start_remote_edit_session"),
   pollRemoteEditChanges: (handle: string, after: number) =>
