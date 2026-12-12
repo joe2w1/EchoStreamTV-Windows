@@ -48,6 +48,19 @@ const SEEK_GRACE_SEC: u64 = 20;
 const HEALTHY_RESET_SEC: u64 = 30;
 const AUDIO_CHECK_DELAY_SEC: u64 = 4;
 const NO_AUDIO_MESSAGE: &str = "No decodable audio";
+/// Multi-View tile demuxer caps, independent of the primary buffer preset (P1-06).
+const TILE_MAX_BYTES: &str = "32MiB";
+const TILE_BACK_BUFFER: &str = "8MiB";
+/// mpv's built-in scripts; the app uses none of them.
+const BUILTIN_MPV_SCRIPTS: [&str; 7] = [
+    "load-stats-overlay",
+    "load-console",
+    "load-auto-profiles",
+    "load-select",
+    "load-positioning",
+    "load-commands",
+    "load-context-menu",
+];
 
 #[derive(Debug, PartialEq, Eq)]
 enum SilentAudioAction {
@@ -409,6 +422,7 @@ fn reconfig_counts_as_progress(state: &str) -> bool {
 /// this order, and never takes an earlier one while holding a later one:
 ///
 /// `state` → `telemetry` → `primary_mpv` → `multiview_mpvs` / `multiview_slots` → `event_thread`
+/// / `multiview_loops`
 ///
 /// The `timeshift_*`, `last_*`, `next_tile_start_at` and `active_audio_tile` locks are leaves:
 /// read or write them in a statement of their own and take no other lock while holding one.
@@ -430,6 +444,8 @@ pub struct PlayerManager {
     timeshift_live_target: Mutex<Option<PlayTarget>>,
     multiview_mpvs: Mutex<[Option<Arc<MpvInstance>>; MAX_MULTIVIEW_TILES]>,
     multiview_slots: Mutex<[TileRuntimeState; MAX_MULTIVIEW_TILES]>,
+    /// Each tile's event loop, so clearing a tile stops it and its core is destroyed (P1-05).
+    multiview_loops: Mutex<[Option<EventLoop>; MAX_MULTIVIEW_TILES]>,
     next_tile_start_at: Mutex<Instant>,
     active_audio_tile: Mutex<usize>,
     state: Mutex<ActiveStreamState>,
@@ -477,6 +493,7 @@ impl PlayerManager {
             timeshift_live_target: Mutex::new(None),
             multiview_mpvs: Mutex::new(std::array::from_fn(|_| None)),
             multiview_slots: Mutex::new(std::array::from_fn(|_| TileRuntimeState::default())),
+            multiview_loops: Mutex::new(std::array::from_fn(|_| None)),
             next_tile_start_at: Mutex::new(Instant::now()),
             active_audio_tile: Mutex::new(0),
             state: Mutex::new(ActiveStreamState::default()),
@@ -624,6 +641,20 @@ impl PlayerManager {
         }
     }
 
+    /// Multi-View tiles get a fixed small buffer whatever the primary preset is: nine tiles on
+    /// STEADY (128 MiB) or a custom 512 MiB would reserve gigabytes (P1-06).
+    pub fn tile_buffer_params() -> (String, &'static str, &'static str) {
+        (TILE_MAX_BYTES.into(), "6", "10")
+    }
+
+    fn stream_buffer_params(settings: &PlaybackSettings, is_multiview: bool) -> (String, &'static str, &'static str) {
+        if is_multiview {
+            Self::tile_buffer_params()
+        } else {
+            Self::buffer_preset_params(&settings.buffer_preset, settings.buffer_size_mb)
+        }
+    }
+
     pub fn buffer_preset_params(preset: &str, fallback_mb: u32) -> (String, &'static str, &'static str) {
         match preset.trim().to_ascii_uppercase().as_str() {
             "FAST" => ("32MiB".into(), "6", "10"),
@@ -742,6 +773,12 @@ impl PlayerManager {
         set_opt_warn("force-window", "no");
         set_opt_warn("ytdl", "no");
         set_opt_warn("load-scripts", "no");
+        // `load-scripts` only covers user scripts. The built-in ones each start a Lua VM and a
+        // thread per core (about 7 MB and 5 threads per Multi-View tile) and their key bindings
+        // are dead with input-default-bindings=no (P1-06).
+        for builtin in BUILTIN_MPV_SCRIPTS {
+            set_opt_warn(builtin, "no");
+        }
         set_opt_warn("tls-verify", "no");
         // No reconnect_streamed: on live HLS it makes ffmpeg reconnect at the end of every
         // chunked segment (IPTVnator #1682). A dropped live stream is reconnected by the
@@ -777,12 +814,11 @@ impl PlayerManager {
         let timeout_sec = settings.network_timeout_sec.clamp(5, 60).to_string();
         set_opt_warn("network-timeout", &timeout_sec);
         set_opt_warn("cache", "yes");
-        let (max_bytes, readahead_secs, cache_secs) =
-            Self::buffer_preset_params(&settings.buffer_preset, settings.buffer_size_mb);
+        let (max_bytes, readahead_secs, cache_secs) = Self::stream_buffer_params(settings, is_multiview);
         set_opt_warn("demuxer-max-bytes", &max_bytes);
         set_opt_warn("demuxer-readahead-secs", readahead_secs);
         set_opt_warn("cache-secs", cache_secs);
-        set_opt_warn("demuxer-max-back-bytes", "16MiB");
+        set_opt_warn("demuxer-max-back-bytes", if is_multiview { TILE_BACK_BUFFER } else { "16MiB" });
         let sub_font = if settings.sub_font.trim().is_empty() {
             "sans-serif"
         } else {
@@ -816,9 +852,26 @@ impl PlayerManager {
             set_opt_warn("audio-delay", &format!("{sec:.3}"));
         }
 
+        if is_multiview && cfg!(debug_assertions) {
+            // Test hook (debug builds only): extra mpv options for tiles, "name=value;name=value".
+            if let Ok(extra) = std::env::var("ECHOSTREAM_DEBUG_TILE_OPTS") {
+                for (k, v) in extra.split(';').filter_map(|kv| kv.split_once('=')) {
+                    set_opt_warn(k.trim(), v.trim());
+                }
+            }
+        }
         let _ = mpv.request_log_messages("warn");
         mpv.initialize()?;
         Self::apply_aspect_mode(&mpv, &settings.aspect_mode);
+        let read = |name: &str| mpv.get_property_string(name).unwrap_or_else(|| "?".into());
+        self.push_log(&format!(
+            "mpv buffers ({}): demuxer-max-bytes={} back-bytes={} readahead={}s cache={}s",
+            if is_multiview { "tile" } else { "primary" },
+            read("demuxer-max-bytes"),
+            read("demuxer-max-back-bytes"),
+            read("demuxer-readahead-secs"),
+            read("cache-secs"),
+        ));
 
         if observe_events {
             let _ = mpv.observe_property(1, "time-pos", MPV_FORMAT_DOUBLE);
@@ -2430,8 +2483,7 @@ impl PlayerManager {
         let timeout_sec = settings.network_timeout_sec.clamp(5, 60).to_string();
         let _ = mpv.set_property_string("network-timeout", &timeout_sec);
 
-        let (max_bytes, readahead_secs, cache_secs) =
-            Self::buffer_preset_params(&settings.buffer_preset, settings.buffer_size_mb);
+        let (max_bytes, readahead_secs, cache_secs) = Self::stream_buffer_params(settings, is_multiview);
         let _ = mpv.set_property_string("demuxer-max-bytes", &max_bytes);
         let _ = mpv.set_property_string("demuxer-readahead-secs", readahead_secs);
         let _ = mpv.set_property_string("cache-secs", cache_secs);
@@ -2616,10 +2668,7 @@ impl PlayerManager {
         self.stop_primary();
 
         if locked_blocked {
-            if let Some(mpv) = self.multiview_mpvs.lock()[index].take() {
-                let _ = mpv.command_async(0, &["stop"]);
-                mpv.wakeup();
-            }
+            self.destroy_tile(index);
             self.host_pool.hide_tile(index);
             {
                 let mut slots = self.multiview_slots.lock();
@@ -2721,19 +2770,25 @@ impl PlayerManager {
         let active_audio = *self.active_audio_tile.lock();
         let muted = index != active_audio;
 
-        let (mpv, spawned_new) = {
+        // The core and its event loop go in together under the tiles lock, so `destroy_tile`
+        // always finds both or neither (P1-05).
+        let mpv = {
             let mut tiles = self.multiview_mpvs.lock();
             if let Some(ref existing) = tiles[index] {
-                (Arc::clone(existing), false)
+                Arc::clone(existing)
             } else {
                 let created = self.create_configured_mpv(hwnd, &settings, muted, false, true)?;
                 tiles[index] = Some(Arc::clone(&created));
-                (created, true)
+                let lp = Self::spawn_tile_event_loop(Arc::clone(self), index, Arc::clone(&created));
+                if let Some(old) = self.multiview_loops.lock()[index].replace(lp) {
+                    Self::retire_event_loop(old);
+                }
+                created
             }
         };
-
-        if spawned_new {
-            Self::spawn_tile_event_loop(Arc::clone(self), index, Arc::clone(&mpv));
+        // Cleared or re-tuned while the core was being created: don't start a stream on it.
+        if self.multiview_slots.lock()[index].gen != my_gen {
+            return Ok(());
         }
 
         let ua = if !user_agent.trim().is_empty() {
@@ -2756,9 +2811,26 @@ impl PlayerManager {
         Ok(())
     }
 
-    fn spawn_tile_event_loop(mgr: Arc<Self>, index: usize, mpv: Arc<MpvInstance>) {
-        std::thread::spawn(move || loop {
-            if mgr.shutting_down.load(Ordering::SeqCst) {
+    /// A tile's event loop. It holds its own `Arc<MpvInstance>`, so the core is destroyed only
+    /// when the loop exits: `destroy_tile` sets `stop` (P1-05).
+    fn spawn_tile_event_loop(mgr: Arc<Self>, index: usize, mpv: Arc<MpvInstance>) -> EventLoop {
+        let stop = Arc::new(AtomicBool::new(false));
+        let loop_stop = Arc::clone(&stop);
+        let handle = std::thread::Builder::new()
+            .name(format!("mpv-tile-{index}-events"))
+            .spawn(move || {
+                Self::run_tile_event_loop(&mgr, index, &mpv, &loop_stop);
+                if cfg!(debug_assertions) {
+                    mgr.push_log(&format!("Multi-View tile {index} event loop exited"));
+                }
+            })
+            .expect("spawn tile event loop");
+        EventLoop { handle, stop }
+    }
+
+    fn run_tile_event_loop(mgr: &Arc<Self>, index: usize, mpv: &Arc<MpvInstance>, stop: &AtomicBool) {
+        loop {
+            if mgr.shutting_down.load(Ordering::SeqCst) || stop.load(Ordering::SeqCst) {
                 break;
             }
             let ev = mpv.wait_event(0.25);
@@ -2854,8 +2926,9 @@ impl PlayerManager {
 
                     if let Some((my_gen, delay_sec, url, terminal)) = retry_info {
                         if !terminal && !url.is_empty() {
-                            let mgr_retry = Arc::clone(&mgr);
-                            let mpv_retry = Arc::clone(&mpv);
+                            let mgr_retry = Arc::clone(mgr);
+                            // Weak: a tile cleared during the wait is destroyed now, not after it.
+                            let mpv_retry = Arc::downgrade(mpv);
                             std::thread::spawn(move || {
                                 std::thread::sleep(Duration::from_secs(delay_sec));
                                 if mgr_retry.shutting_down.load(Ordering::SeqCst) {
@@ -2866,7 +2939,9 @@ impl PlayerManager {
                                     slots[index].gen == my_gen && slots[index].status == "RECONNECTING"
                                 };
                                 if still_valid {
-                                    let _ = mpv_retry.command_async(my_gen, &["loadfile", &url, "replace"]);
+                                    if let Some(m) = mpv_retry.upgrade() {
+                                        let _ = m.command_async(my_gen, &["loadfile", &url, "replace"]);
+                                    }
                                 }
                             });
                         }
@@ -2874,17 +2949,49 @@ impl PlayerManager {
                 }
                 _ => {}
             }
-        });
+        }
     }
 
-    pub fn clear_multiview_tile(&self, index: usize) {
+    /// Stops a tile and destroys its core off the caller's thread (P1-05). A reaper thread joins
+    /// the tile's event loop and then drops the last reference, so `mpv_terminate_destroy` runs
+    /// there: never on the command thread (nine tiles would stall `stop_multiview`) or the loop.
+    fn destroy_tile(self: &Arc<Self>, index: usize) {
+        let mpv = self.multiview_mpvs.lock()[index].take();
+        let lp = self.multiview_loops.lock()[index].take();
+        if mpv.is_none() && lp.is_none() {
+            return;
+        }
+        if let Some(ref lp) = lp {
+            lp.stop.store(true, Ordering::SeqCst);
+        }
+        if let Some(ref m) = mpv {
+            let _ = m.command_async(0, &["stop"]);
+            m.wakeup();
+        }
+        let mgr = Arc::clone(self);
+        let _ = std::thread::Builder::new()
+            .name(format!("mpv-tile-{index}-reaper"))
+            .spawn(move || {
+                if let Some(lp) = lp {
+                    let _ = lp.handle.join();
+                }
+                if let Some(mpv) = mpv {
+                    let refs = Arc::strong_count(&mpv);
+                    drop(mpv);
+                    if cfg!(debug_assertions) {
+                        mgr.push_log(&format!(
+                            "Multi-View tile {index} destroyed (references before the final release: {refs})"
+                        ));
+                    }
+                }
+            });
+    }
+
+    pub fn clear_multiview_tile(self: &Arc<Self>, index: usize) {
         if index >= MAX_MULTIVIEW_TILES {
             return;
         }
-        if let Some(mpv) = self.multiview_mpvs.lock()[index].take() {
-            let _ = mpv.command_async(0, &["stop"]);
-            mpv.wakeup();
-        }
+        self.destroy_tile(index);
         self.host_pool.hide_tile(index);
         {
             let mut slots = self.multiview_slots.lock();
@@ -2895,7 +3002,7 @@ impl PlayerManager {
         self.emit_multiview_status();
     }
 
-    pub fn set_multiview_layout(&self, count: usize, rects: &[Option<VideoRect>]) {
+    pub fn set_multiview_layout(self: &Arc<Self>, count: usize, rects: &[Option<VideoRect>]) {
         let clamped = count.min(MAX_MULTIVIEW_TILES);
         for i in clamped..MAX_MULTIVIEW_TILES {
             self.clear_multiview_tile(i);
@@ -3003,21 +3110,10 @@ impl PlayerManager {
         }
     }
 
-    pub fn stop_multiview(&self) {
-        let taken: Vec<Arc<MpvInstance>> = {
-            let mut tiles = self.multiview_mpvs.lock();
-            tiles
-                .iter_mut()
-                .enumerate()
-                .filter_map(|(i, slot)| {
-                    self.host_pool.set_tile_rendering_active(i, false);
-                    slot.take()
-                })
-                .collect()
-        };
-        for mpv in taken {
-            let _ = mpv.command_async(0, &["stop"]);
-            mpv.wakeup();
+    pub fn stop_multiview(self: &Arc<Self>) {
+        for i in 0..MAX_MULTIVIEW_TILES {
+            self.host_pool.set_tile_rendering_active(i, false);
+            self.destroy_tile(i);
         }
         {
             let mut slots = self.multiview_slots.lock();
@@ -3051,6 +3147,10 @@ impl PlayerManager {
             mpv.wakeup();
             drop(mpv);
         }
+        let tile_loops: Vec<EventLoop> = self.multiview_loops.lock().iter_mut().filter_map(Option::take).collect();
+        for lp in tile_loops {
+            Self::retire_event_loop(lp);
+        }
 
         let old_loop = self.event_thread.lock().take();
         if let Some(old) = old_loop {
@@ -3077,6 +3177,25 @@ fn target_offset_ms_round(sec: f64) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn mib(v: &str) -> u64 {
+        v.trim_end_matches("MiB").parse().unwrap()
+    }
+
+    #[test]
+    fn tile_buffers_stay_capped_whatever_the_primary_preset() {
+        for preset in ["FAST", "STEADY", "BALANCED", "CUSTOM", ""] {
+            for custom_mb in [16, 64, 512] {
+                let settings = PlaybackSettings { buffer_preset: preset.into(), buffer_size_mb: custom_mb, ..Default::default() };
+                let (tile, _, _) = PlayerManager::stream_buffer_params(&settings, true);
+                assert!(mib(&tile) <= 32, "{preset}/{custom_mb}: tile {tile}");
+                let (primary, _, _) = PlayerManager::stream_buffer_params(&settings, false);
+                assert_eq!(primary, PlayerManager::buffer_preset_params(preset, custom_mb).0, "primary keeps its preset");
+            }
+        }
+        assert!(mib(TILE_BACK_BUFFER) <= 8);
+        assert_eq!(PlayerManager::stream_buffer_params(&PlaybackSettings { buffer_preset: "STEADY".into(), ..Default::default() }, false).0, "128MiB");
+    }
 
     #[test]
     fn silent_audio_switches_to_hls_once_then_reports() {
