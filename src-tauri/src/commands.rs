@@ -53,6 +53,8 @@ pub struct AppState {
     pub relay_sessions: Arc<RelaySessions>,
     /// Last/previous/recent channel writes, off the zap path (P2-02).
     pub zap_book: Arc<crate::bookkeeping::ZapBookkeeper>,
+    /// Refreshes and syncs with progress and cancellation (P2-12).
+    pub jobs: Arc<crate::jobs::JobManager>,
 }
 
 type CredentialsCache = RwLock<HashMap<String, ZeroizingSourceCredentials>>;
@@ -129,9 +131,14 @@ where
     F: FnOnce() -> AppResult<T> + Send + 'static,
     T: Send + 'static,
 {
-    tokio::task::spawn_blocking(f)
-        .await
-        .map_err(|e| AppError::Invalid(format!("Background task failed: {e}")))?
+    // A job's blocking steps check for cancellation and report progress (P2-12).
+    let job = crate::jobs::current();
+    tokio::task::spawn_blocking(move || {
+        let _job = job.map(crate::jobs::enter);
+        f()
+    })
+    .await
+    .map_err(|e| AppError::Invalid(format!("Background task failed: {e}")))?
 }
 
 async fn run_blocking_infallible<F, T>(f: F) -> AppResult<T>
@@ -139,9 +146,13 @@ where
     F: FnOnce() -> T + Send + 'static,
     T: Send + 'static,
 {
-    tokio::task::spawn_blocking(f)
-        .await
-        .map_err(|e| AppError::Invalid(format!("Background task failed: {e}")))
+    let job = crate::jobs::current();
+    tokio::task::spawn_blocking(move || {
+        let _job = job.map(crate::jobs::enter);
+        f()
+    })
+    .await
+    .map_err(|e| AppError::Invalid(format!("Background task failed: {e}")))
 }
 
 #[derive(Debug, Serialize)]
@@ -647,6 +658,7 @@ pub async fn refresh_source_catalog(
 }
 
 async fn run_epg_sync_for_source(
+    jobs: Arc<crate::jobs::JobManager>,
     http: Client,
     db: Arc<Database>,
     player: Arc<PlayerManager>,
@@ -661,6 +673,28 @@ async fn run_epg_sync_for_source(
         player.push_log(&format!("EPG sync skipped for '{}': empty XMLTV URL", source_name));
         return;
     }
+    // Runs as a job: progress events, and Cancel discards the staged guide (P2-12).
+    let guard = jobs.start("epg", &source_id, &source_name, "Downloading guide");
+    let res = crate::jobs::scope(
+        guard.job().clone(),
+        epg_sync_job(http, db, player, source_id, source_name, xmltv_url, user_agent, referrer, now_ms),
+    )
+    .await;
+    let _ = guard.finish(res);
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn epg_sync_job(
+    http: Client,
+    db: Arc<Database>,
+    player: Arc<PlayerManager>,
+    source_id: String,
+    source_name: String,
+    xmltv_url: String,
+    user_agent: String,
+    referrer: String,
+    now_ms: i64,
+) -> AppResult<usize> {
     // Wall time of the whole sync, download included (closed when this function returns).
     let _perf = tracing::info_span!("perf.epg_import");
 
@@ -677,7 +711,7 @@ async fn run_epg_sync_for_source(
                 "EPG allowed-ids query failed for '{}': {}",
                 source_name, e
             ));
-            return;
+            return Err(e);
         }
     };
 
@@ -696,7 +730,8 @@ async fn run_epg_sync_for_source(
         req = req.header("Referer", referrer.trim());
     }
 
-    let resp = match req.send().await {
+    let sent = crate::jobs::cancellable(async { Ok(req.send().await) }).await?;
+    let resp = match sent {
         Ok(r) if r.status().is_success() => r,
         Ok(r) => {
             player.push_log(&format!(
@@ -704,12 +739,13 @@ async fn run_epg_sync_for_source(
                 source_name,
                 r.status()
             ));
-            return;
+            return Err(AppError::Invalid(format!("EPG fetch returned HTTP {}", r.status())));
         }
         Err(e) => {
             // without_url: an Xtream XMLTV URL carries the username and password.
-            player.push_log(&format!("EPG fetch failed for '{}': {}", source_name, e.without_url()));
-            return;
+            let e = e.without_url();
+            player.push_log(&format!("EPG fetch failed for '{}': {}", source_name, e));
+            return Err(AppError::from(e));
         }
     };
 
@@ -724,6 +760,7 @@ async fn run_epg_sync_for_source(
     let parse_res = run_blocking(move || {
         db_for_epg.begin_epg_stage(&sid)?;
         xmltv::parse_xmltv_stream(&sid, reader, &allowed, win_start, win_end, 5000, |batch| {
+            crate::jobs::check()?; // Cancel lands between batches
             db_for_epg.stage_epg_batch(batch)
         })
     })
@@ -739,8 +776,13 @@ async fn run_epg_sync_for_source(
         (_, Some(pe)) => Err(AppError::Invalid(format!("EPG download failed: {pe}"))),
         (res, None) => res,
     };
+    // Cancelled after the last batch: discard rather than commit.
+    let parse_res = parse_res.and_then(|c| crate::jobs::check().map(|_| c));
     let parse_res = match parse_res {
         Ok(count) => {
+            if let Some(j) = crate::jobs::current() {
+                j.phase("Saving guide", 0);
+            }
             let db_c = Arc::clone(&db);
             let sid_c = source_id.clone();
             run_blocking(move || db_c.commit_epg_stage(&sid_c).map(|_| count)).await
@@ -754,18 +796,19 @@ async fn run_epg_sync_for_source(
     };
     match parse_res {
         Ok(count) => {
-            {
-                player.push_log(&format!(
-                    "EPG synced for '{}': {} programs",
-                    source_name, count
-                ));
-            }
+            player.push_log(&format!("EPG synced for '{}': {} programs", source_name, count));
+            Ok(count)
         }
         Err(e) => {
+            if crate::jobs::check().is_err() {
+                player.push_log(&format!("EPG sync cancelled for '{}'; kept the previous guide", source_name));
+                return Err(AppError::Cancelled);
+            }
             player.notify_sync_problem(&format!(
                 "EPG sync failed for '{}': {} (kept the previous guide)",
                 source_name, e
             ));
+            Err(e)
         }
     }
 }
@@ -816,6 +859,7 @@ pub fn m3u_catalog_inserts(
 }
 
 fn spawn_background_epg_sync(
+    jobs: Arc<crate::jobs::JobManager>,
     http: Client,
     db: Arc<Database>,
     player: Arc<PlayerManager>,
@@ -831,6 +875,7 @@ fn spawn_background_epg_sync(
     }
     tauri::async_runtime::spawn(async move {
         run_epg_sync_for_source(
+            jobs,
             http,
             db,
             player,
@@ -846,6 +891,7 @@ fn spawn_background_epg_sync(
 }
 
 fn spawn_background_xtream_post_sync(
+    jobs: Arc<crate::jobs::JobManager>,
     http: Client,
     db: Arc<Database>,
     player: Arc<PlayerManager>,
@@ -859,6 +905,7 @@ fn spawn_background_xtream_post_sync(
 ) {
     tauri::async_runtime::spawn(async move {
         run_epg_sync_for_source(
+            Arc::clone(&jobs),
             http.clone(),
             Arc::clone(&db),
             Arc::clone(&player),
@@ -873,18 +920,29 @@ fn spawn_background_xtream_post_sync(
 
         for is_series in [false, true] {
             let label = if is_series { "Series" } else { "Movies" };
-            match xtream::sync_xtream_vod_cache(
-                &http,
-                Arc::clone(&db),
-                &source_id,
-                &creds,
-                &user_agent,
-                &referrer,
-                is_series,
-                now_ms,
+            let guard = jobs.start("vod", &source_id, &source_name, &format!("Downloading {}", label.to_lowercase()));
+            let res = crate::jobs::scope(
+                guard.job().clone(),
+                xtream::sync_xtream_vod_cache(
+                    &http,
+                    Arc::clone(&db),
+                    &source_id,
+                    &creds,
+                    &user_agent,
+                    &referrer,
+                    is_series,
+                    now_ms,
+                ),
             )
-            .await
-            {
+            .await;
+            match guard.finish(res) {
+                Err(AppError::Cancelled) => {
+                    player.push_log(&format!(
+                        "VOD {} sync cancelled for '{}'; kept the previous list",
+                        label, source_name
+                    ));
+                    break; // a cancelled VOD sync stops this source's remaining VOD sync
+                }
                 Ok((cats, titles)) => {
                     player.push_log(&format!(
                         "VOD {} cache synced for '{}': {} categories, {} titles",
@@ -931,17 +989,33 @@ async fn refresh_source_catalog_inner(
             return Err(e);
         }
     };
+    // The rest runs as a job: progress events, and Cancel stops it at the next batch with the
+    // previous catalogue intact (P2-12).
+    let guard = state.jobs.start("catalog", source_id, &src.name, "Downloading");
+    let res = crate::jobs::scope(guard.job().clone(), refresh_catalog_job(state, source_id, src, creds)).await;
+    if matches!(res, Err(AppError::Cancelled)) || guard.job().is_cancelled() {
+        state.player.push_log(&format!("Source refresh cancelled for {source_id}; kept the previous catalog"));
+    }
+    guard.finish(res)
+}
+
+async fn refresh_catalog_job(
+    state: &AppState,
+    source_id: &str,
+    src: SourceSummary,
+    creds: SourceCredentials,
+) -> AppResult<SourceSummary> {
     let now_ms = Utc::now().timestamp_millis();
 
     match creds {
         SourceCredentials::Xtream(xc) => {
-            let cat_res = xtream::fetch_live_catalog(
+            let cat_res = crate::jobs::cancellable(xtream::fetch_live_catalog(
                 &state.http,
                 source_id,
                 &xc,
                 &src.user_agent,
                 &src.referrer,
-            )
+            ))
             .await;
             match cat_res {
                 Ok((groups, channels)) => {
@@ -995,6 +1069,7 @@ async fn refresh_source_catalog_inner(
                         xtream::build_xmltv_url(&xc)
                     };
                     spawn_background_xtream_post_sync(
+                        Arc::clone(&state.jobs),
                         state.http.clone(),
                         Arc::clone(&state.db),
                         Arc::clone(&state.player),
@@ -1024,14 +1099,17 @@ async fn refresh_source_catalog_inner(
             if !src.referrer.is_empty() {
                 req = req.header("Referer", &src.referrer);
             }
-            let resp = req.send().await.map_err(|e| {
-                // without_url: playlist URLs often carry the username and password.
-                let e = e.without_url();
-                state
-                    .player
-                    .push_log(&format!("M3U fetch failed for '{}': {}", src.name, e));
-                e
-            })?;
+            let resp = crate::jobs::cancellable(async {
+                req.send().await.map_err(|e| {
+                    // without_url: playlist URLs often carry the username and password.
+                    let e = e.without_url();
+                    state
+                        .player
+                        .push_log(&format!("M3U fetch failed for '{}': {}", src.name, e));
+                    AppError::from(e)
+                })
+            })
+            .await?;
             if !resp.status().is_success() {
                 let msg = format!("M3U playlist returned HTTP {}", resp.status());
                 state
@@ -1138,6 +1216,7 @@ async fn refresh_source_catalog_inner(
             ));
 
             spawn_background_epg_sync(
+                Arc::clone(&state.jobs),
                 state.http.clone(),
                 Arc::clone(&state.db),
                 Arc::clone(&state.player),
@@ -2587,6 +2666,25 @@ pub async fn fetch_series_detail_cmd(
             .await
         }
     }
+}
+
+/// Streams the progress of every refresh and sync (P2-12) and returns the ones running now.
+#[tauri::command]
+pub async fn subscribe_jobs(
+    state: State<'_, AppState>,
+    on_event: tauri::ipc::Channel<crate::jobs::JobEvent>,
+) -> AppResult<Vec<crate::jobs::JobEvent>> {
+    Ok(state.jobs.subscribe(move |ev| on_event.send(ev.clone()).is_ok()))
+}
+
+/// Asks a running job to stop at its next batch; false when it already ended.
+#[tauri::command]
+pub async fn cancel_job(state: State<'_, AppState>, job_id: u64) -> AppResult<bool> {
+    let found = state.jobs.cancel(job_id);
+    if found {
+        state.player.push_log(&format!("Job {job_id}: cancel requested"));
+    }
+    Ok(found)
 }
 
 #[tauri::command]

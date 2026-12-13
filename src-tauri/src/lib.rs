@@ -3,6 +3,7 @@ pub mod commands;
 pub mod crash;
 pub mod db;
 pub mod error;
+pub mod jobs;
 pub mod models;
 pub mod parsers;
 pub mod perf;
@@ -134,11 +135,13 @@ pub fn run() {
             let epg_fallback_cache = Arc::new(RwLock::new(HashMap::new()));
 
             let zap_book = crate::bookkeeping::ZapBookkeeper::start(Arc::clone(&db));
+            let jobs = crate::jobs::JobManager::new();
             let teardown = crate::teardown::Teardown::new(
                 Arc::clone(&player),
                 Arc::clone(&dvr),
                 Arc::clone(&db),
                 Arc::clone(&zap_book),
+                Arc::clone(&jobs),
             );
             app.manage(Arc::clone(&teardown));
 
@@ -154,6 +157,7 @@ pub fn run() {
                 creds_cache: Arc::clone(&creds_cache),
                 relay_sessions: Arc::new(crate::relay::RelaySessions::default()),
                 zap_book,
+                jobs,
             });
 
             let player_for_events = Arc::clone(&player);
@@ -361,6 +365,8 @@ pub fn run() {
             commands::fetch_movie_detail_cmd,
             commands::fetch_series_detail_cmd,
             commands::save_vod_resume,
+            commands::subscribe_jobs,
+            commands::cancel_job,
             commands::get_vod_resume,
             commands::toggle_watchlist,
             commands::list_watchlist,

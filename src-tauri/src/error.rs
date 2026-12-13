@@ -20,6 +20,9 @@ pub enum AppError {
     Relay(String),
     #[error("IO error: {0}")]
     Io(#[from] std::io::Error),
+    /// A job stopped because the user cancelled it (P2-12); the previous data is kept.
+    #[error("Cancelled")]
+    Cancelled,
 }
 
 impl From<reqwest::Error> for AppError {

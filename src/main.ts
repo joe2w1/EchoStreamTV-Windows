@@ -18,6 +18,7 @@ import { vodContinuity } from "./state/vodContinuity";
 import type { ChannelItem, ReminderItem, VodTitle } from "./types";
 import { dayNumber, earliestExpiringSource } from "./utils/accountExpiry";
 import { clear, el, showToast } from "./utils/dom";
+import { startJobTracking } from "./state/jobs";
 
 async function boot(): Promise<void> {
   const root = document.getElementById("app")!;
@@ -241,6 +242,8 @@ async function boot(): Promise<void> {
   });
   // A background guide or VOD sync that failed kept the previous data (P1-01).
   await api.onSyncProblem((message) => showToast(message, "error"));
+  // Job progress for the Settings drawer's status rows (P2-12).
+  void startJobTracking();
 
   const maybeWarnAccountExpiry = () => {
     const expiring = earliestExpiringSource(store.get().sources);

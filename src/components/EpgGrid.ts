@@ -3,6 +3,7 @@ import { store } from "../state/store";
 import type { ChannelItem, EpgProgram } from "../types";
 import { clear, el, formatTime, showToast } from "../utils/dom";
 import { promptParentalPin } from "./PinModal";
+import { isCancelledError } from "../state/jobs";
 
 const getRowHeight = () => Math.max(62, Math.round(62 * Math.max(1, store.get().display.textScale || 1)));
 const WINDOW_HOURS = 6;
@@ -162,7 +163,8 @@ export function createEpgGrid(onTuneChannel: (id: string) => void): HTMLElement 
       await renderGrid(true);
       showToast("TV guide & channels refreshed", "ok");
     } catch (err) {
-      showToast(`Refresh failed: ${err}`, "warn");
+      if (isCancelledError(err)) showToast("Refresh cancelled; previous data kept", "warn");
+      else showToast(`Refresh failed: ${err}`, "warn");
     } finally {
       refreshing = false;
     }

@@ -297,6 +297,20 @@ export interface VodSeriesDetail {
   seasons: VodSeason[];
 }
 
+/** Progress of a long-running job (P2-12): a catalogue refresh, guide sync or VOD sync. */
+export interface JobEvent {
+  jobId: number;
+  kind: "catalog" | "epg" | "vod";
+  sourceId: string;
+  sourceName: string;
+  phase: string;
+  current: number;
+  /** 0 when unknown. */
+  total: number;
+  state: "running" | "completed" | "failed" | "cancelled";
+  message: string | null;
+}
+
 export interface VodResumeEntry {
   itemKey: string;
   sourceId: string;
