@@ -47,6 +47,17 @@ pub struct RecordingItem {
 struct ActiveJob {
     channel_id: String,
     stop_flag: Arc<AtomicBool>,
+    /// Turns true once the job has flushed its file and written its final state (P1-20).
+    done: tokio::sync::watch::Receiver<bool>,
+}
+
+/// What `DvrManager::shutdown` did (P1-20).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DvrShutdownReport {
+    pub jobs: usize,
+    pub finished: usize,
+    pub elapsed_ms: u64,
 }
 
 pub struct DvrManager {
@@ -54,6 +65,8 @@ pub struct DvrManager {
     recordings_dir: PathBuf,
     live_share: Arc<LiveShare>,
     active: Arc<Mutex<HashMap<String, ActiveJob>>>,
+    /// Set by `shutdown`: no job starts after it (P1-20).
+    shutting_down: AtomicBool,
 }
 
 impl DvrManager {
@@ -64,6 +77,7 @@ impl DvrManager {
             recordings_dir,
             live_share,
             active: Arc::new(Mutex::new(HashMap::new())),
+            shutting_down: AtomicBool::new(false),
         })
     }
 
@@ -101,6 +115,9 @@ impl DvrManager {
     }
 
     async fn tick_scheduler(self: &Arc<Self>) {
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return;
+        }
         let Ok(items) = self.db.list_recordings() else {
             return;
         };
@@ -126,6 +143,9 @@ impl DvrManager {
     }
 
     pub fn start_recording_job(self: &Arc<Self>, mut item: RecordingItem) {
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return;
+        }
         if free_space_bytes(&self.recordings_dir) < MIN_START_FREE_BYTES {
             item.state = "failed".to_string();
             item.note = "not enough free disk space (need at least 400 MB)".to_string();
@@ -141,6 +161,7 @@ impl DvrManager {
         let _ = self.db.upsert_recording(&item);
 
         let stop_flag = Arc::new(AtomicBool::new(false));
+        let (done_tx, done_rx) = tokio::sync::watch::channel(false);
         {
             let mut g = self.active.lock();
             if g.contains_key(&item.id) {
@@ -151,6 +172,7 @@ impl DvrManager {
                 ActiveJob {
                     channel_id: item.channel_id.clone(),
                     stop_flag: Arc::clone(&stop_flag),
+                    done: done_rx,
                 },
             );
         }
@@ -190,8 +212,6 @@ impl DvrManager {
             )
             .await;
 
-            mgr.active.lock().remove(&rec_id);
-
             let final_state = if res.bytes == 0 {
                 "failed"
             } else if res.stopped_early || res.gap_ms > GAP_TOLERANCE_MS {
@@ -206,18 +226,77 @@ impl DvrManager {
                 res.bytes,
                 &res.note,
             );
+            // Only now is the job finished: the file is flushed and closed and the final state
+            // written, so a waiting stop/delete/shutdown can rely on both (P1-20).
+            mgr.active.lock().remove(&rec_id);
+            let _ = done_tx.send(true);
         });
     }
 
-    pub async fn stop_recording(&self, id: &str) -> AppResult<()> {
-        let was_active = {
+    /// Asks an active job to stop and waits until it has finished (file closed, final state
+    /// written). `None` if the job is not active; `Some(false)` if it did not finish in time.
+    async fn stop_and_wait(&self, id: &str, timeout: Duration) -> Option<bool> {
+        let mut done = {
             let g = self.active.lock();
-            if let Some(job) = g.get(id) {
-                job.stop_flag.store(true, Ordering::Relaxed);
-                true
-            } else {
-                false
+            let job = g.get(id)?;
+            job.stop_flag.store(true, Ordering::Relaxed);
+            job.done.clone()
+        };
+        // A dropped sender (the task ended without signalling) also means it is gone.
+        let finished = tokio::time::timeout(timeout, done.wait_for(|d| *d)).await;
+        Some(!matches!(finished, Err(_)))
+    }
+
+    /// Stops every active job and waits up to `timeout` for all of them; a job that does not
+    /// finish in time gets its final state written here. No job starts afterwards. Called by the
+    /// app's teardown (P1-21).
+    pub async fn shutdown(&self, timeout: Duration) -> DvrShutdownReport {
+        let t0 = std::time::Instant::now();
+        self.shutting_down.store(true, Ordering::SeqCst);
+        let jobs: Vec<(String, tokio::sync::watch::Receiver<bool>)> = {
+            let g = self.active.lock();
+            g.iter()
+                .map(|(id, job)| {
+                    job.stop_flag.store(true, Ordering::Relaxed);
+                    (id.clone(), job.done.clone())
+                })
+                .collect()
+        };
+        let deadline = tokio::time::Instant::now() + timeout;
+        let mut finished = 0;
+        for (id, mut done) in jobs.iter().cloned() {
+            match tokio::time::timeout_at(deadline, done.wait_for(|d| *d)).await {
+                Err(_) => {
+                    if let Ok(Some(item)) = self.db.get_recording(&id) {
+                        let state = if item.bytes_written > 0 { "partial" } else { "failed" };
+                        let _ = self.db.update_recording_progress(
+                            &id,
+                            state,
+                            item.bytes_written,
+                            "app closed during recording",
+                        );
+                    }
+                }
+                Ok(_) => finished += 1,
             }
+        }
+        DvrShutdownReport {
+            jobs: jobs.len(),
+            finished,
+            elapsed_ms: t0.elapsed().as_millis() as u64,
+        }
+    }
+
+    /// Returns once the job has finished: its file is closed and its final state written (P1-20).
+    pub async fn stop_recording(&self, id: &str) -> AppResult<()> {
+        let was_active = match self.stop_and_wait(id, Duration::from_secs(5)).await {
+            Some(true) => true,
+            Some(false) => {
+                return Err(crate::error::AppError::Invalid(
+                    "The recording did not stop within 5 seconds.".into(),
+                ))
+            }
+            None => false,
         };
 
         if !was_active {
@@ -240,18 +319,41 @@ impl DvrManager {
         Ok(())
     }
 
+    /// Stops the job (waiting for it), deletes the file, then the row. If the file cannot be
+    /// deleted the row is kept and an error returned, so no file is left without its entry
+    /// (P1-20).
     pub async fn delete_recording(&self, id: &str) -> AppResult<()> {
         self.stop_recording(id).await?;
         if let Some(item) = self.db.get_recording(id)? {
             if !item.file_path.trim().is_empty() {
-                let p = PathBuf::from(&item.file_path);
-                if p.exists() {
-                    let _ = std::fs::remove_file(&p);
-                }
+                remove_file_with_retry(&PathBuf::from(&item.file_path)).await?;
             }
         }
         self.db.delete_recording(id)?;
         Ok(())
+    }
+}
+
+/// Deletes a file, retrying up to 5 × 200 ms while another process has it open (Windows error 32,
+/// for example a player still reading it). A missing file counts as deleted.
+async fn remove_file_with_retry(p: &std::path::Path) -> AppResult<()> {
+    const SHARING_VIOLATION: i32 = 32;
+    let mut attempt = 0;
+    loop {
+        match std::fs::remove_file(p) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) if e.raw_os_error() == Some(SHARING_VIOLATION) && attempt < 5 => {
+                attempt += 1;
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            Err(e) => {
+                return Err(crate::error::AppError::Invalid(format!(
+                    "The recording file could not be deleted ({}). Close any player using it and try again.",
+                    if e.raw_os_error() == Some(SHARING_VIOLATION) { "it is open in another program".to_string() } else { e.to_string() }
+                )))
+            }
+        }
     }
 }
 
