@@ -309,6 +309,7 @@ pub fn run() {
             commands::get_player_logs,
             commands::debug_force_vo_fallback,
             commands::debug_panic,
+            commands::debug_dvr_shutdown,
             commands::sync_video_bounds,
             commands::set_multiview_tile,
             commands::update_multiview_rects,

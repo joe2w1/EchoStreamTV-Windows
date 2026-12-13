@@ -19,6 +19,19 @@ pub const GAP_MS: i64 = 5_000;
 pub const GAP_TOLERANCE_MS: i64 = 45_000;
 const RETRY_DELAYS_MS: [u64; 5] = [1500, 3000, 5000, 10_000, 15_000];
 
+/// Runs `fut` unless the recording is stopped first (the flag is polled every 100 ms), so a stop
+/// never waits for a stalled read, a segment download or a retry delay (P1-20).
+async fn unless_stopped<T>(stop: &AtomicBool, fut: impl std::future::Future<Output = T>) -> Option<T> {
+    tokio::select! {
+        v = fut => Some(v),
+        _ = async {
+            while !stop.load(Ordering::Relaxed) {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        } => None,
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct RecordResult {
     pub bytes: u64,
@@ -272,8 +285,9 @@ where
 
         let before = bytes;
         let headers = build_headers(&user_agent, &referrer, &extra_headers);
-        match client.get(&url).headers(headers.clone()).send().await {
-            Ok(mut resp) => {
+        match unless_stopped(&stop_flag, client.get(&url).headers(headers.clone()).send()).await {
+            None => break,
+            Some(Ok(mut resp)) => {
                 if !resp.status().is_success() {
                     note = format!("the provider refused the stream (HTTP {})", resp.status().as_u16());
                 } else {
@@ -320,11 +334,16 @@ where
                                     {
                                         let idx = (cur - list.media_sequence) as usize;
                                         if let Some(seg_url) = list.segments.get(idx) {
-                                            if let Ok(mut seg_resp) =
-                                                client.get(seg_url).headers(headers.clone()).send().await
+                                            if let Some(Ok(mut seg_resp)) = unless_stopped(
+                                                &stop_flag,
+                                                client.get(seg_url).headers(headers.clone()).send(),
+                                            )
+                                            .await
                                             {
                                                 if seg_resp.status().is_success() {
-                                                    while let Ok(Some(chunk)) = seg_resp.chunk().await {
+                                                    while let Some(Ok(Some(chunk))) =
+                                                        unless_stopped(&stop_flag, seg_resp.chunk()).await
+                                                    {
                                                         if chunk.is_empty() {
                                                             continue;
                                                         }
@@ -351,9 +370,9 @@ where
                                     break;
                                 }
                                 let wait_ms = ((list.target_duration_s * 1000) / 2).clamp(1000, 5000);
-                                tokio::time::sleep(Duration::from_millis(wait_ms)).await;
-                                match client.get(&playlist_url).headers(headers.clone()).send().await {
-                                    Ok(r_next) if r_next.status().is_success() => {
+                                unless_stopped(&stop_flag, tokio::time::sleep(Duration::from_millis(wait_ms))).await;
+                                match unless_stopped(&stop_flag, client.get(&playlist_url).headers(headers.clone()).send()).await {
+                                    Some(Ok(r_next)) if r_next.status().is_success() => {
                                         if let Ok(t_next) = r_next.text().await {
                                             list = HlsPlaylist::parse(&t_next, &playlist_url);
                                         } else {
@@ -374,8 +393,8 @@ where
                                 note = "stopped: low disk space".to_string();
                                 break;
                             }
-                            match resp.chunk().await {
-                                Ok(Some(chunk)) if !chunk.is_empty() => {
+                            match unless_stopped(&stop_flag, resp.chunk()).await {
+                                Some(Ok(Some(chunk))) if !chunk.is_empty() => {
                                     if file.write_all(&chunk).is_err() {
                                         note = "disk write error".to_string();
                                         break;
@@ -389,14 +408,14 @@ where
                                     bytes += chunk.len() as u64;
                                     on_bytes(bytes);
                                 }
-                                Ok(Some(_)) => {}
-                                Ok(None) | Err(_) => break,
+                                Some(Ok(Some(_))) => {}
+                                _ => break,
                             }
                         }
                     }
                 }
             }
-            Err(e) => {
+            Some(Err(e)) => {
                 note = format!("stream dropped ({})", crate::error::describe_reqwest_error(e));
             }
         }
@@ -411,7 +430,7 @@ where
             break;
         }
         let delay = RETRY_DELAYS_MS[failures.min(RETRY_DELAYS_MS.len() - 1)];
-        tokio::time::sleep(Duration::from_millis(delay)).await;
+        unless_stopped(&stop_flag, tokio::time::sleep(Duration::from_millis(delay))).await;
     }
 
     let _ = file.flush();

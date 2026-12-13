@@ -2063,6 +2063,14 @@ pub async fn stop_recording(state: State<'_, AppState>, id: String) -> AppResult
 
 #[tauri::command]
 pub async fn delete_recording(state: State<'_, AppState>, id: String) -> AppResult<()> {
+    // The player opens a file without delete sharing, so stop it first if it is playing this
+    // recording; otherwise the delete fails with a sharing violation (P1-20).
+    if let Some(rec) = state.db.get_recording(&id)? {
+        let player = Arc::clone(&state.player);
+        if !rec.file_path.trim().is_empty() && player.primary_is_on(&rec.file_path) {
+            run_blocking_infallible(move || player.stop_primary()).await?;
+        }
+    }
     state.dvr.delete_recording(&id).await
 }
 
@@ -2195,6 +2203,16 @@ pub async fn debug_force_vo_fallback(state: State<'_, AppState>) -> AppResult<()
         .spawn(move || player.debug_force_vo_fallback())
         .map_err(|e| AppError::Invalid(format!("spawn failed: {e}")))?;
     Ok(())
+}
+
+/// P1-20 test hook, debug builds only: runs `DvrManager::shutdown` (3 s cap) and reports it. No
+/// recording starts afterwards in this session.
+#[tauri::command]
+pub async fn debug_dvr_shutdown(state: State<'_, AppState>) -> AppResult<crate::recording::DvrShutdownReport> {
+    if !cfg!(debug_assertions) {
+        return Err(AppError::Invalid("debug_dvr_shutdown is only available in debug builds".into()));
+    }
+    Ok(state.dvr.shutdown(std::time::Duration::from_secs(3)).await)
 }
 
 /// P1-16 test hook, debug builds only: panics on a named thread with the given message, so the

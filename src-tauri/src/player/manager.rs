@@ -2197,6 +2197,13 @@ impl PlayerManager {
         self.queue_start(gen, Duration::from_secs(delay_sec), hwnd, target, settings);
     }
 
+    /// Whether the primary player is on this URL or file path (P1-20: a recording file it has open
+    /// cannot be deleted on Windows).
+    pub fn primary_is_on(&self, url: &str) -> bool {
+        let st = self.state.lock();
+        st.active_url == url || st.target.as_ref().is_some_and(|t| t.url == url)
+    }
+
     pub fn stop_primary(&self) {
         self.generation.fetch_add(1, Ordering::SeqCst);
         self.stop_timeshift_internal(true);
