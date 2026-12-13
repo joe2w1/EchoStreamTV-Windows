@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use parking_lot::{Mutex, MutexGuard};
 use std::time::Instant;
 
@@ -27,6 +27,11 @@ pub struct Database {
     /// window behind it (P2-04).
     readers: Vec<Mutex<Connection>>,
     read_idx: AtomicUsize,
+    /// Interactive writers waiting for the writer right now; bulk writers let them go first
+    /// (P2-11).
+    interactive_waiting: AtomicUsize,
+    /// Set by the app teardown: new bulk transactions are refused so the writer drains.
+    bulk_closed: AtomicBool,
 }
 
 thread_local! {
@@ -136,6 +141,8 @@ impl Database {
             writer: Mutex::new(writer),
             readers,
             read_idx: AtomicUsize::new(0),
+            interactive_waiting: AtomicUsize::new(0),
+            bulk_closed: AtomicBool::new(false),
         })
     }
 
@@ -150,7 +157,50 @@ impl Database {
             writer: Mutex::new(writer),
             readers: Vec::new(),
             read_idx: AtomicUsize::new(0),
+            interactive_waiting: AtomicUsize::new(0),
+            bulk_closed: AtomicBool::new(false),
         })
+    }
+
+    /// The writer for short user-facing writes (watchlist, resume, settings, reminders,
+    /// recordings, edits, zap bookkeeping). While one waits, bulk writers hold back between
+    /// their transactions, so it waits for at most one bulk transaction (P2-11).
+    pub(crate) fn write_interactive(&self) -> MutexGuard<'_, Connection> {
+        if let Some(g) = self.writer.try_lock() {
+            return g;
+        }
+        self.interactive_waiting.fetch_add(1, Ordering::SeqCst);
+        let g = self.writer.lock();
+        self.interactive_waiting.fetch_sub(1, Ordering::SeqCst);
+        g
+    }
+
+    /// The writer for one transaction of a bulk job (catalogue replace, guide or VOD staging
+    /// and commit, FTS rebuild, source delete). Lets waiting interactive writers go first, and
+    /// is refused once the teardown has closed the bulk lane (P2-11).
+    pub(crate) fn write_bulk(&self) -> AppResult<MutexGuard<'_, Connection>> {
+        let yield_until = Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            if self.bulk_closed.load(Ordering::SeqCst) {
+                return Err(crate::error::AppError::Invalid("the app is closing; import stopped".into()));
+            }
+            // Interactive writers first; bounded so a burst of them cannot stall an import.
+            while self.interactive_waiting.load(Ordering::SeqCst) > 0 && Instant::now() < yield_until {
+                std::thread::sleep(std::time::Duration::from_micros(200));
+            }
+            let g = self.writer.lock();
+            if self.interactive_waiting.load(Ordering::SeqCst) > 0 && Instant::now() < yield_until {
+                drop(g); // one queued while this job waited for the lock: let it in first
+                continue;
+            }
+            return Ok(g);
+        }
+    }
+
+    /// Teardown (P1-21): refuse new bulk transactions so the writer drains; a job in the middle
+    /// of a transaction finishes it and stops at its next one.
+    pub fn close_bulk_lane(&self) {
+        self.bulk_closed.store(true, Ordering::SeqCst);
     }
 
     /// A reader for searches, lists and other longer reads: the first free one of readers 1..,
@@ -199,7 +249,7 @@ impl Database {
     }
 
     pub fn upsert_source(&self, s: &SourceSummary) -> AppResult<()> {
-        let conn = self.writer.lock();
+        let conn = self.write_interactive();
         if s.is_primary {
             conn.execute("UPDATE sources SET is_primary = 0 WHERE id != ?1", params![s.id])?;
         }
@@ -301,7 +351,7 @@ impl Database {
     }
 
     pub fn update_source_epg_flag(&self, source_id: &str, has_epg: bool) -> AppResult<()> {
-        let conn = self.writer.lock();
+        let conn = self.write_interactive();
         conn.execute(
             "UPDATE sources SET has_epg_url = ?2 WHERE id = ?1",
             params![source_id, has_epg as i32],
@@ -316,7 +366,7 @@ impl Database {
         max_connections: Option<i32>,
         server_offset_sec: i32,
     ) -> AppResult<()> {
-        let conn = self.writer.lock();
+        let conn = self.write_interactive();
         conn.execute(
             "UPDATE sources SET expiry_epoch = ?2, max_connections = ?3, server_offset_sec = ?4 WHERE id = ?1",
             params![source_id, expiry_epoch, max_connections, server_offset_sec],
@@ -327,7 +377,7 @@ impl Database {
     /// Per-source "Trust anyway" for an untrusted certificate (P1-31). Kept out of
     /// `upsert_source`, so a refresh or edit never changes it.
     pub fn set_source_insecure_tls(&self, source_id: &str, allow: bool) -> AppResult<bool> {
-        let conn = self.writer.lock();
+        let conn = self.write_interactive();
         let n = conn.execute(
             "UPDATE sources SET allow_insecure_tls = ?2 WHERE id = ?1",
             params![source_id, allow as i32],
@@ -348,7 +398,7 @@ impl Database {
     }
 
     pub fn delete_source(&self, source_id: &str) -> AppResult<()> {
-        let mut conn = self.writer.lock();
+        let mut conn = self.write_bulk()?;
         let tx = conn.transaction()?;
         tx.execute("DELETE FROM channels_fts WHERE source_id = ?1", params![source_id])?;
         tx.execute("DELETE FROM vod_fts WHERE source_id = ?1", params![source_id])?;
@@ -359,7 +409,7 @@ impl Database {
     }
 
     pub fn set_source_active(&self, source_id: &str, active: bool) -> AppResult<()> {
-        let conn = self.writer.lock();
+        let conn = self.write_interactive();
         if !active {
             let other_active: i64 = conn.query_row(
                 "SELECT COUNT(*) FROM sources WHERE is_active = 1 AND id != ?1",
@@ -380,7 +430,7 @@ impl Database {
     }
 
     pub fn set_source_primary(&self, source_id: &str) -> AppResult<()> {
-        let mut conn = self.writer.lock();
+        let mut conn = self.write_interactive();
         let tx = conn.transaction()?;
         tx.execute("UPDATE sources SET is_primary = 0", [])?;
         tx.execute(
@@ -429,7 +479,7 @@ impl Database {
         let (prev_group_hidden, prev_hls_fallback) = self.load_preserved_catalog_flags(source_id)?;
         let encrypted_urls = encrypt_channel_urls(channels)?;
 
-        let mut conn = self.writer.lock();
+        let mut conn = self.write_bulk()?;
         let tx = conn.transaction()?;
         insert_groups_and_channels_tx(
             &tx,
@@ -466,7 +516,7 @@ impl Database {
             encrypted_vod_urls.push(vault::encrypt_db_secret(stored.as_bytes())?);
         }
 
-        let mut conn = self.writer.lock();
+        let mut conn = self.write_bulk()?;
         let tx = conn.transaction()?;
         insert_groups_and_channels_tx(
             &tx,
@@ -562,7 +612,7 @@ impl Database {
     }
 
     pub fn set_group_hidden(&self, group_id: &str, hidden: bool) -> AppResult<()> {
-        let conn = self.writer.lock();
+        let conn = self.write_interactive();
         conn.execute(
             "UPDATE groups SET is_hidden = ?2 WHERE id = ?1",
             params![group_id, hidden as i32],
@@ -571,7 +621,7 @@ impl Database {
     }
 
     pub fn bulk_set_groups_hidden(&self, updates: &[(String, bool)]) -> AppResult<()> {
-        let mut conn = self.writer.lock();
+        let mut conn = self.write_interactive();
         let tx = conn.transaction()?;
         {
             let mut stmt = tx.prepare_cached("UPDATE groups SET is_hidden = ?2 WHERE id = ?1")?;
@@ -965,7 +1015,7 @@ impl Database {
             encrypted_urls.push(vault::encrypt_db_secret(stored.as_bytes())?);
         }
 
-        let mut conn = self.writer.lock();
+        let mut conn = self.write_bulk()?;
         let tx = conn.transaction()?;
         insert_m3u_vod_items_tx(&tx, source_id, items, &encrypted_urls)?;
         store_source_counts_tx(&tx, source_id)?;
@@ -974,7 +1024,7 @@ impl Database {
     }
 
     pub fn clear_m3u_vod_items(&self, source_id: &str) -> AppResult<()> {
-        let mut conn = self.writer.lock();
+        let mut conn = self.write_bulk()?;
         let tx = conn.transaction()?;
         tx.execute(
             "DELETE FROM vod_fts WHERE source_id = ?1 AND origin = 'm3u'",
@@ -1319,7 +1369,7 @@ impl Database {
     }
 
     pub fn unhide_all_channels_and_groups(&self) -> AppResult<usize> {
-        let mut conn = self.writer.lock();
+        let mut conn = self.write_interactive();
         let tx = conn.transaction()?;
         let g = tx.execute("UPDATE groups SET is_hidden = 0 WHERE is_hidden != 0", [])?;
         let c = tx.execute(
@@ -1381,7 +1431,7 @@ impl Database {
     }
 
     pub fn set_channel_hls_fallback(&self, channel_id: &str, enabled: bool) -> AppResult<()> {
-        let conn = self.writer.lock();
+        let conn = self.write_interactive();
         conn.execute(
             "UPDATE channels SET hls_audio_fallback = ?2 WHERE id = ?1",
             params![channel_id, enabled as i32],
@@ -1390,7 +1440,7 @@ impl Database {
     }
 
     pub fn upsert_channel_edit(&self, edit: &ChannelEditInput) -> AppResult<()> {
-        let conn = self.writer.lock();
+        let conn = self.write_interactive();
         let existing: Option<(bool, Option<i32>, bool, Option<String>, Option<i32>, bool)> = conn
             .query_row(
                 "SELECT is_favorite, favorite_order, is_hidden, custom_name, group_order, is_locked FROM channel_edits WHERE channel_ref = ?1",
@@ -1520,7 +1570,7 @@ impl Database {
         if ordered_refs.is_empty() {
             return Ok(());
         }
-        let mut conn = self.writer.lock();
+        let mut conn = self.write_interactive();
         let tx = conn.transaction()?;
         let sql = if scope == "favorite" {
             "INSERT INTO channel_edits (channel_ref, favorite_order)
@@ -1542,7 +1592,7 @@ impl Database {
     }
 
     pub fn clear_all_channel_locks(&self) -> AppResult<usize> {
-        let conn = self.writer.lock();
+        let conn = self.write_interactive();
         let count = conn.execute(
             "UPDATE channel_edits SET is_locked = 0 WHERE is_locked != 0",
             [],
@@ -1627,7 +1677,7 @@ impl Database {
     }
 
     pub fn set_vod_locked(&self, item_key: &str, locked: bool) -> AppResult<()> {
-        let conn = self.writer.lock();
+        let conn = self.write_interactive();
         if locked {
             let now_ms = chrono::Utc::now().timestamp_millis();
             conn.execute(
@@ -1641,7 +1691,7 @@ impl Database {
     }
 
     pub fn clear_all_vod_locks(&self) -> AppResult<usize> {
-        let conn = self.writer.lock();
+        let conn = self.write_interactive();
         let count = conn.execute("DELETE FROM vod_locks", [])?;
         Ok(count)
     }
@@ -1727,7 +1777,7 @@ impl Database {
     }
 
     pub fn rebuild_channels_fts(&self) -> AppResult<()> {
-        let mut conn = self.writer.lock();
+        let mut conn = self.write_bulk()?;
         let tx = conn.transaction()?;
         rebuild_channels_fts_tx(&tx)?;
         tx.commit()?;
@@ -1758,7 +1808,7 @@ impl Database {
     }
 
     pub fn replace_epg_for_source(&self, source_id: &str, programs: &[EpgProgram]) -> AppResult<()> {
-        let mut conn = self.writer.lock();
+        let mut conn = self.write_bulk()?;
         let tx = conn.transaction()?;
         tx.execute("DELETE FROM epg_fts WHERE source_id = ?1", params![source_id])?;
         tx.execute(
@@ -1773,7 +1823,7 @@ impl Database {
     /// Starts staging a new guide for `source_id` in a TEMP table on the writer connection. The
     /// live guide is untouched until `commit_epg_stage`, so a failed download keeps it (P1-01).
     pub fn begin_epg_stage(&self, source_id: &str) -> AppResult<()> {
-        let conn = self.writer.lock();
+        let conn = self.write_bulk()?;
         conn.execute_batch(
             "CREATE TEMP TABLE IF NOT EXISTS epg_programs_stage (
                 id, source_id, channel_tvg_id, title, description,
@@ -1787,7 +1837,7 @@ impl Database {
         if programs.is_empty() {
             return Ok(());
         }
-        let mut conn = self.writer.lock();
+        let mut conn = self.write_bulk()?;
         let tx = conn.transaction()?;
         {
             let mut stmt = tx.prepare_cached(
@@ -1808,7 +1858,7 @@ impl Database {
 
     /// Replaces the live guide of `source_id` with the staged one in one transaction.
     pub fn commit_epg_stage(&self, source_id: &str) -> AppResult<usize> {
-        let mut conn = self.writer.lock();
+        let mut conn = self.write_bulk()?;
         let tx = conn.transaction()?;
         tx.execute("DELETE FROM epg_fts WHERE source_id = ?1", params![source_id])?;
         tx.execute("DELETE FROM epg_programs WHERE source_id = ?1", params![source_id])?;
@@ -1830,7 +1880,7 @@ impl Database {
     }
 
     pub fn discard_epg_stage(&self, source_id: &str) -> AppResult<()> {
-        let conn = self.writer.lock();
+        let conn = self.write_bulk()?;
         conn.execute_batch(
             "CREATE TEMP TABLE IF NOT EXISTS epg_programs_stage (
                 id, source_id, channel_tvg_id, title, description,
@@ -1843,7 +1893,7 @@ impl Database {
     /// Starts staging Xtream VOD titles in a TEMP table on the writer connection. The live
     /// tables are untouched until `commit_xtream_vod_stage` (P1-01).
     pub fn begin_xtream_vod_stage(&self, source_id: &str, is_series: bool) -> AppResult<()> {
-        let conn = self.writer.lock();
+        let conn = self.write_bulk()?;
         conn.execute_batch(XTREAM_VOD_STAGE_DDL)?;
         conn.execute(
             "DELETE FROM temp.xtream_vod_titles_stage WHERE source_id = ?1 AND is_series = ?2",
@@ -1863,7 +1913,7 @@ impl Database {
             return Ok(());
         }
         let is_series_i = is_series as i32;
-        let mut conn = self.writer.lock();
+        let mut conn = self.write_bulk()?;
         let tx = conn.transaction()?;
         {
             let mut stmt = tx.prepare_cached(
@@ -1903,7 +1953,7 @@ impl Database {
     ) -> AppResult<()> {
         let is_series_i = is_series as i32;
         let kind = if is_series { "series" } else { "movie" };
-        let mut conn = self.writer.lock();
+        let mut conn = self.write_bulk()?;
         conn.execute_batch(XTREAM_VOD_STAGE_DDL)?;
         let tx = conn.transaction()?;
         tx.execute(
@@ -1959,7 +2009,7 @@ impl Database {
     }
 
     pub fn discard_xtream_vod_stage(&self, source_id: &str, is_series: bool) -> AppResult<()> {
-        let conn = self.writer.lock();
+        let conn = self.write_bulk()?;
         conn.execute_batch(XTREAM_VOD_STAGE_DDL)?;
         conn.execute(
             "DELETE FROM temp.xtream_vod_titles_stage WHERE source_id = ?1 AND is_series = ?2",
@@ -2215,7 +2265,7 @@ impl Database {
     }
 
     pub fn record_recent_channel(&self, channel_id: &str, now_ms: i64) -> AppResult<()> {
-        let conn = self.writer.lock();
+        let conn = self.write_interactive();
         conn.execute(
             "INSERT INTO recents (channel_id, played_at_ms) VALUES (?1, ?2)
              ON CONFLICT(channel_id) DO UPDATE SET played_at_ms = excluded.played_at_ms",
@@ -2231,7 +2281,7 @@ impl Database {
         prev: Option<&str>,
         recents: &[(String, i64)],
     ) -> AppResult<()> {
-        let mut conn = self.writer.lock();
+        let mut conn = self.write_interactive();
         let tx = conn.transaction()?;
         {
             let mut set = tx.prepare_cached(
@@ -2270,7 +2320,7 @@ impl Database {
     }
 
     pub fn save_vod_resume(&self, entry: &VodResumeEntry) -> AppResult<()> {
-        let conn = self.writer.lock();
+        let conn = self.write_interactive();
         conn.execute(
             r#"
             INSERT INTO watch_progress (
@@ -2381,7 +2431,7 @@ impl Database {
     }
 
     pub fn delete_watch_progress(&self, item_key: &str) -> AppResult<()> {
-        let conn = self.writer.lock();
+        let conn = self.write_interactive();
         conn.execute(
             "DELETE FROM watch_progress WHERE item_key = ?1",
             params![item_key],
@@ -2422,7 +2472,7 @@ impl Database {
         now_ms: i64,
     ) -> AppResult<()> {
         let payload_json = serde_json::to_string(value)?;
-        let conn = self.writer.lock();
+        let conn = self.write_interactive();
         conn.execute(
             "INSERT OR REPLACE INTO vod_details_cache (cache_key, source_id, kind, item_id, payload_json, cached_at_ms)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
@@ -3465,7 +3515,7 @@ impl Database {
     }
 
     pub fn toggle_watchlist(&self, entry: &VodWatchlistEntry) -> AppResult<bool> {
-        let conn = self.writer.lock();
+        let conn = self.write_interactive();
         let exists: bool = conn
             .query_row(
                 "SELECT 1 FROM vod_watchlist WHERE item_key = ?1",
@@ -3524,7 +3574,7 @@ impl Database {
     }
 
     pub fn add_reminder(&self, rem: &ReminderItem) -> AppResult<()> {
-        let conn = self.writer.lock();
+        let conn = self.write_interactive();
         conn.execute(
             "INSERT OR REPLACE INTO reminders (id, channel_id, channel_ref, channel_name, title, start_utc_ms, stop_utc_ms, fired)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
@@ -3567,19 +3617,19 @@ impl Database {
     }
 
     pub fn delete_reminder(&self, id: &str) -> AppResult<()> {
-        let conn = self.writer.lock();
+        let conn = self.write_interactive();
         conn.execute("DELETE FROM reminders WHERE id = ?1", params![id])?;
         Ok(())
     }
 
     pub fn mark_reminder_fired(&self, id: &str) -> AppResult<()> {
-        let conn = self.writer.lock();
+        let conn = self.write_interactive();
         conn.execute("UPDATE reminders SET fired = 1 WHERE id = ?1", params![id])?;
         Ok(())
     }
 
     pub fn prune_expired_reminders(&self, now_ms: i64) -> AppResult<usize> {
-        let conn = self.writer.lock();
+        let conn = self.write_interactive();
         let count = conn.execute("DELETE FROM reminders WHERE stop_utc_ms <= ?1", params![now_ms])?;
         Ok(count)
     }
@@ -3591,7 +3641,7 @@ impl Database {
         } else {
             Some(crate::security::vault::encrypt_db_secret(item.stream_url.as_bytes())?)
         };
-        let conn = self.writer.lock();
+        let conn = self.write_interactive();
         let now_ms = chrono::Utc::now().timestamp_millis();
         conn.execute(
             r#"
@@ -3680,7 +3730,7 @@ impl Database {
         bytes_written: u64,
         note: &str,
     ) -> AppResult<()> {
-        let conn = self.writer.lock();
+        let conn = self.write_interactive();
         conn.execute(
             "UPDATE recordings SET status = ?2, bytes_written = ?3, note = ?4 WHERE id = ?1",
             params![id, state, bytes_written as i64, note],
@@ -3689,14 +3739,14 @@ impl Database {
     }
 
     pub fn delete_recording(&self, id: &str) -> AppResult<()> {
-        let conn = self.writer.lock();
+        let conn = self.write_interactive();
         conn.execute("DELETE FROM recordings WHERE id = ?1", params![id])?;
         Ok(())
     }
 
     pub fn set_setting<T: serde::Serialize>(&self, key: &str, value: &T) -> AppResult<()> {
         let json = serde_json::to_string(value)?;
-        let conn = self.writer.lock();
+        let conn = self.write_interactive();
         conn.execute(
             "INSERT INTO app_settings (key, value_json) VALUES (?1, ?2)
              ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json",
@@ -6580,5 +6630,75 @@ mod reader_pool_tests {
         drop(all);
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod writer_lane_tests {
+    //! P2-11: an interactive write waits for at most one bulk transaction, and the teardown can
+    //! close the bulk lane.
+    use super::*;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    #[test]
+    fn interactive_writes_wait_for_one_bulk_transaction_at_most() {
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let bulk_db = Arc::clone(&db);
+        let bulk = std::thread::spawn(move || {
+            // A bulk job of 60 back-to-back 20 ms transactions (1.2 s), re-taking the writer at once.
+            for _ in 0..60 {
+                let g = bulk_db.write_bulk().unwrap();
+                std::thread::sleep(Duration::from_millis(20));
+                drop(g);
+            }
+        });
+        std::thread::sleep(Duration::from_millis(50));
+        let mut worst = Duration::ZERO;
+        for i in 0..20 {
+            let t0 = Instant::now();
+            db.set_setting("lane_test", &i).unwrap();
+            worst = worst.max(t0.elapsed());
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        bulk.join().unwrap();
+        assert!(worst < Duration::from_millis(60), "an interactive write waited {worst:?}");
+    }
+
+    #[test]
+    fn closing_the_bulk_lane_stops_imports_but_not_interactive_writes() {
+        let db = Database::open_in_memory().unwrap();
+        db.upsert_source(&tests_support::source("s1")).unwrap();
+        db.close_bulk_lane();
+        let err = db.begin_epg_stage("s1").unwrap_err().to_string();
+        assert!(err.contains("closing"), "{err}");
+        db.set_setting("still", &1).unwrap();
+        assert_eq!(db.get_setting::<i32>("still").unwrap(), Some(1));
+    }
+
+    mod tests_support {
+        use crate::models::{SourceSummary, SourceType};
+        pub fn source(id: &str) -> SourceSummary {
+            SourceSummary {
+                id: id.into(),
+                name: id.into(),
+                source_type: SourceType::M3u,
+                display_host: "fixture.test".into(),
+                slot: 1,
+                is_active: true,
+                is_primary: false,
+                epg_offset_minutes: 0,
+                user_agent: String::new(),
+                referrer: String::new(),
+                last_sync_ms: 0,
+                expiry_epoch: None,
+                max_connections: None,
+                server_offset_sec: 0,
+                has_epg_url: false,
+                channel_count: 0,
+                vod_count: 0,
+                allow_insecure_tls: false,
+            }
+        }
     }
 }
