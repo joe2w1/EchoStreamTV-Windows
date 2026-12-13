@@ -231,6 +231,68 @@ fn main() {
     };
     report(&mut out, "epg_window_during_search_M", ms, format!("{runs} search rounds alongside"));
 
+    // Resume saves while the M catalogue is replaced (P2-10 criterion: p99 <= 50 ms). A replace is
+    // one transaction, so a direct write waits for all of it; `save_vod_resume` now hands the
+    // change to the bookkeeper and reads overlay it. Both are measured: the direct write shows
+    // what the command used to cost, the bookkeeper case what it costs now (save plus the overlay
+    // read `get_vod_resume` does).
+    let resume = |i: usize| echostream_tv_lib::models::VodResumeEntry {
+        item_key: format!("m3u:resume:{}", i % 20),
+        position_sec: i as f64,
+        duration_sec: 3600.0,
+        updated_at_ms: gen::T0_MS + i as i64,
+        ..Default::default()
+    };
+    let (ms, runs) = {
+        let (db_bg, cat) = (Arc::clone(&db), Arc::clone(&cat));
+        let db = Arc::clone(&db);
+        under_load(
+            move || {
+                db_bg.replace_m3u_catalog_and_vod(SID, &cat.groups, &cat.channels, &cat.vod, gen::T0_MS, true).expect("replace");
+            },
+            400,
+            Duration::from_secs(10),
+            Duration::from_millis(10),
+            move |i| db.save_vod_resume(&resume(i)).expect("resume"),
+        )
+    };
+    report(&mut out, "resume_write_direct_during_replace_M", ms, format!("{runs} catalogue replaces alongside (the old command path)"));
+
+    let rbook = echostream_tv_lib::bookkeeping::ZapBookkeeper::start(Arc::clone(&db));
+    let last_i = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (ms, runs) = {
+        let (db_bg, cat) = (Arc::clone(&db), Arc::clone(&cat));
+        let (db, rbook, last_i) = (Arc::clone(&db), Arc::clone(&rbook), Arc::clone(&last_i));
+        under_load(
+            move || {
+                db_bg.replace_m3u_catalog_and_vod(SID, &cat.groups, &cat.channels, &cat.vod, gen::T0_MS, true).expect("replace");
+            },
+            1000,
+            Duration::from_secs(20),
+            Duration::from_millis(10),
+            move |i| {
+                let e = resume(i);
+                let key = e.item_key.clone();
+                rbook.note_progress(echostream_tv_lib::db::sqlite::WatchProgressOp::Save(e));
+                let seen = rbook.read_progress(|ops| {
+                    echostream_tv_lib::db::sqlite::apply_watch_progress_ops(db.get_vod_resume(&key).expect("read"), &key, ops)
+                });
+                assert_eq!(seen.map(|e| e.position_sec), Some(i as f64), "a save is visible at once");
+                last_i.store(i, std::sync::atomic::Ordering::Relaxed);
+            },
+        )
+    };
+    assert!(rbook.flush());
+    let i = last_i.load(std::sync::atomic::Ordering::Relaxed);
+    let on_disk = db.get_vod_resume(&resume(i).item_key).expect("read").map(|e| e.position_sec);
+    assert_eq!(on_disk, Some(i as f64), "the last save reached the database");
+    report(
+        &mut out,
+        "resume_save_during_replace_M",
+        ms,
+        format!("{runs} catalogue replaces alongside; {} bookkeeping writes", rbook.writes()),
+    );
+
     let target = std::env::var("CARGO_TARGET_DIR").map(std::path::PathBuf::from).unwrap_or_else(|_| std::path::PathBuf::from("target"));
     std::fs::create_dir_all(&target).ok();
     std::fs::write(target.join("bench-tails.json"), serde_json::to_string_pretty(&serde_json::Value::Object(out)).unwrap()).expect("write tails");

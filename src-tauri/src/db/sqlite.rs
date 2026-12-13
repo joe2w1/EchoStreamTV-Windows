@@ -2280,9 +2280,18 @@ impl Database {
         last: Option<&str>,
         prev: Option<&str>,
         recents: &[(String, i64)],
+        progress: &[WatchProgressOp],
     ) -> AppResult<()> {
         let mut conn = self.write_interactive();
         let tx = conn.transaction()?;
+        for op in progress {
+            match op {
+                WatchProgressOp::Save(e) => upsert_watch_progress(&tx, e)?,
+                WatchProgressOp::Delete(k) => {
+                    tx.execute("DELETE FROM watch_progress WHERE item_key = ?1", params![k])?;
+                }
+            }
+        }
         {
             let mut set = tx.prepare_cached(
                 "INSERT INTO app_settings (key, value_json) VALUES (?1, ?2)
@@ -2321,47 +2330,7 @@ impl Database {
 
     pub fn save_vod_resume(&self, entry: &VodResumeEntry) -> AppResult<()> {
         let conn = self.write_interactive();
-        conn.execute(
-            r#"
-            INSERT INTO watch_progress (
-                item_key, source_id, kind, stream_id, ext, title, subtitle, poster_url,
-                position_sec, duration_sec, updated_at_ms, finished, series_id, season, episode
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
-            ON CONFLICT(item_key) DO UPDATE SET
-                source_id = excluded.source_id,
-                kind = CASE WHEN excluded.kind != '' THEN excluded.kind ELSE watch_progress.kind END,
-                stream_id = CASE WHEN excluded.stream_id != '' THEN excluded.stream_id ELSE watch_progress.stream_id END,
-                ext = CASE WHEN excluded.ext != '' THEN excluded.ext ELSE watch_progress.ext END,
-                title = CASE WHEN excluded.title != '' THEN excluded.title ELSE watch_progress.title END,
-                subtitle = CASE WHEN excluded.subtitle != '' THEN excluded.subtitle ELSE watch_progress.subtitle END,
-                poster_url = CASE WHEN excluded.poster_url != '' THEN excluded.poster_url ELSE watch_progress.poster_url END,
-                position_sec = excluded.position_sec,
-                duration_sec = excluded.duration_sec,
-                updated_at_ms = excluded.updated_at_ms,
-                finished = excluded.finished,
-                series_id = CASE WHEN excluded.series_id != '' THEN excluded.series_id ELSE watch_progress.series_id END,
-                season = CASE WHEN excluded.season != 0 THEN excluded.season ELSE watch_progress.season END,
-                episode = CASE WHEN excluded.episode != 0 THEN excluded.episode ELSE watch_progress.episode END
-            "#,
-            params![
-                entry.item_key,
-                entry.source_id,
-                if entry.kind.is_empty() { "movie" } else { entry.kind.as_str() },
-                entry.stream_id,
-                if entry.ext.is_empty() { "mp4" } else { entry.ext.as_str() },
-                entry.title,
-                entry.subtitle,
-                entry.poster_url,
-                entry.position_sec,
-                entry.duration_sec,
-                entry.updated_at_ms,
-                entry.finished as i32,
-                entry.series_id,
-                entry.season,
-                entry.episode,
-            ],
-        )?;
-        Ok(())
+        upsert_watch_progress(&conn, entry)
     }
 
     pub fn get_vod_resume(&self, item_key: &str) -> AppResult<Option<VodResumeEntry>> {
@@ -4777,7 +4746,7 @@ fn insert_groups_and_channels_tx(
     {
         let mut c_stmt = tx.prepare_cached(
             r#"
-            INSERT OR REPLACE INTO channels (
+            INSERT INTO channels (
                 id, source_id, group_id, group_title, provider_name, stream_id,
                 stream_url_dpapi, logo_url, tvg_id, tvg_name, channel_number,
                 user_agent, http_referrer, catchup_type, catchup_days, catchup_source,
@@ -4789,7 +4758,10 @@ fn insert_groups_and_channels_tx(
             "INSERT INTO channels_fts (channel_id, source_id, display_name, provider_name, group_title)
              VALUES (?1, ?2, ?3, ?4, ?5)",
         )?;
-        for (ch, enc) in channels.iter().zip(encrypted_urls.iter()) {
+        // Only the last row per id, in order: the same rows and rowid order as INSERT OR REPLACE,
+        // without its per-row replace and foreign-key work (P2-10).
+        let keep = last_occurrence_mask(channels.iter().map(|c| c.id.as_str()));
+        for ((ch, enc), _) in channels.iter().zip(encrypted_urls.iter()).zip(keep.iter()).filter(|(_, k)| **k) {
             let hls = prev_hls_fallback.contains(&ch.id);
             c_stmt.execute(params![
                 ch.id,
@@ -4838,6 +4810,127 @@ fn insert_groups_and_channels_tx(
     Ok(())
 }
 
+/// One pending change to `watch_progress`, written by the bookkeeper (P2-10).
+#[derive(Debug, Clone, PartialEq)]
+pub enum WatchProgressOp {
+    Save(VodResumeEntry),
+    Delete(String),
+}
+
+impl WatchProgressOp {
+    pub fn item_key(&self) -> &str {
+        match self {
+            WatchProgressOp::Save(e) => &e.item_key,
+            WatchProgressOp::Delete(k) => k,
+        }
+    }
+}
+
+/// The row `upsert_watch_progress` leaves when `entry` is written over `stored`, worked out in
+/// memory so readers can overlay unwritten changes. Mirrors the SQL below, including its
+/// defaults ("movie", "mp4") for an empty kind or extension.
+pub fn merge_watch_progress(stored: Option<VodResumeEntry>, entry: &VodResumeEntry) -> VodResumeEntry {
+    let mut new = entry.clone();
+    if new.kind.is_empty() {
+        new.kind = "movie".into();
+    }
+    if new.ext.is_empty() {
+        new.ext = "mp4".into();
+    }
+    let Some(old) = stored else { return new };
+    let pick = |n: String, o: String| if n.is_empty() { o } else { n };
+    VodResumeEntry {
+        item_key: new.item_key,
+        source_id: new.source_id,
+        kind: new.kind,
+        stream_id: pick(new.stream_id, old.stream_id),
+        ext: new.ext,
+        title: pick(new.title, old.title),
+        subtitle: pick(new.subtitle, old.subtitle),
+        poster_url: pick(new.poster_url, old.poster_url),
+        position_sec: new.position_sec,
+        duration_sec: new.duration_sec,
+        updated_at_ms: new.updated_at_ms,
+        finished: new.finished,
+        series_id: pick(new.series_id, old.series_id),
+        season: if new.season != 0 { new.season } else { old.season },
+        episode: if new.episode != 0 { new.episode } else { old.episode },
+    }
+}
+
+/// Applies `ops` (oldest first) for `item_key` on top of its stored row.
+pub fn apply_watch_progress_ops(
+    mut cur: Option<VodResumeEntry>,
+    item_key: &str,
+    ops: &[WatchProgressOp],
+) -> Option<VodResumeEntry> {
+    for op in ops.iter().filter(|o| o.item_key() == item_key) {
+        cur = match op {
+            WatchProgressOp::Save(e) => Some(merge_watch_progress(cur, e)),
+            WatchProgressOp::Delete(_) => None,
+        };
+    }
+    cur
+}
+
+fn upsert_watch_progress(conn: &Connection, entry: &VodResumeEntry) -> AppResult<()> {
+    conn.prepare_cached(
+            r#"
+            INSERT INTO watch_progress (
+                item_key, source_id, kind, stream_id, ext, title, subtitle, poster_url,
+                position_sec, duration_sec, updated_at_ms, finished, series_id, season, episode
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+            ON CONFLICT(item_key) DO UPDATE SET
+                source_id = excluded.source_id,
+                kind = CASE WHEN excluded.kind != '' THEN excluded.kind ELSE watch_progress.kind END,
+                stream_id = CASE WHEN excluded.stream_id != '' THEN excluded.stream_id ELSE watch_progress.stream_id END,
+                ext = CASE WHEN excluded.ext != '' THEN excluded.ext ELSE watch_progress.ext END,
+                title = CASE WHEN excluded.title != '' THEN excluded.title ELSE watch_progress.title END,
+                subtitle = CASE WHEN excluded.subtitle != '' THEN excluded.subtitle ELSE watch_progress.subtitle END,
+                poster_url = CASE WHEN excluded.poster_url != '' THEN excluded.poster_url ELSE watch_progress.poster_url END,
+                position_sec = excluded.position_sec,
+                duration_sec = excluded.duration_sec,
+                updated_at_ms = excluded.updated_at_ms,
+                finished = excluded.finished,
+                series_id = CASE WHEN excluded.series_id != '' THEN excluded.series_id ELSE watch_progress.series_id END,
+                season = CASE WHEN excluded.season != 0 THEN excluded.season ELSE watch_progress.season END,
+                episode = CASE WHEN excluded.episode != 0 THEN excluded.episode ELSE watch_progress.episode END
+            "#,
+    )?
+    .execute(params![
+        entry.item_key,
+        entry.source_id,
+        if entry.kind.is_empty() { "movie" } else { entry.kind.as_str() },
+        entry.stream_id,
+        if entry.ext.is_empty() { "mp4" } else { entry.ext.as_str() },
+        entry.title,
+        entry.subtitle,
+        entry.poster_url,
+        entry.position_sec,
+        entry.duration_sec,
+        entry.updated_at_ms,
+        entry.finished as i32,
+        entry.series_id,
+        entry.season,
+        entry.episode,
+    ])?;
+    Ok(())
+}
+
+/// For each item, whether it is the last one with its id. Inserting only those, in order, leaves
+/// the same rows in the same rowid order as `INSERT OR REPLACE` over all of them (a replace
+/// deletes the earlier row and appends the new one), without the per-row replace and
+/// foreign-key work (P2-10). 100-row multi-VALUES statements were measured 18-22% slower than
+/// these single-row cached statements on this schema, so they are not used.
+fn last_occurrence_mask<'a>(ids: impl Iterator<Item = &'a str>) -> Vec<bool> {
+    let ids: Vec<&str> = ids.collect();
+    let mut last: HashMap<&str, usize> = HashMap::with_capacity(ids.len());
+    for (i, id) in ids.iter().enumerate() {
+        last.insert(id, i);
+    }
+    ids.iter().enumerate().map(|(i, id)| last[id] == i).collect()
+}
+
 fn insert_m3u_vod_items_tx(
     tx: &rusqlite::Transaction<'_>,
     source_id: &str,
@@ -4851,7 +4944,7 @@ fn insert_m3u_vod_items_tx(
     tx.execute("DELETE FROM vod_items WHERE source_id = ?1", params![source_id])?;
     let mut stmt = tx.prepare_cached(
         r#"
-        INSERT OR REPLACE INTO vod_items (
+        INSERT INTO vod_items (
             id, source_id, kind, category_id, category_name, title,
             series_name, season_num, episode_num, poster_url, year, quality, codec, language, ext,
             stream_url_enc, user_agent, http_referrer
@@ -4863,8 +4956,9 @@ fn insert_m3u_vod_items_tx(
          VALUES (?1, ?2, ?3, ?4, 'm3u', ?5, ?6)",
     )?;
     let mut seen_series: HashSet<String> = HashSet::new();
-    for (item, enc) in items.iter().zip(encrypted_urls.iter()) {
-        let id = make_m3u_vod_id(source_id, &item.stream_id, &item.url);
+    let ids: Vec<String> = items.iter().map(|it| make_m3u_vod_id(source_id, &it.stream_id, &it.url)).collect();
+    let keep = last_occurrence_mask(ids.iter().map(|s| s.as_str()));
+    for (((item, enc), id), _) in items.iter().zip(encrypted_urls.iter()).zip(ids.iter()).zip(keep.iter()).filter(|(_, k)| **k) {
         let kind = match item.kind {
             M3uMediaKind::Series => "series",
             _ => "movie",
@@ -6700,5 +6794,121 @@ mod writer_lane_tests {
                 allow_insecure_tls: false,
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod dedup_insert_tests {
+    //! P2-10: inserting only each id's last occurrence gives the same rows, in the same rowid
+    //! order, as INSERT OR REPLACE over all of them.
+    use super::*;
+
+    #[test]
+    fn last_occurrence_mask_matches_insert_or_replace() {
+        let cases: Vec<Vec<&str>> = vec![
+            vec!["a", "b", "a", "c"],
+            vec!["x", "x", "x"],
+            vec!["a", "b", "c"],
+            vec!["b", "a", "b", "a", "c", "b"],
+            vec![],
+        ];
+        let conn = Connection::open_in_memory().unwrap();
+        for ids in cases {
+            conn.execute_batch("DROP TABLE IF EXISTS t; CREATE TABLE t (id TEXT PRIMARY KEY, pos INTEGER);").unwrap();
+            for (i, id) in ids.iter().enumerate() {
+                conn.execute("INSERT OR REPLACE INTO t (id, pos) VALUES (?1, ?2)", params![id, i as i64]).unwrap();
+            }
+            let want: Vec<(String, i64)> = conn
+                .prepare("SELECT id, pos FROM t ORDER BY rowid")
+                .unwrap()
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect();
+            let mask = last_occurrence_mask(ids.iter().copied());
+            let got: Vec<(String, i64)> = ids
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| mask[*i])
+                .map(|(i, id)| (id.to_string(), i as i64))
+                .collect();
+            assert_eq!(got, want, "ids {ids:?}");
+        }
+    }
+
+    #[test]
+    fn a_playlist_with_duplicate_ids_keeps_the_last_entry_in_its_place() {
+        let db = Database::open_in_memory().unwrap();
+        let src = {
+            let mut s = crate::db::sqlite::dedup_test_source("m1");
+            s.source_type = crate::models::SourceType::M3u;
+            s
+        };
+        db.upsert_source(&src).unwrap();
+        let ch = |id: &str, name: &str| ChannelInsert {
+            id: id.into(),
+            source_id: "m1".into(),
+            group_id: "m1|g".into(),
+            group_title: "G".into(),
+            provider_name: name.into(),
+            stream_id: id.into(),
+            raw_m3u_url: Some(format!("http://fixture.test/{name}.ts")),
+            logo_url: String::new(),
+            tvg_id: String::new(),
+            tvg_name: String::new(),
+            channel_number: 0,
+            user_agent: String::new(),
+            http_referrer: String::new(),
+            catchup_type: String::new(),
+            catchup_days: 0,
+            catchup_source: String::new(),
+            tvg_shift_minutes: 0,
+        };
+        let groups = vec![GroupInsert { id: "m1|g".into(), source_id: "m1".into(), raw_id: "g".into(), name: "G".into(), order_index: 0 }];
+        let channels = vec![ch("m1:1", "One"), ch("m1:2", "Two"), ch("m1:1", "One again"), ch("m1:3", "Three")];
+        db.replace_m3u_catalog_and_vod("m1", &groups, &channels, &[], 1, false).unwrap();
+        db.replace_m3u_catalog_and_vod("m1", &groups, &channels, &[], 2, false).unwrap(); // over existing rows
+        let rows: Vec<(String, String)> = db
+            .read_conn()
+            .prepare("SELECT id, provider_name FROM channels ORDER BY rowid")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(
+            rows,
+            vec![
+                ("m1:2".to_string(), "Two".to_string()),
+                ("m1:1".to_string(), "One again".to_string()),
+                ("m1:3".to_string(), "Three".to_string()),
+            ]
+        );
+        let fts: i64 = db.read_conn().query_row("SELECT COUNT(*) FROM channels_fts", [], |r| r.get(0)).unwrap();
+        assert_eq!(fts, 3, "one search row per kept channel");
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn dedup_test_source(id: &str) -> SourceSummary {
+    SourceSummary {
+        id: id.into(),
+        name: id.into(),
+        source_type: crate::models::SourceType::Xtream,
+        display_host: "fixture.test".into(),
+        slot: 1,
+        is_active: true,
+        is_primary: false,
+        epg_offset_minutes: 0,
+        user_agent: String::new(),
+        referrer: String::new(),
+        last_sync_ms: 0,
+        expiry_epoch: None,
+        max_connections: None,
+        server_offset_sec: 0,
+        has_epg_url: false,
+        channel_count: 0,
+        vod_count: 0,
+        allow_insecure_tls: false,
     }
 }

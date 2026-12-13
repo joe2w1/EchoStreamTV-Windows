@@ -10,7 +10,9 @@ use tauri::{Manager, State};
 use url::Url;
 use uuid::Uuid;
 
-use crate::db::sqlite::{make_source_key, ChannelInsert, Database, GroupInsert};
+use crate::db::sqlite::{
+    apply_watch_progress_ops, make_source_key, ChannelInsert, Database, GroupInsert, WatchProgressOp,
+};
 use crate::error::{AppError, AppResult};
 use crate::models::{
     CatalogStats, ChannelEditInput, ChannelGroup, ChannelItem, ConnectionTestResult,
@@ -1892,6 +1894,7 @@ pub async fn play_vod_episode(
         }
     };
     let db = Arc::clone(&state.db);
+    let book = Arc::clone(&state.zap_book);
     let player = Arc::clone(&state.player);
 
     let res = run_blocking(move || {
@@ -1905,7 +1908,20 @@ pub async fn play_vod_episode(
         }
         // The owning series is looked up here, not taken from the caller (P1-27): leaving out
         // series_id used to skip the series lock. The argument only adds a candidate.
-        let found = db.episode_series_candidates(&source_id, &episode_id)?;
+        let found = book.read_progress(|ops| -> AppResult<Vec<String>> {
+            let mut found = db.episode_series_candidates(&source_id, &episode_id)?;
+            // Unwritten progress names series too (P2-10): without them a just-saved episode
+            // would skip its series lock until the bookkeeper wrote it.
+            for key in progress_op_keys(ops) {
+                if let Some(e) = apply_watch_progress_ops(db.get_vod_resume(&key)?, &key, ops) {
+                    let same_episode = e.item_key == ep_key || e.stream_id == episode_id;
+                    if e.source_id == source_id && same_episode && !e.series_id.is_empty() && !found.contains(&e.series_id) {
+                        found.push(e.series_id);
+                    }
+                }
+            }
+            Ok(found)
+        })?;
         let mut candidates = found.clone();
         if let Some(sid) = series_id.as_deref().filter(|s| !s.is_empty()) {
             if !candidates.iter().any(|c| c == sid) {
@@ -2578,8 +2594,9 @@ pub async fn save_vod_resume(
     state: State<'_, AppState>,
     entry: VodResumeEntry,
 ) -> AppResult<()> {
-    let db = Arc::clone(&state.db);
-    run_blocking(move || db.save_vod_resume(&entry)).await
+    // Written behind (P2-10): a resume save no longer waits for a catalogue replace.
+    state.zap_book.note_progress(WatchProgressOp::Save(entry));
+    Ok(())
 }
 
 #[tauri::command]
@@ -2588,7 +2605,11 @@ pub async fn get_vod_resume(
     item_key: String,
 ) -> AppResult<Option<VodResumeEntry>> {
     let db = Arc::clone(&state.db);
-    run_blocking(move || db.get_vod_resume(&item_key)).await
+    let book = Arc::clone(&state.zap_book);
+    run_blocking(move || {
+        book.read_progress(|ops| Ok(apply_watch_progress_ops(db.get_vod_resume(&item_key)?, &item_key, ops)))
+    })
+    .await
 }
 
 #[tauri::command]
@@ -3431,8 +3452,53 @@ pub async fn list_watch_progress(
     limit: Option<usize>,
 ) -> AppResult<Vec<VodResumeEntry>> {
     let db = Arc::clone(&state.db);
+    let book = Arc::clone(&state.zap_book);
     let lim = limit.unwrap_or(200);
-    run_blocking(move || db.list_watch_progress(unfinished_only, lim)).await
+    run_blocking(move || {
+        book.read_progress(|ops| {
+            // A pending delete can pull a row out of the stored page: read one extra per key.
+            let extra = progress_op_keys(ops).len();
+            let stored = db.list_watch_progress(unfinished_only, lim + extra)?;
+            let mut out = overlay_progress(&db, stored, ops, |e| {
+                !unfinished_only || (!e.finished && e.position_sec >= 30.0)
+            })?;
+            out.sort_by(|a, b| b.updated_at_ms.cmp(&a.updated_at_ms));
+            out.truncate(lim);
+            Ok(out)
+        })
+    })
+    .await
+}
+
+/// The distinct item keys of `ops`, in first-seen order.
+fn progress_op_keys(ops: &[WatchProgressOp]) -> Vec<String> {
+    let mut keys: Vec<String> = Vec::new();
+    for op in ops {
+        if !keys.iter().any(|k| k == op.item_key()) {
+            keys.push(op.item_key().to_string());
+        }
+    }
+    keys
+}
+
+/// `stored` with the unwritten changes in `ops` applied: each changed row is replaced by its
+/// merged state, or dropped, and kept only if `keep` accepts it. The caller re-sorts.
+fn overlay_progress(
+    db: &Database,
+    mut stored: Vec<VodResumeEntry>,
+    ops: &[WatchProgressOp],
+    keep: impl Fn(&VodResumeEntry) -> bool,
+) -> AppResult<Vec<VodResumeEntry>> {
+    for key in progress_op_keys(ops) {
+        let base = match stored.iter().position(|e| e.item_key == key) {
+            Some(i) => Some(stored.remove(i)),
+            None => db.get_vod_resume(&key)?,
+        };
+        if let Some(e) = apply_watch_progress_ops(base, &key, ops).filter(|e| keep(e)) {
+            stored.push(e);
+        }
+    }
+    Ok(stored)
 }
 
 #[tauri::command]
@@ -3442,7 +3508,18 @@ pub async fn list_series_progress(
     series_id: String,
 ) -> AppResult<Vec<VodResumeEntry>> {
     let db = Arc::clone(&state.db);
-    run_blocking(move || db.list_series_progress(&source_id, &series_id)).await
+    let book = Arc::clone(&state.zap_book);
+    run_blocking(move || {
+        book.read_progress(|ops| {
+            let stored = db.list_series_progress(&source_id, &series_id)?;
+            let mut out = overlay_progress(&db, stored, ops, |e| e.source_id == source_id && e.series_id == series_id)?;
+            out.sort_by(|a, b| {
+                (a.season, a.episode).cmp(&(b.season, b.episode)).then(b.updated_at_ms.cmp(&a.updated_at_ms))
+            });
+            Ok(out)
+        })
+    })
+    .await
 }
 
 #[tauri::command]
@@ -3450,8 +3527,8 @@ pub async fn delete_watch_progress(
     state: State<'_, AppState>,
     item_key: String,
 ) -> AppResult<()> {
-    let db = Arc::clone(&state.db);
-    run_blocking(move || db.delete_watch_progress(&item_key)).await
+    state.zap_book.note_progress(WatchProgressOp::Delete(item_key));
+    Ok(())
 }
 
 #[tauri::command]
