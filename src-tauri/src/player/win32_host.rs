@@ -541,6 +541,18 @@ mod win_impl {
             destroy_host_windows(&self.state);
         }
 
+        /// Hides every video window at once. They are unowned popups, so hiding the main window
+        /// does not hide them (P1-21). UI thread only.
+        pub fn hide_all_host_windows(&self) {
+            let primary = *self.state.primary_hwnd.lock();
+            let tiles = *self.state.tile_hwnds.lock();
+            unsafe {
+                for h in primary.into_iter().chain(tiles.into_iter().flatten()) {
+                    let _ = ShowWindow(HWND(h as *mut _), SW_HIDE);
+                }
+            }
+        }
+
         pub fn parent_client_size(&self) -> (i32, i32) {
             unsafe {
                 let mut rc = RECT::default();
