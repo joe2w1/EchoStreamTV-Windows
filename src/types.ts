@@ -406,6 +406,8 @@ export interface VodLanguageCount {
 export interface VodTitlePage {
   items: VodTitle[];
   total: number;
+  /** Older than its refresh interval; a background sync is refreshing it (P2-07). */
+  stale?: boolean;
 }
 
 export interface ChannelSearchHit {

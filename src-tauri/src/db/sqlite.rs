@@ -2549,6 +2549,20 @@ impl Database {
         Ok(total)
     }
 
+    /// Whether the shown Xtream movie or series list has any title (P2-07: only an empty list
+    /// waits for its sync).
+    pub fn has_xtream_vod_titles(&self, source_id: &str, is_series: bool) -> AppResult<bool> {
+        let conn = self.read_conn();
+        Ok(conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM xtream_vod_titles
+                            WHERE source_id = ?1 AND is_series = ?2
+                              AND gen = (SELECT CASE ?2 WHEN 0 THEN active_movie_gen ELSE active_series_gen END
+                                         FROM sources WHERE id = ?1))",
+            params![source_id, is_series as i32],
+            |r| r.get(0),
+        )?)
+    }
+
     pub fn get_xtream_vod_cache_synced_at(
         &self,
         source_id: &str,
@@ -3148,7 +3162,7 @@ impl Database {
             .take(take_n)
             .map(|(_, item)| item)
             .collect();
-        Ok(VodTitlePage { items, total })
+        Ok(VodTitlePage { items, total, stale: false })
     }
 
     pub fn list_m3u_vod_titles_filtered(
@@ -3276,7 +3290,7 @@ impl Database {
             .take(take_n)
             .map(|(_, item)| item)
             .collect();
-        Ok(VodTitlePage { items, total })
+        Ok(VodTitlePage { items, total, stale: false })
     }
 
     pub fn unified_search(
@@ -6272,6 +6286,23 @@ mod tests {
         // deleting the source deletes every generation and its search rows
         db.delete_source("s1").unwrap();
         assert_eq!(count(&db, "SELECT COUNT(*) FROM xtream_vod_fts_docsize"), 0);
+    }
+
+    #[test]
+    fn has_xtream_vod_titles_follows_the_shown_list_only() {
+        // P2-07: only a list with no titles shown waits for its sync.
+        let db = Database::open_in_memory().unwrap();
+        db.upsert_source(&make_test_source("s1")).unwrap();
+        let cats = vec![VodCategory { id: "c1".into(), name: "Cat".into() }];
+        let names = vod_category_names(&cats);
+        assert!(!db.has_xtream_vod_titles("s1", false).unwrap());
+        let v1 = db.begin_xtream_vod_stage("s1", false).unwrap();
+        db.stage_xtream_vod_title_batch("s1", false, v1, &[named("1", "Alpha")], 0, &names).unwrap();
+        assert!(!db.has_xtream_vod_titles("s1", false).unwrap(), "staged titles are not shown yet");
+        db.commit_xtream_vod_stage("s1", false, v1, &cats, 1).unwrap();
+        assert!(db.has_xtream_vod_titles("s1", false).unwrap());
+        assert!(!db.has_xtream_vod_titles("s1", true).unwrap(), "series have their own list");
+        assert!(!db.has_xtream_vod_titles("other", false).unwrap());
     }
 
     #[test]

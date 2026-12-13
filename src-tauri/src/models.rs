@@ -444,6 +444,10 @@ pub struct VodLanguageCount {
 pub struct VodTitlePage {
     pub items: Vec<VodTitle>,
     pub total: usize,
+    /// The list is older than its refresh interval and a background sync is refreshing it
+    /// (P2-07); `catalog-updated` follows when it commits.
+    #[serde(default)]
+    pub stale: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
