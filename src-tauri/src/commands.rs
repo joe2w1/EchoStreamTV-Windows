@@ -49,6 +49,8 @@ pub struct AppState {
     pub playback_settings: Arc<RwLock<PlaybackSettings>>,
     pub creds_cache: Arc<RwLock<HashMap<String, ZeroizingSourceCredentials>>>,
     pub relay_sessions: Arc<RelaySessions>,
+    /// Last/previous/recent channel writes, off the zap path (P2-02).
+    pub zap_book: Arc<crate::bookkeeping::ZapBookkeeper>,
 }
 
 type CredentialsCache = RwLock<HashMap<String, ZeroizingSourceCredentials>>;
@@ -1244,7 +1246,8 @@ pub async fn list_recent_channel_ids(
     limit: usize,
 ) -> AppResult<Vec<String>> {
     let db = Arc::clone(&state.db);
-    run_blocking(move || db.list_recent_channel_ids(limit)).await
+    let zap_book = Arc::clone(&state.zap_book);
+    run_blocking(move || Ok(zap_book.merge_recents(db.list_recent_channel_ids(limit)?, limit))).await
 }
 
 #[tauri::command]
@@ -1569,6 +1572,7 @@ pub async fn play_channel(state: State<'_, AppState>, channel_id: String) -> App
     let player_log = Arc::clone(&state.player);
     let creds_cache = Arc::clone(&state.creds_cache);
     let dvr = Arc::clone(&state.dvr);
+    let zap_book = Arc::clone(&state.zap_book);
 
     let res = run_blocking(move || {
         let perf_zap = tracing::info_span!("perf.zap");
@@ -1580,13 +1584,8 @@ pub async fn play_channel(state: State<'_, AppState>, channel_id: String) -> App
         parental::update_active_watching_channel(Some(&ch.id));
         let resolved = resolve_channel_stream(&db, &creds_cache, &ch, &settings.default_format)?;
 
-        if let Some(prev) = db.get_setting::<String>("last_channel_id")? {
-            if prev != ch.id {
-                let _ = db.set_setting("prev_channel_id", &prev);
-            }
-        }
-        let _ = db.set_setting("last_channel_id", &ch.id);
-        let _ = db.record_recent_channel(&ch.id, Utc::now().timestamp_millis());
+        // Memory only: written within 500 ms by the bookkeeping thread, never on the zap path.
+        zap_book.note_zap(&ch.id, Utc::now().timestamp_millis());
 
         let (url, fallback_hls_url, fallback_ts_url, is_recording_channel) =
             if let Some(share_url) = dvr.active_share_url_for_channel(&ch.id) {
@@ -2912,7 +2911,11 @@ pub async fn reset_unreadable_vault_key() -> AppResult<()> {
 #[tauri::command]
 pub async fn get_settings_bundle(state: State<'_, AppState>) -> AppResult<SettingsBundle> {
     let db = Arc::clone(&state.db);
+    let zap_book = Arc::clone(&state.zap_book);
     run_blocking(move || {
+        let mut last_channel_id = db.get_setting::<String>("last_channel_id")?;
+        let mut prev_channel_id = db.get_setting::<String>("prev_channel_id")?;
+        zap_book.overlay_last_prev(&mut last_channel_id, &mut prev_channel_id);
         Ok(SettingsBundle {
             playback: db.get_playback_settings()?,
             display: db.get_display_settings()?,
@@ -2922,8 +2925,8 @@ pub async fn get_settings_bundle(state: State<'_, AppState>) -> AppResult<Settin
             keybindings: db
                 .get_setting::<Value>("keybindings")?
                 .unwrap_or(Value::Null),
-            last_channel_id: db.get_setting::<String>("last_channel_id")?,
-            prev_channel_id: db.get_setting::<String>("prev_channel_id")?,
+            last_channel_id,
+            prev_channel_id,
             active_group_preset: db.get_setting::<String>("active_group_preset")?,
             ui_prefs: db.get_setting::<Value>("ui_prefs")?.unwrap_or(Value::Null),
         })

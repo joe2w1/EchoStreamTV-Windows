@@ -1,3 +1,4 @@
+pub mod bookkeeping;
 pub mod commands;
 pub mod crash;
 pub mod db;
@@ -132,7 +133,13 @@ pub fn run() {
             let creds_cache = Arc::new(RwLock::new(HashMap::<String, ZeroizingSourceCredentials>::new()));
             let epg_fallback_cache = Arc::new(RwLock::new(HashMap::new()));
 
-            let teardown = crate::teardown::Teardown::new(Arc::clone(&player), Arc::clone(&dvr), Arc::clone(&db));
+            let zap_book = crate::bookkeeping::ZapBookkeeper::start(Arc::clone(&db));
+            let teardown = crate::teardown::Teardown::new(
+                Arc::clone(&player),
+                Arc::clone(&dvr),
+                Arc::clone(&db),
+                Arc::clone(&zap_book),
+            );
             app.manage(Arc::clone(&teardown));
 
             app.manage(AppState {
@@ -146,6 +153,7 @@ pub fn run() {
                 playback_settings: Arc::clone(&playback_settings),
                 creds_cache: Arc::clone(&creds_cache),
                 relay_sessions: Arc::new(crate::relay::RelaySessions::default()),
+                zap_book,
             });
 
             let player_for_events = Arc::clone(&player);

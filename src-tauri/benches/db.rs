@@ -52,8 +52,11 @@ fn vod_and_zap(c: &mut Criterion) {
     }
     g.finish();
 
-    // play_channel's database work before the player is called (P2-02/P2-03 target).
+    // play_channel's database work before the player is called (P2-02/P2-03 target): the
+    // channel, its source row, its headers and stream URL, then the in-memory bookkeeping.
     let ids = [b.channel_ids[b.channel_ids.len() / 2].clone(), b.channel_ids[b.channel_ids.len() / 3].clone()];
+    let shared = std::sync::Arc::new(echostream_tv_lib::db::sqlite::Database::open(&b.dir.path().join("bench.db")).expect("shared handle"));
+    let book = echostream_tv_lib::bookkeeping::ZapBookkeeper::start(std::sync::Arc::clone(&shared));
     let mut turn = 0usize;
     let mut g = c.benchmark_group("zap_db_M");
     g.sample_size(50).warm_up_time(Duration::from_secs(1)).measurement_time(Duration::from_secs(3));
@@ -62,16 +65,13 @@ fn vod_and_zap(c: &mut Criterion) {
             turn += 1;
             let ch = b.db.get_channel_by_id(&ids[turn % 2]).expect("channel").expect("exists");
             let _src = b.db.get_source_by_id(SID).expect("source");
-            if let Some(prev) = b.db.get_setting::<String>("last_channel_id").expect("setting") {
-                if prev != ch.id {
-                    b.db.set_setting("prev_channel_id", &prev).expect("prev");
-                }
-            }
-            b.db.set_setting("last_channel_id", &ch.id).expect("last");
-            b.db.record_recent_channel(&ch.id, gen::T0_MS).expect("recent");
+            let _hdr = b.db.get_channel_headers(&ch.id).expect("headers");
+            let _url = b.db.get_channel_raw_m3u_url(&ch.id).expect("url");
+            book.note_zap(&ch.id, gen::T0_MS + turn as i64);
         })
     });
     g.finish();
+    book.flush();
 }
 
 fn toggle_during_import(c: &mut Criterion) {
