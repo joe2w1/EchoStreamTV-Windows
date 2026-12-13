@@ -3623,6 +3623,15 @@ impl Database {
         }
     }
 
+    /// For the app's teardown (P1-21): a TRUNCATE checkpoint if the writer frees up within
+    /// `wait`; false if it did not (the WAL is replayed at the next open).
+    pub fn checkpoint_wal_within(&self, wait: std::time::Duration) -> bool {
+        match self.writer.try_lock_for(wait) {
+            Some(conn) => conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);").is_ok(),
+            None => false,
+        }
+    }
+
     pub fn checkpoint_wal(&self) -> AppResult<()> {
         let conn = self.writer.lock();
         conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
