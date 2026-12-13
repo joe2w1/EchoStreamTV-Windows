@@ -990,6 +990,16 @@ pub(crate) async fn sync_vod_single(
     }
 }
 
+/// The refresh log line for a catalogue save (P2-22): the new catalogue is shown after one short
+/// transaction; the longest writer transaction is what a toggle or a zap could wait behind.
+fn catalog_save_log(name: &str, saved: &crate::db::sqlite::CatalogWriteStats) -> String {
+    let tail = if saved.cleanup_incomplete { "; the old rows' removal stopped (the next start finishes it)" } else { "" };
+    format!(
+        "Catalogue saved for '{}': shown after {:.0} ms, {} writer transactions, longest {:.0} ms; removed {} old rows in {:.0} ms total{}",
+        name, saved.shown_after_ms, saved.transactions, saved.longest_tx_ms, saved.removed, saved.total_ms, tail
+    )
+}
+
 /// Deletes a VOD generation nobody reads any more (the list a sync replaced, or a failed or
 /// cancelled import) after the sync has ended, so nobody waiting for the sync waits for it
 /// too (P2-09). A teardown stops it; the next start finishes it.
@@ -1231,8 +1241,8 @@ async fn refresh_catalog_job(
                     let expiry_epoch = test_res.expiry_epoch;
                     let max_connections = test_res.max_connections;
                     let server_offset_sec = test_res.server_offset_sec;
-                    if let Err(e) = run_blocking(move || {
-                        db.replace_catalog(&sid, &groups, &channels, now_ms)?;
+                    let saved = match run_blocking(move || {
+                        let saved = db.replace_catalog(&sid, &groups, &channels, now_ms)?;
                         db.update_source_epg_flag(&sid, true)?;
                         if should_update_account {
                             db.update_source_account_info(
@@ -1242,15 +1252,19 @@ async fn refresh_catalog_job(
                                 server_offset_sec,
                             )?;
                         }
-                        Ok(())
+                        Ok(saved)
                     })
                     .await
                     {
-                        state
-                            .player
-                            .push_log(&format!("Xtream DB save failed for '{}': {}", src.name, e));
-                        return Err(e);
-                    }
+                        Ok(saved) => saved,
+                        Err(e) => {
+                            state
+                                .player
+                                .push_log(&format!("Xtream DB save failed for '{}': {}", src.name, e));
+                            return Err(e);
+                        }
+                    };
+                    state.player.push_log(&catalog_save_log(&src.name, &saved));
 
                     state.player.push_log(&format!(
                         "Synced Xtream '{}': {} groups, {} channels",
@@ -1365,7 +1379,7 @@ async fn refresh_catalog_job(
             let (grp_cnt, ch_cnt, vod_cnt) = (groups.len(), channels.len(), vod_items.len());
             let db = Arc::clone(&state.db);
             let sid = source_id.to_string();
-            run_blocking(move || {
+            let saved = run_blocking(move || {
                 db.replace_m3u_catalog_and_vod(&sid, &groups, &channels, &vod_items, now_ms, has_epg)
             })
             .await
@@ -1375,6 +1389,7 @@ async fn refresh_catalog_job(
                     .push_log(&format!("M3U save failed for '{}': {}", src.name, e));
                 e
             })?;
+            state.player.push_log(&catalog_save_log(&src.name, &saved));
 
             if let Some(ref xc) = derived_xc {
                 let test_res = xtream::test_xtream_connection_with_headers(

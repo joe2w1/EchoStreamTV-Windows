@@ -38,6 +38,9 @@ pub struct Database {
     /// The same for Xtream VOD lists, as (source, is_series, gen); deleted by
     /// `purge_orphan_vod_gens` (P2-09).
     orphan_vod_gens: Mutex<Vec<(String, bool, i64)>>,
+    /// The same for channel, group and M3U VOD generations, as (source, part, gen); deleted by
+    /// `purge_orphan_catalog_gens` (P2-22).
+    orphan_catalog_gens: Mutex<Vec<(String, CatalogPart, i64)>>,
     /// Every generation an import began in this process, and every orphan found at open, is at
     /// most this. A new import starts above it, so it never reuses a generation whose rows a
     /// background cleanup may still be deleting (P2-08, P2-09).
@@ -173,7 +176,14 @@ impl Database {
         migrate_conn(&mut writer)?;
         let orphans = find_orphan_epg_gens(&writer)?;
         let vod_orphans = find_orphan_vod_gens(&writer)?;
-        let gen_floor = orphans.iter().map(|o| o.1).chain(vod_orphans.iter().map(|o| o.2)).max().unwrap_or(0);
+        let catalog_orphans = find_orphan_catalog_gens(&writer)?;
+        let gen_floor = orphans
+            .iter()
+            .map(|o| o.1)
+            .chain(vod_orphans.iter().map(|o| o.2))
+            .chain(catalog_orphans.iter().map(|o| o.2))
+            .max()
+            .unwrap_or(0);
         // Checkpoints run on the checkpointer's connection, not inside commits (P2-08).
         writer.execute_batch("PRAGMA wal_autocheckpoint = 0;")?;
         let checkpointer = Checkpointer::start(path)?;
@@ -207,6 +217,7 @@ impl Database {
             bulk_closed: AtomicBool::new(false),
             orphan_epg_gens: Mutex::new(orphans),
             orphan_vod_gens: Mutex::new(vod_orphans),
+            orphan_catalog_gens: Mutex::new(catalog_orphans),
             gen_floor: AtomicI64::new(gen_floor),
             checkpointer: Mutex::new(Some(checkpointer)),
         })
@@ -227,6 +238,7 @@ impl Database {
             bulk_closed: AtomicBool::new(false),
             orphan_epg_gens: Mutex::new(Vec::new()),
             orphan_vod_gens: Mutex::new(Vec::new()),
+            orphan_catalog_gens: Mutex::new(Vec::new()),
             gen_floor: AtomicI64::new(0),
             checkpointer: Mutex::new(None),
         })
@@ -524,64 +536,22 @@ impl Database {
         Ok(())
     }
 
-    fn load_preserved_catalog_flags(
-        &self,
-        source_id: &str,
-    ) -> AppResult<(HashMap<String, bool>, HashSet<String>)> {
-        let mut prev_group_hidden: HashMap<String, bool> = HashMap::new();
-        let mut prev_hls_fallback: HashSet<String> = HashSet::new();
-
-        let conn = self.read_conn();
-        let mut gs = conn.prepare_cached("SELECT id, is_hidden FROM groups WHERE source_id = ?1")?;
-        let gr = gs.query_map(params![source_id], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, i32>(1)? != 0))
-        })?;
-        for item in gr {
-            let (id, hidden) = item?;
-            prev_group_hidden.insert(id, hidden);
-        }
-
-        let mut cs = conn.prepare_cached(
-            "SELECT id FROM channels WHERE source_id = ?1 AND hls_audio_fallback != 0",
-        )?;
-        let cr = cs.query_map(params![source_id], |r| r.get::<_, String>(0))?;
-        for item in cr {
-            prev_hls_fallback.insert(item?);
-        }
-
-        Ok((prev_group_hidden, prev_hls_fallback))
-    }
-
+    /// Replaces a source's groups and channels (P2-22): the new catalogue is written under a new
+    /// generation in short transactions, shown by one short transaction, and the old one is then
+    /// removed in short transactions. A failure or a Cancel before the switch leaves the old
+    /// catalogue, its search rows and its counts as they were.
     pub fn replace_catalog(
         &self,
         source_id: &str,
         groups: &[GroupInsert],
         channels: &[ChannelInsert],
         sync_ms: i64,
-    ) -> AppResult<()> {
-        let (prev_group_hidden, prev_hls_fallback) = self.load_preserved_catalog_flags(source_id)?;
+    ) -> AppResult<CatalogWriteStats> {
         let encrypted_urls = encrypt_channel_urls(channels)?;
-
-        let mut conn = self.write_bulk()?;
-        let tx = conn.transaction()?;
-        insert_groups_and_channels_tx(
-            &tx,
-            source_id,
-            groups,
-            channels,
-            &encrypted_urls,
-            &prev_group_hidden,
-            &prev_hls_fallback,
-        )?;
-        tx.execute(
-            "UPDATE sources SET last_sync_ms = ?2 WHERE id = ?1",
-            params![source_id, sync_ms],
-        )?;
-        store_source_counts_tx(&tx, source_id)?;
-        tx.commit()?;
-        Ok(())
+        self.replace_catalog_parts(source_id, Some((groups, channels, encrypted_urls.as_slice())), None, Some(sync_ms), None)
     }
 
+    /// `replace_catalog` for an M3U playlist: channels, groups and VOD items switch together.
     pub fn replace_m3u_catalog_and_vod(
         &self,
         source_id: &str,
@@ -590,34 +560,418 @@ impl Database {
         vod_items: &[ParsedM3uVodItem],
         sync_ms: i64,
         has_epg: bool,
-    ) -> AppResult<()> {
-        let (prev_group_hidden, prev_hls_fallback) = self.load_preserved_catalog_flags(source_id)?;
+    ) -> AppResult<CatalogWriteStats> {
         let encrypted_channel_urls = encrypt_channel_urls(channels)?;
-        let mut encrypted_vod_urls = Vec::with_capacity(vod_items.len());
-        for item in vod_items {
-            let stored = crate::parsers::m3u::with_header_suffix(&item.url, &item.header_suffix);
-            encrypted_vod_urls.push(vault::encrypt_db_secret(stored.as_bytes())?);
+        let encrypted_vod_urls = encrypt_m3u_vod_urls(vod_items)?;
+        self.replace_catalog_parts(
+            source_id,
+            Some((groups, channels, encrypted_channel_urls.as_slice())),
+            Some((vod_items, encrypted_vod_urls.as_slice())),
+            Some(sync_ms),
+            Some(has_epg),
+        )
+    }
+
+    /// Stages, switches and cleans up one catalogue replace (P2-22).
+    fn replace_catalog_parts(
+        &self,
+        source_id: &str,
+        live: Option<(&[GroupInsert], &[ChannelInsert], &[Option<Vec<u8>>])>,
+        vod: Option<(&[ParsedM3uVodItem], &[Vec<u8>])>,
+        last_sync_ms: Option<i64>,
+        has_epg: Option<bool>,
+    ) -> AppResult<CatalogWriteStats> {
+        let mut st = CatalogWriteStats::default();
+        let started = Instant::now();
+        let gen = self.begin_catalog_stage(source_id)?;
+        let staged = (|| -> AppResult<()> {
+            if let Some((groups, channels, enc)) = live {
+                self.stage_catalog_groups(gen, groups, &mut st)?;
+                self.stage_catalog_channels(source_id, gen, channels, enc, &mut st)?;
+            }
+            if let Some((items, enc)) = vod {
+                self.stage_m3u_vod_items(source_id, gen, items, enc, &mut st)?;
+            }
+            Ok(())
+        })();
+        let flipped = staged.and_then(|_| {
+            self.flip_catalog(source_id, live.map(|_| gen), vod.map(|_| gen), last_sync_ms, has_epg, &mut st)
+        });
+        match flipped {
+            Ok((old_catalog, old_vod)) => {
+                st.shown_after_ms = started.elapsed().as_secs_f64() * 1e3;
+                // The new catalogue is shown. A cleanup cut short (teardown) leaves the old rows
+                // hidden for the next start's purge.
+                if live.is_some() {
+                    match self.delete_catalog_gen(source_id, CatalogPart::Channels, old_catalog, &mut st) {
+                        Ok(n) => st.removed += n,
+                        Err(_) => st.cleanup_incomplete = true,
+                    }
+                }
+                if vod.is_some() {
+                    match self.delete_catalog_gen(source_id, CatalogPart::Vod, old_vod, &mut st) {
+                        Ok(n) => st.removed += n,
+                        Err(_) => st.cleanup_incomplete = true,
+                    }
+                }
+                st.total_ms = started.elapsed().as_secs_f64() * 1e3;
+                Ok(st)
+            }
+            Err(e) => {
+                // Failed, cancelled or refused before the switch: drop what was staged.
+                if live.is_some() {
+                    let _ = self.delete_catalog_gen(source_id, CatalogPart::Channels, gen, &mut st);
+                }
+                if vod.is_some() {
+                    let _ = self.delete_catalog_gen(source_id, CatalogPart::Vod, gen, &mut st);
+                }
+                Err(e)
+            }
         }
+    }
+
+    /// A new catalogue generation for `source_id`: above its shown ones, above every row present,
+    /// and above every generation begun in this process (P2-22). Holds the writer so two imports
+    /// never get the same one.
+    fn begin_catalog_stage(&self, source_id: &str) -> AppResult<i64> {
+        let conn = self.write_bulk()?;
+        let (catalog, vod): (i64, i64) = conn
+            .query_row(
+                "SELECT active_catalog_gen, active_m3u_vod_gen FROM sources WHERE id = ?1",
+                params![source_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?
+            .ok_or_else(|| crate::error::AppError::Invalid(format!("unknown source {source_id}")))?;
+        let present: i64 = conn.query_row(
+            "SELECT MAX(COALESCE((SELECT MAX(gen) FROM channel_rows WHERE source_id = ?1), 0),
+                        COALESCE((SELECT MAX(gen) FROM group_rows WHERE source_id = ?1), 0),
+                        COALESCE((SELECT MAX(gen) FROM vod_item_rows WHERE source_id = ?1), 0))",
+            params![source_id],
+            |r| r.get(0),
+        )?;
+        Ok(self.next_gen(catalog.max(vod).max(present)))
+    }
+
+    fn stage_catalog_groups(&self, gen: i64, groups: &[GroupInsert], st: &mut CatalogWriteStats) -> AppResult<()> {
+        for chunk in groups.chunks(CATALOG_WRITE_CHUNK) {
+            let mut conn = self.write_bulk()?;
+            let t = Instant::now();
+            let tx = conn.transaction()?;
+            {
+                // Hidden flags are carried over when the generation is switched (`flip_catalog`).
+                let mut stmt = tx.prepare_cached(
+                    "INSERT OR REPLACE INTO group_rows (id, gen, source_id, raw_id, name, order_index, is_hidden)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0)",
+                )?;
+                for g in chunk {
+                    stmt.execute(params![g.id, gen, g.source_id, g.raw_id, g.name, g.order_index])?;
+                }
+            }
+            tx.commit()?;
+            st.note(t);
+        }
+        Ok(())
+    }
+
+    fn stage_catalog_channels(
+        &self,
+        source_id: &str,
+        gen: i64,
+        channels: &[ChannelInsert],
+        encrypted_urls: &[Option<Vec<u8>>],
+        st: &mut CatalogWriteStats,
+    ) -> AppResult<()> {
+        let (source_type_str, display_host): (String, String) = self
+            .read_conn()
+            .query_row(
+                "SELECT source_type, display_host FROM sources WHERE id = ?1",
+                params![source_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?
+            .unwrap_or_else(|| ("xtream".to_string(), String::new()));
+        let source_type = SourceType::from_str_lossy(&source_type_str);
+        // Only the last row per id, in order: the same rows and rowid order as INSERT OR REPLACE
+        // (P2-10), so plain inserts never collide within a generation.
+        let keep = last_occurrence_mask(channels.iter().map(|c| c.id.as_str()));
+        let rows: Vec<(&ChannelInsert, &Option<Vec<u8>>)> = channels
+            .iter()
+            .zip(encrypted_urls.iter())
+            .zip(keep.iter())
+            .filter(|(_, k)| **k)
+            .map(|(p, _)| p)
+            .collect();
+        let total = rows.len() as u64;
+        let mut done = 0u64;
+        for chunk in rows.chunks(CATALOG_WRITE_CHUNK) {
+            // Progress and Cancel between transactions, off the writer (P2-12).
+            crate::jobs::checkpoint("Saving channels", done, total)?;
+            let mut conn = self.write_bulk()?;
+            let t = Instant::now();
+            let tx = conn.transaction()?;
+            // Read per transaction, so a rename or a cleanup change made while this catalogue is
+            // staged reaches the rows staged after it (`upsert_channel_edit` updates the rest).
+            let (name_cleanup, custom_names) = load_channel_name_rules(&tx)?;
+            {
+                let mut c_stmt = tx.prepare_cached(
+                    r#"
+                    INSERT INTO channel_rows (
+                        id, gen, source_id, group_id, group_title, provider_name, stream_id,
+                        stream_url_dpapi, logo_url, tvg_id, tvg_name, channel_number,
+                        user_agent, http_referrer, catchup_type, catchup_days, catchup_source,
+                        tvg_shift_minutes, hls_audio_fallback
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, 0)
+                    "#,
+                )?;
+                let mut fts_stmt = tx.prepare_cached(
+                    "INSERT INTO channels_fts (rowid, channel_id, source_id, display_name, provider_name, group_title)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                )?;
+                for (ch, enc) in chunk {
+                    c_stmt.execute(params![
+                        ch.id,
+                        gen,
+                        ch.source_id,
+                        ch.group_id,
+                        ch.group_title,
+                        ch.provider_name,
+                        ch.stream_id,
+                        enc.as_deref(),
+                        ch.logo_url,
+                        ch.tvg_id,
+                        ch.tvg_name,
+                        ch.channel_number,
+                        ch.user_agent,
+                        ch.http_referrer,
+                        ch.catchup_type,
+                        ch.catchup_days,
+                        ch.catchup_source,
+                        ch.tvg_shift_minutes,
+                    ])?;
+                    let rowid = tx.last_insert_rowid();
+                    let display_name = channel_display_name(
+                        &source_type,
+                        &display_host,
+                        &ch.stream_id,
+                        &ch.tvg_id,
+                        &ch.provider_name,
+                        &name_cleanup,
+                        &custom_names,
+                    );
+                    fts_stmt.execute(params![
+                        rowid,
+                        ch.id,
+                        ch.source_id,
+                        display_name,
+                        ch.provider_name,
+                        ch.group_title,
+                    ])?;
+                }
+            }
+            tx.commit()?;
+            st.note(t);
+            done += chunk.len() as u64;
+        }
+        crate::jobs::checkpoint("Saving channels", total, total)?;
+        Ok(())
+    }
+
+    fn stage_m3u_vod_items(
+        &self,
+        source_id: &str,
+        gen: i64,
+        items: &[ParsedM3uVodItem],
+        encrypted_urls: &[Vec<u8>],
+        st: &mut CatalogWriteStats,
+    ) -> AppResult<()> {
+        let ids: Vec<String> = items.iter().map(|it| make_m3u_vod_id(source_id, &it.stream_id, &it.url)).collect();
+        let keep = last_occurrence_mask(ids.iter().map(|s| s.as_str()));
+        let rows: Vec<((&ParsedM3uVodItem, &Vec<u8>), &String)> = items
+            .iter()
+            .zip(encrypted_urls.iter())
+            .zip(ids.iter())
+            .zip(keep.iter())
+            .filter(|(_, k)| **k)
+            .map(|(p, _)| p)
+            .collect();
+        let total = rows.len() as u64;
+        let mut done = 0u64;
+        let mut seen_series: HashSet<String> = HashSet::new();
+        for chunk in rows.chunks(CATALOG_WRITE_CHUNK) {
+            crate::jobs::checkpoint("Saving VOD", done, total)?;
+            let mut conn = self.write_bulk()?;
+            let t = Instant::now();
+            let tx = conn.transaction()?;
+            insert_m3u_vod_rows_tx(&tx, source_id, gen, chunk, &mut seen_series)?;
+            tx.commit()?;
+            st.note(t);
+            done += chunk.len() as u64;
+        }
+        crate::jobs::checkpoint("Saving VOD", total, total)?;
+        Ok(())
+    }
+
+    /// Shows the staged generations in one short transaction (P2-22): the user's hidden groups and
+    /// HLS audio fallbacks carry over from the shown generation (changes made while staging
+    /// included), with the counts and the sync stamp. Returns the shown (channels, VOD)
+    /// generations it replaced.
+    fn flip_catalog(
+        &self,
+        source_id: &str,
+        channels_gen: Option<i64>,
+        vod_gen: Option<i64>,
+        last_sync_ms: Option<i64>,
+        has_epg: Option<bool>,
+        st: &mut CatalogWriteStats,
+    ) -> AppResult<(i64, i64)> {
+        // Counted off the writer: staged rows no longer change, and the shown VOD generation
+        // only changes by a flip, which this one checks for below.
+        let (n_channels, vod_counts) = {
+            let conn = self.read_conn();
+            let count = |table: &str, gen: i64| -> AppResult<i64> {
+                Ok(conn.query_row(
+                    &format!("SELECT COUNT(*) FROM {table} WHERE source_id = ?1 AND gen = ?2"),
+                    params![source_id, gen],
+                    |r| r.get(0),
+                )?)
+            };
+            let n_channels = match channels_gen {
+                Some(g) => Some(count("channel_rows", g)?),
+                None => None,
+            };
+            let vod_counts = match vod_gen {
+                Some(g) => {
+                    let shown: i64 = conn
+                        .query_row("SELECT active_m3u_vod_gen FROM sources WHERE id = ?1", params![source_id], |r| r.get(0))
+                        .optional()?
+                        .unwrap_or(0);
+                    Some((shown, count("vod_item_rows", shown)?, count("vod_item_rows", g)?))
+                }
+                None => None,
+            };
+            (n_channels, vod_counts)
+        };
 
         let mut conn = self.write_bulk()?;
+        let t = Instant::now();
         let tx = conn.transaction()?;
-        insert_groups_and_channels_tx(
-            &tx,
-            source_id,
-            groups,
-            channels,
-            &encrypted_channel_urls,
-            &prev_group_hidden,
-            &prev_hls_fallback,
-        )?;
-        insert_m3u_vod_items_tx(&tx, source_id, vod_items, &encrypted_vod_urls)?;
-        tx.execute(
-            "UPDATE sources SET last_sync_ms = ?2, has_epg_url = ?3 WHERE id = ?1",
-            params![source_id, sync_ms, has_epg as i32],
-        )?;
-        store_source_counts_tx(&tx, source_id)?;
+        let (shown_catalog, shown_vod): (i64, i64) = tx
+            .query_row(
+                "SELECT active_catalog_gen, active_m3u_vod_gen FROM sources WHERE id = ?1",
+                params![source_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?
+            .ok_or_else(|| crate::error::AppError::Invalid(format!("unknown source {source_id}")))?;
+        if let (Some(g), Some(n)) = (channels_gen, n_channels) {
+            tx.execute(
+                "UPDATE group_rows SET is_hidden = 1
+                 WHERE source_id = ?1 AND gen = ?2
+                   AND id IN (SELECT id FROM group_rows WHERE source_id = ?1 AND gen = ?3 AND is_hidden != 0)",
+                params![source_id, g, shown_catalog],
+            )?;
+            tx.execute(
+                "UPDATE channel_rows SET hls_audio_fallback = 1
+                 WHERE gen = ?2
+                   AND id IN (SELECT id FROM channel_rows WHERE source_id = ?1 AND gen = ?3 AND hls_audio_fallback != 0)",
+                params![source_id, g, shown_catalog],
+            )?;
+            tx.execute(
+                "UPDATE sources SET active_catalog_gen = ?2, ch_count = ?3 WHERE id = ?1",
+                params![source_id, g, n],
+            )?;
+        }
+        if let (Some(g), Some((counted_shown, old_n, new_n))) = (vod_gen, vod_counts) {
+            tx.execute("UPDATE sources SET active_m3u_vod_gen = ?2 WHERE id = ?1", params![source_id, g])?;
+            if counted_shown == shown_vod {
+                tx.execute(
+                    "UPDATE sources SET vod_count = MAX(0, vod_count - ?2 + ?3) WHERE id = ?1",
+                    params![source_id, old_n, new_n],
+                )?;
+            } else {
+                // Another replace switched in between: count from scratch.
+                store_source_counts_tx(&tx, source_id)?;
+            }
+        }
+        if let Some(ms) = last_sync_ms {
+            tx.execute("UPDATE sources SET last_sync_ms = ?2 WHERE id = ?1", params![source_id, ms])?;
+        }
+        if let Some(h) = has_epg {
+            tx.execute("UPDATE sources SET has_epg_url = ?2 WHERE id = ?1", params![source_id, h as i32])?;
+        }
         tx.commit()?;
-        Ok(())
+        st.note(t);
+        Ok((shown_catalog, shown_vod))
+    }
+
+    /// Deletes generation `gen` of one part of a source's catalogue with its search rows, in
+    /// short transactions (P2-22). Never the shown generation. Returns the rows deleted.
+    pub fn delete_catalog_gen(
+        &self,
+        source_id: &str,
+        part: CatalogPart,
+        gen: i64,
+        st: &mut CatalogWriteStats,
+    ) -> AppResult<usize> {
+        let active_col = match part {
+            CatalogPart::Channels => "active_catalog_gen",
+            CatalogPart::Vod => "active_m3u_vod_gen",
+        };
+        let tables: &[(&str, Option<&str>)] = match part {
+            CatalogPart::Channels => &[("channel_rows", Some("channels_fts")), ("group_rows", None)],
+            CatalogPart::Vod => &[("vod_item_rows", Some("vod_fts"))],
+        };
+        let mut total = 0;
+        for (table, fts) in tables {
+            loop {
+                let mut conn = self.write_bulk()?;
+                let t = Instant::now();
+                let tx = conn.transaction()?;
+                let shown: Option<i64> = tx
+                    .query_row(&format!("SELECT {active_col} FROM sources WHERE id = ?1"), params![source_id], |r| r.get(0))
+                    .optional()?;
+                if shown == Some(gen) {
+                    return Ok(total);
+                }
+                let rowids: Vec<i64> = tx
+                    .prepare_cached(&format!("SELECT rowid FROM {table} WHERE source_id = ?1 AND gen = ?2 LIMIT ?3"))?
+                    .query_map(params![source_id, gen, CATALOG_DELETE_CHUNK as i64], |r| r.get(0))?
+                    .collect::<Result<_, _>>()?;
+                if rowids.is_empty() {
+                    break;
+                }
+                {
+                    let mut del = tx.prepare_cached(&format!("DELETE FROM {table} WHERE rowid = ?1"))?;
+                    let mut del_fts = match fts {
+                        Some(f) => Some(tx.prepare_cached(&format!("DELETE FROM {f} WHERE rowid = ?1"))?),
+                        None => None,
+                    };
+                    for id in &rowids {
+                        if let Some(d) = del_fts.as_mut() {
+                            d.execute(params![id])?;
+                        }
+                        del.execute(params![id])?;
+                    }
+                }
+                tx.commit()?;
+                st.note(t);
+                total += rowids.len();
+            }
+        }
+        Ok(total)
+    }
+
+    /// Deletes the catalogue generations a crash or a teardown left behind (listed when the
+    /// database opened). Returns the rows deleted.
+    pub fn purge_orphan_catalog_gens(&self) -> AppResult<usize> {
+        let orphans = std::mem::take(&mut *self.orphan_catalog_gens.lock());
+        let mut st = CatalogWriteStats::default();
+        let mut total = 0;
+        for (source_id, part, gen) in orphans {
+            total += self.delete_catalog_gen(&source_id, part, gen, &mut st)?;
+        }
+        Ok(total)
     }
 
     pub fn list_groups(&self, source_id: Option<&str>) -> AppResult<Vec<ChannelGroup>> {
@@ -640,21 +994,18 @@ impl Database {
         let sql = if source_id.is_some() {
             r#"
             SELECT g.id, g.source_id, g.raw_id, g.name, g.order_index, g.is_hidden,
-                   COALESCE(cc.cnt, 0) AS cnt
-            FROM groups g
-            LEFT JOIN (SELECT group_id, COUNT(*) AS cnt FROM channels GROUP BY group_id) cc
-                ON cc.group_id = g.id
-            WHERE g.source_id = ?1
+                   (SELECT COUNT(*) FROM channel_rows c WHERE c.group_id = g.id AND c.gen = g.gen) AS cnt
+            FROM sources s
+            JOIN group_rows g ON g.source_id = s.id AND g.gen = s.active_catalog_gen
+            WHERE s.id = ?1
             ORDER BY g.order_index ASC, g.name ASC
             "#
         } else {
             r#"
             SELECT g.id, g.source_id, g.raw_id, g.name, g.order_index, g.is_hidden,
-                   COALESCE(cc.cnt, 0) AS cnt
-            FROM groups g
-            JOIN sources s ON s.id = g.source_id
-            LEFT JOIN (SELECT group_id, COUNT(*) AS cnt FROM channels GROUP BY group_id) cc
-                ON cc.group_id = g.id
+                   (SELECT COUNT(*) FROM channel_rows c WHERE c.group_id = g.id AND c.gen = g.gen) AS cnt
+            FROM sources s
+            JOIN group_rows g ON g.source_id = s.id AND g.gen = s.active_catalog_gen
             WHERE s.is_active = 1
             ORDER BY s.is_primary DESC, s.slot ASC, g.order_index ASC
             "#
@@ -697,7 +1048,8 @@ impl Database {
     pub fn set_group_hidden(&self, group_id: &str, hidden: bool) -> AppResult<()> {
         let conn = self.write_interactive();
         conn.execute(
-            "UPDATE groups SET is_hidden = ?2 WHERE id = ?1",
+            // Every generation: one being staged keeps the change too (P2-22).
+            "UPDATE group_rows SET is_hidden = ?2 WHERE id = ?1",
             params![group_id, hidden as i32],
         )?;
         Ok(())
@@ -707,7 +1059,7 @@ impl Database {
         let mut conn = self.write_interactive();
         let tx = conn.transaction()?;
         {
-            let mut stmt = tx.prepare_cached("UPDATE groups SET is_hidden = ?2 WHERE id = ?1")?;
+            let mut stmt = tx.prepare_cached("UPDATE group_rows SET is_hidden = ?2 WHERE id = ?1")?;
             for (id, hidden) in updates {
                 stmt.execute(params![id, *hidden as i32])?;
             }
@@ -737,9 +1089,9 @@ impl Database {
                    c.logo_url, c.tvg_id, c.tvg_name, c.channel_number, c.catchup_type,
                    c.catchup_days, c.catchup_source, c.tvg_shift_minutes, c.hls_audio_fallback,
                    s.source_type, s.display_host, g.is_hidden
-            FROM channels c
-            JOIN sources s ON s.id = c.source_id
-            LEFT JOIN groups g ON g.id = c.group_id
+            FROM sources s
+            JOIN channel_rows c ON c.source_id = s.id AND c.gen = s.active_catalog_gen
+            LEFT JOIN group_rows g ON g.id = c.group_id AND g.gen = c.gen
             WHERE s.is_active = 1
             ORDER BY s.is_primary DESC, s.slot ASC, c.rowid ASC
             "#
@@ -749,9 +1101,9 @@ impl Database {
                    c.logo_url, c.tvg_id, c.tvg_name, c.channel_number, c.catchup_type,
                    c.catchup_days, c.catchup_source, c.tvg_shift_minutes, c.hls_audio_fallback,
                    s.source_type, s.display_host, g.is_hidden
-            FROM channels c
-            JOIN sources s ON s.id = c.source_id
-            LEFT JOIN groups g ON g.id = c.group_id
+            FROM sources s
+            JOIN channel_rows c ON c.source_id = s.id AND c.gen = s.active_catalog_gen
+            LEFT JOIN group_rows g ON g.id = c.group_id AND g.gen = c.gen
             ORDER BY s.is_primary DESC, s.slot ASC, c.rowid ASC
             "#
         };
@@ -1090,33 +1442,14 @@ impl Database {
         &self,
         source_id: &str,
         items: &[ParsedM3uVodItem],
-    ) -> AppResult<()> {
-        let mut encrypted_urls = Vec::with_capacity(items.len());
-        for item in items {
-            // With its header suffix (P1-32): the play path re-reads it with parse_pipe_headers.
-            let stored = crate::parsers::m3u::with_header_suffix(&item.url, &item.header_suffix);
-            encrypted_urls.push(vault::encrypt_db_secret(stored.as_bytes())?);
-        }
-
-        let mut conn = self.write_bulk()?;
-        let tx = conn.transaction()?;
-        insert_m3u_vod_items_tx(&tx, source_id, items, &encrypted_urls)?;
-        store_source_counts_tx(&tx, source_id)?;
-        tx.commit()?;
-        Ok(())
+    ) -> AppResult<CatalogWriteStats> {
+        let encrypted_urls = encrypt_m3u_vod_urls(items)?;
+        self.replace_catalog_parts(source_id, None, Some((items, encrypted_urls.as_slice())), None, None)
     }
 
     pub fn clear_m3u_vod_items(&self, source_id: &str) -> AppResult<()> {
-        let mut conn = self.write_bulk()?;
-        let tx = conn.transaction()?;
-        tx.execute(
-            "DELETE FROM vod_fts WHERE source_id = ?1 AND origin = 'm3u'",
-            params![source_id],
-        )?;
-        tx.execute("DELETE FROM vod_items WHERE source_id = ?1", params![source_id])?;
-        store_source_counts_tx(&tx, source_id)?;
-        tx.commit()?;
-        Ok(())
+        let empty: (&[ParsedM3uVodItem], &[Vec<u8>]) = (&[], &[]);
+        self.replace_catalog_parts(source_id, None, Some(empty), None, None).map(|_| ())
     }
 
     pub fn list_m3u_vod_categories(
@@ -1454,7 +1787,10 @@ impl Database {
     pub fn unhide_all_channels_and_groups(&self) -> AppResult<usize> {
         let mut conn = self.write_interactive();
         let tx = conn.transaction()?;
-        let g = tx.execute("UPDATE groups SET is_hidden = 0 WHERE is_hidden != 0", [])?;
+        // Counted on the shown generation; cleared on all of them (P2-22).
+        let g: i64 = tx.query_row("SELECT COUNT(*) FROM groups WHERE is_hidden != 0", [], |r| r.get(0))?;
+        let g = g.max(0) as usize;
+        tx.execute("UPDATE group_rows SET is_hidden = 0 WHERE is_hidden != 0", [])?;
         let c = tx.execute(
             "UPDATE channel_edits SET is_hidden = 0 WHERE is_hidden != 0",
             [],
@@ -1524,7 +1860,7 @@ impl Database {
     pub fn set_channel_hls_fallback(&self, channel_id: &str, enabled: bool) -> AppResult<()> {
         let conn = self.write_interactive();
         conn.execute(
-            "UPDATE channels SET hls_audio_fallback = ?2 WHERE id = ?1",
+            "UPDATE channel_rows SET hls_audio_fallback = ?2 WHERE id = ?1",
             params![channel_id, enabled as i32],
         )?;
         Ok(())
@@ -1584,7 +1920,8 @@ impl Database {
             ],
         )?;
 
-        // Keep channels_fts in sync with any updated display_name for matching channels.
+        // Keep channels_fts in sync with any updated display_name for matching channels, in every
+        // generation (a catalogue being staged keeps the new name too, P2-22).
         let name_cleanup: NameCleanupConfig = conn
             .query_row(
                 "SELECT value_json FROM app_settings WHERE key = 'name_cleanup'",
@@ -1595,16 +1932,17 @@ impl Database {
             .and_then(|j| serde_json::from_str(&j).ok())
             .unwrap_or_default();
 
-        let mut matching: Vec<(String, String, String, String)> = Vec::new();
+        let mut matching: Vec<(i64, String, String, String, String, String)> = Vec::new();
         {
             let mut stmt = conn.prepare_cached(
-                "SELECT c.id, c.source_id, c.group_title, c.provider_name, c.stream_id, c.tvg_id, s.source_type, s.display_host
-                 FROM channels c
+                "SELECT c.rowid, c.id, c.source_id, c.group_title, c.provider_name, c.stream_id, c.tvg_id,
+                        s.source_type, s.display_host
+                 FROM channel_rows c
                  JOIN sources s ON s.id = c.source_id",
             )?;
             let rows = stmt.query_map([], |r| {
                 Ok((
-                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(0)?,
                     r.get::<_, String>(1)?,
                     r.get::<_, String>(2)?,
                     r.get::<_, String>(3)?,
@@ -1612,10 +1950,11 @@ impl Database {
                     r.get::<_, String>(5)?,
                     r.get::<_, String>(6)?,
                     r.get::<_, String>(7)?,
+                    r.get::<_, String>(8)?,
                 ))
             })?;
             for row in rows {
-                let (id, source_id, group_title, provider_name, stream_id, tvg_id, st_str, host) = row?;
+                let (rowid, id, source_id, group_title, provider_name, stream_id, tvg_id, st_str, host) = row?;
                 let ch_ref = make_channel_ref(
                     &SourceType::from_str_lossy(&st_str),
                     &host,
@@ -1632,25 +1971,17 @@ impl Database {
                             &name_cleanup.prefixes,
                         ),
                     };
-                    matching.push((id, source_id, display_name, group_title));
-                    // Also keep provider_name? Re-fetch or store:
+                    matching.push((rowid, id, source_id, display_name, provider_name, group_title));
                 }
             }
         }
-        // Re-sync matched rows in channels_fts
-        for (id, source_id, display_name, group_title) in matching {
-            let provider_name: String = conn
-                .query_row(
-                    "SELECT provider_name FROM channels WHERE id = ?1",
-                    params![id],
-                    |r| r.get(0),
-                )
-                .unwrap_or_default();
-            conn.execute("DELETE FROM channels_fts WHERE channel_id = ?1", params![id])?;
+        // Each search row shares its channel row's rowid (P2-22).
+        for (rowid, id, source_id, display_name, provider_name, group_title) in matching {
+            conn.execute("DELETE FROM channels_fts WHERE rowid = ?1", params![rowid])?;
             conn.execute(
-                "INSERT INTO channels_fts (channel_id, source_id, display_name, provider_name, group_title)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![id, source_id, display_name, provider_name, group_title],
+                "INSERT INTO channels_fts (rowid, channel_id, source_id, display_name, provider_name, group_title)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![rowid, id, source_id, display_name, provider_name, group_title],
             )?;
         }
 
@@ -3166,7 +3497,7 @@ impl Database {
                         c.catchup_days, c.catchup_source, c.tvg_shift_minutes, c.hls_audio_fallback,
                         s.source_type, s.display_host, g.is_hidden
                  FROM channels_fts f
-                 JOIN channels c ON c.id = f.channel_id
+                 JOIN channels c ON c.rowid = f.rowid
                  JOIN sources s ON s.id = c.source_id
                  LEFT JOIN groups g ON g.id = c.group_id
                  WHERE channels_fts MATCH ?1 AND s.is_active = 1 AND COALESCE(g.is_hidden, 0) = 0
@@ -3184,9 +3515,9 @@ impl Database {
                         c.logo_url, c.tvg_id, c.tvg_name, c.channel_number, c.catchup_type,
                         c.catchup_days, c.catchup_source, c.tvg_shift_minutes, c.hls_audio_fallback,
                         s.source_type, s.display_host, g.is_hidden
-                 FROM channels c
-                 JOIN sources s ON s.id = c.source_id
-                 LEFT JOIN groups g ON g.id = c.group_id
+                 FROM sources s
+                 JOIN channel_rows c ON c.source_id = s.id AND c.gen = s.active_catalog_gen
+                 LEFT JOIN group_rows g ON g.id = c.group_id AND g.gen = c.gen
                  WHERE s.is_active = 1 AND COALESCE(g.is_hidden, 0) = 0
                    AND (c.provider_name LIKE ?1 OR c.tvg_name LIKE ?1 OR c.group_title LIKE ?1)
                  LIMIT 1000",
@@ -3213,11 +3544,9 @@ impl Database {
         {
             let mut stmt = conn.prepare_cached(
                 "SELECT g.id, g.source_id, g.raw_id, g.name, g.order_index, g.is_hidden,
-                        COALESCE(cc.cnt, 0)
-                 FROM groups g
-                 JOIN sources s ON s.id = g.source_id
-                 LEFT JOIN (SELECT group_id, COUNT(*) AS cnt FROM channels GROUP BY group_id) cc
-                     ON cc.group_id = g.id
+                        (SELECT COUNT(*) FROM channel_rows c WHERE c.group_id = g.id AND c.gen = g.gen)
+                 FROM sources s
+                 JOIN group_rows g ON g.source_id = s.id AND g.gen = s.active_catalog_gen
                  WHERE s.is_active = 1 AND g.is_hidden = 0",
             )?;
             let rows = stmt.query_map([], |r| {
@@ -3403,6 +3732,7 @@ impl Database {
                 let mut stmt = conn.prepare_cached(
                     "SELECT f.source_id, f.item_id, f.category_id, f.origin, f.title, f.category_name
                      FROM vod_fts f
+                     JOIN vod_items v ON v.rowid = f.rowid
                      JOIN sources s ON s.id = f.source_id
                      WHERE vod_fts MATCH ?1 AND f.kind = ?2 AND f.origin = 'm3u' AND s.is_active = 1
                      LIMIT 1000",
@@ -3451,15 +3781,15 @@ impl Database {
 
                 let msql = if is_series {
                     "SELECT v.source_id, v.series_name, MAX(v.category_id), v.series_name, MAX(v.category_name)
-                     FROM vod_items v
-                     JOIN sources s ON s.id = v.source_id
+                     FROM sources s
+                     JOIN vod_item_rows v ON v.source_id = s.id AND v.gen = s.active_m3u_vod_gen
                      WHERE s.is_active = 1 AND v.kind = 'series' AND v.series_name LIKE ?1
                      GROUP BY v.source_id, v.series_name
                      LIMIT 400"
                 } else {
                     "SELECT v.source_id, v.id, v.category_id, v.title, v.category_name
-                     FROM vod_items v
-                     JOIN sources s ON s.id = v.source_id
+                     FROM sources s
+                     JOIN vod_item_rows v ON v.source_id = s.id AND v.gen = s.active_m3u_vod_gen
                      WHERE s.is_active = 1 AND v.kind = 'movie' AND v.title LIKE ?1
                      LIMIT 400"
                 };
@@ -3509,9 +3839,9 @@ impl Database {
                 "SELECT c.id, c.source_id, c.provider_name, c.stream_id, c.logo_url, c.tvg_id, c.tvg_name,
                         c.catchup_days, c.tvg_shift_minutes, s.source_type, s.display_host,
                         s.epg_offset_minutes, COALESCE(g.is_hidden, 0)
-                 FROM channels c
-                 JOIN sources s ON s.id = c.source_id
-                 LEFT JOIN groups g ON g.id = c.group_id
+                 FROM sources s
+                 JOIN channel_rows c ON c.source_id = s.id AND c.gen = s.active_catalog_gen
+                 LEFT JOIN group_rows g ON g.id = c.group_id AND g.gen = c.gen
                  WHERE s.is_active = 1",
             )?;
             let crows = cstmt.query_map([], |r| {
@@ -4091,38 +4421,6 @@ fn migrate_conn(conn: &mut Connection) -> AppResult<()> {
             active_series_gen INTEGER NOT NULL DEFAULT 0
         );
 
-        CREATE TABLE IF NOT EXISTS groups (
-            id TEXT PRIMARY KEY,
-            source_id TEXT NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
-            raw_id TEXT NOT NULL,
-            name TEXT NOT NULL,
-            order_index INTEGER NOT NULL DEFAULT 0,
-            is_hidden INTEGER NOT NULL DEFAULT 0
-        );
-
-        CREATE TABLE IF NOT EXISTS channels (
-            id TEXT PRIMARY KEY,
-            source_id TEXT NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
-            group_id TEXT NOT NULL,
-            group_title TEXT NOT NULL,
-            provider_name TEXT NOT NULL,
-            stream_id TEXT NOT NULL,
-            stream_url_dpapi BLOB,
-            logo_url TEXT NOT NULL DEFAULT '',
-            tvg_id TEXT NOT NULL DEFAULT '',
-            tvg_name TEXT NOT NULL DEFAULT '',
-            channel_number INTEGER NOT NULL DEFAULT 0,
-            user_agent TEXT NOT NULL DEFAULT '',
-            http_referrer TEXT NOT NULL DEFAULT '',
-            catchup_type TEXT NOT NULL DEFAULT '',
-            catchup_days INTEGER NOT NULL DEFAULT 0,
-            catchup_source TEXT NOT NULL DEFAULT '',
-            tvg_shift_minutes INTEGER NOT NULL DEFAULT 0,
-            hls_audio_fallback INTEGER NOT NULL DEFAULT 0
-        );
-
-        CREATE INDEX IF NOT EXISTS idx_channels_source ON channels(source_id);
-        CREATE INDEX IF NOT EXISTS idx_channels_group ON channels(group_id);
 
         CREATE TABLE IF NOT EXISTS channel_edits (
             channel_ref TEXT PRIMARY KEY,
@@ -4154,34 +4452,11 @@ fn migrate_conn(conn: &mut Connection) -> AppResult<()> {
         CREATE INDEX IF NOT EXISTS idx_epg_lower_stop
             ON epg_programs(LOWER(channel_tvg_id), stop_utc_ms, start_utc_ms);
 
-        CREATE TABLE IF NOT EXISTS vod_items (
-            id TEXT PRIMARY KEY,
-            source_id TEXT NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
-            kind TEXT NOT NULL,
-            category_id TEXT NOT NULL,
-            category_name TEXT NOT NULL,
-            title TEXT NOT NULL,
-            series_name TEXT NOT NULL DEFAULT '',
-            season_num INTEGER NOT NULL DEFAULT 0,
-            episode_num INTEGER NOT NULL DEFAULT 0,
-            poster_url TEXT NOT NULL DEFAULT '',
-            year TEXT NOT NULL DEFAULT '',
-            quality TEXT NOT NULL DEFAULT '',
-            codec TEXT NOT NULL DEFAULT '',
-            language TEXT NOT NULL DEFAULT '',
-            ext TEXT NOT NULL DEFAULT 'mp4',
-            stream_url_enc BLOB NOT NULL,
-            user_agent TEXT NOT NULL DEFAULT '',
-            http_referrer TEXT NOT NULL DEFAULT ''
-        );
-
         CREATE TABLE IF NOT EXISTS vod_locks (
             item_key TEXT PRIMARY KEY,
             locked_at_ms INTEGER NOT NULL DEFAULT 0
         );
 
-        CREATE INDEX IF NOT EXISTS idx_vod_items_cat ON vod_items(source_id, kind, category_id);
-        CREATE INDEX IF NOT EXISTS idx_vod_items_series ON vod_items(source_id, series_name);
 
         CREATE TABLE IF NOT EXISTS xtream_vod_categories (
             source_id TEXT NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
@@ -4320,6 +4595,10 @@ fn migrate_conn(conn: &mut Connection) -> AppResult<()> {
         "#,
     )?;
 
+    // The catalogue tables as migrations 1-9 knew them; migration 10 turns them into views over
+    // generation row tables, after which these are no-ops.
+    conn.execute_batch(LEGACY_CATALOG_TABLES_DDL)?;
+
     let user_version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     if user_version < 1 {
         conn.execute_batch(
@@ -4354,7 +4633,7 @@ fn migrate_conn(conn: &mut Connection) -> AppResult<()> {
              SELECT item_key, source_id, position_sec, duration_sec, updated_at_ms FROM vod_resume;
              DELETE FROM vod_cache_meta WHERE EXISTS (SELECT 1 FROM xtream_vod_titles WHERE category_id = '' LIMIT 1);",
         )?;
-        rebuild_all_fts_tx(conn)?;
+        // The search tables were rebuilt here; migrations 8, 9 and 10 rebuild every one of them.
         conn.execute_batch("PRAGMA user_version = 2;")?;
     }
     if user_version < 3 {
@@ -4587,10 +4866,118 @@ fn migrate_conn(conn: &mut Connection) -> AppResult<()> {
         )?;
         tx.commit()?;
     }
+    if user_version < 10 {
+        // P2-22: channels, groups and M3U VOD items by generation, as P2-08/P2-09. The rows move to
+        // `channel_rows`, `group_rows` and `vod_item_rows` with `gen` in their key; views with the
+        // old names show each source's active generation (with the row's rowid), so reads keep
+        // their SQL. Channel and M3U VOD search rows share their row's rowid.
+        let has_col = |table: &str, col: &str| -> AppResult<bool> {
+            Ok(conn
+                .prepare(&format!("PRAGMA table_info({table})"))?
+                .query_map([], |r| r.get::<_, String>(1))?
+                .filter_map(Result::ok)
+                .any(|c| c == col))
+        };
+        let convert = conn
+            .query_row("SELECT type FROM sqlite_master WHERE name = 'channels'", [], |r| r.get::<_, String>(0))
+            .optional()?
+            .as_deref()
+            == Some("table");
+        let add_catalog = !has_col("sources", "active_catalog_gen")?;
+        let add_vod = !has_col("sources", "active_m3u_vod_gen")?;
+        let tx = conn.transaction()?;
+        if add_catalog {
+            tx.execute_batch("ALTER TABLE sources ADD COLUMN active_catalog_gen INTEGER NOT NULL DEFAULT 0;")?;
+        }
+        if add_vod {
+            tx.execute_batch("ALTER TABLE sources ADD COLUMN active_m3u_vod_gen INTEGER NOT NULL DEFAULT 0;")?;
+        }
+        if convert {
+            tx.execute_batch(CATALOG_ROW_TABLES_DDL)?;
+            tx.execute_batch(
+                "INSERT INTO group_rows (rowid, id, gen, source_id, raw_id, name, order_index, is_hidden)
+                 SELECT rowid, id, 0, source_id, raw_id, name, order_index, is_hidden FROM groups;
+                 INSERT INTO channel_rows (
+                    rowid, id, gen, source_id, group_id, group_title, provider_name, stream_id,
+                    stream_url_dpapi, logo_url, tvg_id, tvg_name, channel_number, user_agent,
+                    http_referrer, catchup_type, catchup_days, catchup_source, tvg_shift_minutes,
+                    hls_audio_fallback)
+                 SELECT rowid, id, 0, source_id, group_id, group_title, provider_name, stream_id,
+                    stream_url_dpapi, logo_url, tvg_id, tvg_name, channel_number, user_agent,
+                    http_referrer, catchup_type, catchup_days, catchup_source, tvg_shift_minutes,
+                    hls_audio_fallback
+                 FROM channels;
+                 INSERT INTO vod_item_rows (
+                    rowid, id, gen, source_id, kind, category_id, category_name, title, series_name,
+                    season_num, episode_num, poster_url, year, quality, codec, language, ext,
+                    stream_url_enc, user_agent, http_referrer)
+                 SELECT rowid, id, 0, source_id, kind, category_id, category_name, title, series_name,
+                    season_num, episode_num, poster_url, year, quality, codec, language, ext,
+                    stream_url_enc, user_agent, http_referrer
+                 FROM vod_items;
+                 DROP TABLE groups;
+                 DROP TABLE channels;
+                 DROP TABLE vod_items;
+                 UPDATE sources SET active_catalog_gen = 0, active_m3u_vod_gen = 0;",
+            )?;
+        }
+        tx.execute_batch(CATALOG_VIEWS_DDL)?;
+        rebuild_channels_fts_tx(&tx)?;
+        tx.execute_batch(
+            "DELETE FROM vod_fts;
+             INSERT INTO vod_fts (rowid, item_id, source_id, kind, category_id, origin, title, category_name)
+             SELECT rowid, id, source_id, 'movie', category_id, 'm3u', title, category_name
+             FROM vod_item_rows WHERE kind = 'movie';
+             INSERT INTO vod_fts (rowid, item_id, source_id, kind, category_id, origin, title, category_name)
+             SELECT MIN(rowid), series_name, source_id, 'series', category_id, 'm3u', series_name, category_name
+             FROM vod_item_rows WHERE kind = 'series' AND series_name != ''
+             GROUP BY source_id, gen, series_name;
+             PRAGMA user_version = 10;",
+        )?;
+        tx.commit()?;
+    }
     // Needs the vault key, so it is not part of a versioned step: a key that cannot be read
     // leaves the plain text in place until the next start instead of failing the open.
     let _ = encrypt_plaintext_recording_urls(conn);
     Ok(())
+}
+
+/// Catalogue generations other than each source's shown ones (P2-22), as P2-09's.
+fn find_orphan_catalog_gens(conn: &Connection) -> AppResult<Vec<(String, CatalogPart, i64)>> {
+    let sources: Vec<(String, i64, i64)> = conn
+        .prepare("SELECT id, active_catalog_gen, active_m3u_vod_gen FROM sources")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect::<Result<_, _>>()?;
+    let mut out: Vec<(String, CatalogPart, i64)> = Vec::new();
+    for (sid, catalog_gen, vod_gen) in sources {
+        for (part, table, active) in [
+            (CatalogPart::Channels, "channel_rows", catalog_gen),
+            (CatalogPart::Channels, "group_rows", catalog_gen),
+            (CatalogPart::Vod, "vod_item_rows", vod_gen),
+        ] {
+            let mut above = conn.prepare_cached(&format!(
+                "SELECT gen FROM {table} WHERE source_id = ?1 AND gen > ?2 ORDER BY gen LIMIT 1"
+            ))?;
+            let mut g = active;
+            while let Some(next) = above.query_row(params![sid, g], |r| r.get::<_, i64>(0)).optional()? {
+                if !out.contains(&(sid.clone(), part, next)) {
+                    out.push((sid.clone(), part, next));
+                }
+                g = next;
+            }
+            let mut below = conn.prepare_cached(&format!(
+                "SELECT gen FROM {table} WHERE source_id = ?1 AND gen < ?2 ORDER BY gen DESC LIMIT 1"
+            ))?;
+            let mut g = active;
+            while let Some(next) = below.query_row(params![sid, g], |r| r.get::<_, i64>(0)).optional()? {
+                if !out.contains(&(sid.clone(), part, next)) {
+                    out.push((sid.clone(), part, next));
+                }
+                g = next;
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// Guide generations other than each source's active one: left by a crash or a teardown in
@@ -5070,9 +5457,9 @@ fn sort_vod_titles(items: &mut [(i32, VodTitle)], sort_by: &str) {
     }
 }
 
-fn rebuild_channels_fts_tx(tx: &rusqlite::Transaction<'_>) -> AppResult<()> {
-    tx.execute("DELETE FROM channels_fts", [])?;
-    let name_cleanup: NameCleanupConfig = tx
+/// The name-cleanup settings and the custom channel names, for search display names.
+fn load_channel_name_rules(conn: &Connection) -> AppResult<(NameCleanupConfig, HashMap<String, String>)> {
+    let name_cleanup: NameCleanupConfig = conn
         .query_row(
             "SELECT value_json FROM app_settings WHERE key = 'name_cleanup'",
             [],
@@ -5081,31 +5468,50 @@ fn rebuild_channels_fts_tx(tx: &rusqlite::Transaction<'_>) -> AppResult<()> {
         .optional()?
         .and_then(|j| serde_json::from_str(&j).ok())
         .unwrap_or_default();
-
     let mut custom_names: HashMap<String, String> = HashMap::new();
-    {
-        let mut estmt = tx.prepare_cached(
-            "SELECT channel_ref, custom_name FROM channel_edits WHERE custom_name IS NOT NULL",
-        )?;
-        let erows = estmt.query_map([], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-        })?;
-        for r in erows {
-            let (cref, cname) = r?;
-            if !cname.trim().is_empty() {
-                custom_names.insert(cref, cname.trim().to_string());
-            }
+    let mut estmt = conn.prepare_cached(
+        "SELECT channel_ref, custom_name FROM channel_edits WHERE custom_name IS NOT NULL",
+    )?;
+    let erows = estmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+    for r in erows {
+        let (cref, cname) = r?;
+        if !cname.trim().is_empty() {
+            custom_names.insert(cref, cname.trim().to_string());
         }
     }
+    Ok((name_cleanup, custom_names))
+}
 
+/// The name a channel is searched by: its custom name, else its cleaned provider name.
+fn channel_display_name(
+    source_type: &SourceType,
+    display_host: &str,
+    stream_id: &str,
+    tvg_id: &str,
+    provider_name: &str,
+    name_cleanup: &NameCleanupConfig,
+    custom_names: &HashMap<String, String>,
+) -> String {
+    let ch_ref = make_channel_ref(source_type, display_host, stream_id, tvg_id, provider_name);
+    match custom_names.get(&ch_ref) {
+        Some(cn) => cn.clone(),
+        None => cleanup::clean_name(provider_name, name_cleanup.country_prefixes, &name_cleanup.prefixes),
+    }
+}
+
+/// Rebuilds every channel search row, for every generation, each sharing its row's rowid (P2-22).
+fn rebuild_channels_fts_tx(tx: &rusqlite::Transaction<'_>) -> AppResult<()> {
+    tx.execute("DELETE FROM channels_fts", [])?;
+    let (name_cleanup, custom_names) = load_channel_name_rules(tx)?;
     let mut cstmt = tx.prepare_cached(
-        "SELECT c.id, c.source_id, c.group_title, c.provider_name, c.stream_id, c.tvg_id, s.source_type, s.display_host
-         FROM channels c
+        "SELECT c.rowid, c.id, c.source_id, c.group_title, c.provider_name, c.stream_id, c.tvg_id,
+                s.source_type, s.display_host
+         FROM channel_rows c
          JOIN sources s ON s.id = c.source_id",
     )?;
     let crows = cstmt.query_map([], |r| {
         Ok((
-            r.get::<_, String>(0)?,
+            r.get::<_, i64>(0)?,
             r.get::<_, String>(1)?,
             r.get::<_, String>(2)?,
             r.get::<_, String>(3)?,
@@ -5113,207 +5519,221 @@ fn rebuild_channels_fts_tx(tx: &rusqlite::Transaction<'_>) -> AppResult<()> {
             r.get::<_, String>(5)?,
             r.get::<_, String>(6)?,
             r.get::<_, String>(7)?,
+            r.get::<_, String>(8)?,
         ))
     })?;
-
     let mut fts_stmt = tx.prepare_cached(
-        "INSERT INTO channels_fts (channel_id, source_id, display_name, provider_name, group_title)
-         VALUES (?1, ?2, ?3, ?4, ?5)",
+        "INSERT INTO channels_fts (rowid, channel_id, source_id, display_name, provider_name, group_title)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
     )?;
     for r in crows {
-        let (id, source_id, group_title, provider_name, stream_id, tvg_id, st_str, host) = r?;
-        let ch_ref = make_channel_ref(
+        let (rowid, id, source_id, group_title, provider_name, stream_id, tvg_id, st_str, host) = r?;
+        let display_name = channel_display_name(
             &SourceType::from_str_lossy(&st_str),
             &host,
             &stream_id,
             &tvg_id,
             &provider_name,
+            &name_cleanup,
+            &custom_names,
         );
-        let display_name = match custom_names.get(&ch_ref) {
-            Some(cn) => cn.clone(),
-            None => cleanup::clean_name(
-                &provider_name,
-                name_cleanup.country_prefixes,
-                &name_cleanup.prefixes,
-            ),
-        };
-        fts_stmt.execute(params![
-            id,
-            source_id,
-            display_name,
-            provider_name,
-            group_title
-        ])?;
+        fts_stmt.execute(params![rowid, id, source_id, display_name, provider_name, group_title])?;
     }
     Ok(())
 }
 
-fn rebuild_all_fts_tx(conn: &mut Connection) -> AppResult<()> {
-    let tx = conn.transaction()?;
-    rebuild_channels_fts_tx(&tx)?;
-    tx.execute_batch(
-        "DELETE FROM vod_fts;
-         INSERT INTO vod_fts (item_id, source_id, kind, category_id, origin, title, category_name)
-         SELECT id, source_id, 'movie', category_id, 'm3u', title, category_name
-         FROM vod_items WHERE kind = 'movie';
-         INSERT INTO vod_fts (item_id, source_id, kind, category_id, origin, title, category_name)
-         SELECT series_name, source_id, 'series', MAX(category_id), 'm3u', series_name, MAX(category_name)
-         FROM vod_items WHERE kind = 'series' AND series_name != ''
-         GROUP BY source_id, series_name;
-         INSERT INTO vod_fts (item_id, source_id, kind, category_id, origin, title, category_name)
-         SELECT t.id, t.source_id,
-                CASE WHEN t.is_series != 0 THEN 'series' ELSE 'movie' END,
-                t.category_id, 'xtream', t.name, COALESCE(c.name, '')
-         FROM xtream_vod_titles t
-         LEFT JOIN xtream_vod_categories c
-             ON c.source_id = t.source_id AND c.is_series = t.is_series AND c.id = t.category_id;
-         DELETE FROM epg_fts;
-         INSERT INTO epg_fts (program_id, source_id, channel_tvg_id, title, description)
-         SELECT id, source_id, channel_tvg_id, title, description FROM epg_programs;",
-    )?;
-    tx.commit()?;
-    Ok(())
+/// `groups`, `channels` and `vod_items` as plain tables, before migration 10 (P2-22).
+const LEGACY_CATALOG_TABLES_DDL: &str = "
+    CREATE TABLE IF NOT EXISTS groups (
+        id TEXT PRIMARY KEY,
+        source_id TEXT NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+        raw_id TEXT NOT NULL,
+        name TEXT NOT NULL,
+        order_index INTEGER NOT NULL DEFAULT 0,
+        is_hidden INTEGER NOT NULL DEFAULT 0
+    );
+
+    CREATE TABLE IF NOT EXISTS channels (
+        id TEXT PRIMARY KEY,
+        source_id TEXT NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+        group_id TEXT NOT NULL,
+        group_title TEXT NOT NULL,
+        provider_name TEXT NOT NULL,
+        stream_id TEXT NOT NULL,
+        stream_url_dpapi BLOB,
+        logo_url TEXT NOT NULL DEFAULT '',
+        tvg_id TEXT NOT NULL DEFAULT '',
+        tvg_name TEXT NOT NULL DEFAULT '',
+        channel_number INTEGER NOT NULL DEFAULT 0,
+        user_agent TEXT NOT NULL DEFAULT '',
+        http_referrer TEXT NOT NULL DEFAULT '',
+        catchup_type TEXT NOT NULL DEFAULT '',
+        catchup_days INTEGER NOT NULL DEFAULT 0,
+        catchup_source TEXT NOT NULL DEFAULT '',
+        tvg_shift_minutes INTEGER NOT NULL DEFAULT 0,
+        hls_audio_fallback INTEGER NOT NULL DEFAULT 0
+    );
+
+    CREATE TABLE IF NOT EXISTS vod_items (
+        id TEXT PRIMARY KEY,
+        source_id TEXT NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+        kind TEXT NOT NULL,
+        category_id TEXT NOT NULL,
+        category_name TEXT NOT NULL,
+        title TEXT NOT NULL,
+        series_name TEXT NOT NULL DEFAULT '',
+        season_num INTEGER NOT NULL DEFAULT 0,
+        episode_num INTEGER NOT NULL DEFAULT 0,
+        poster_url TEXT NOT NULL DEFAULT '',
+        year TEXT NOT NULL DEFAULT '',
+        quality TEXT NOT NULL DEFAULT '',
+        codec TEXT NOT NULL DEFAULT '',
+        language TEXT NOT NULL DEFAULT '',
+        ext TEXT NOT NULL DEFAULT 'mp4',
+        stream_url_enc BLOB NOT NULL,
+        user_agent TEXT NOT NULL DEFAULT '',
+        http_referrer TEXT NOT NULL DEFAULT ''
+    );
+";
+
+/// Row tables behind the `groups`, `channels` and `vod_items` views (P2-22): the same columns
+/// with `gen`, keyed by (id, gen). Rowid tables, so playlist order stays insertion order.
+const CATALOG_ROW_TABLES_DDL: &str = "
+    CREATE TABLE IF NOT EXISTS group_rows (
+        id TEXT NOT NULL,
+        gen INTEGER NOT NULL DEFAULT 0,
+        source_id TEXT NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+        raw_id TEXT NOT NULL,
+        name TEXT NOT NULL,
+        order_index INTEGER NOT NULL DEFAULT 0,
+        is_hidden INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (id, gen)
+    );
+    CREATE TABLE IF NOT EXISTS channel_rows (
+        id TEXT NOT NULL,
+        gen INTEGER NOT NULL DEFAULT 0,
+        source_id TEXT NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+        group_id TEXT NOT NULL,
+        group_title TEXT NOT NULL,
+        provider_name TEXT NOT NULL,
+        stream_id TEXT NOT NULL,
+        stream_url_dpapi BLOB,
+        logo_url TEXT NOT NULL DEFAULT '',
+        tvg_id TEXT NOT NULL DEFAULT '',
+        tvg_name TEXT NOT NULL DEFAULT '',
+        channel_number INTEGER NOT NULL DEFAULT 0,
+        user_agent TEXT NOT NULL DEFAULT '',
+        http_referrer TEXT NOT NULL DEFAULT '',
+        catchup_type TEXT NOT NULL DEFAULT '',
+        catchup_days INTEGER NOT NULL DEFAULT 0,
+        catchup_source TEXT NOT NULL DEFAULT '',
+        tvg_shift_minutes INTEGER NOT NULL DEFAULT 0,
+        hls_audio_fallback INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (id, gen)
+    );
+    CREATE TABLE IF NOT EXISTS vod_item_rows (
+        id TEXT NOT NULL,
+        gen INTEGER NOT NULL DEFAULT 0,
+        source_id TEXT NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+        kind TEXT NOT NULL,
+        category_id TEXT NOT NULL,
+        category_name TEXT NOT NULL,
+        title TEXT NOT NULL,
+        series_name TEXT NOT NULL DEFAULT '',
+        season_num INTEGER NOT NULL DEFAULT 0,
+        episode_num INTEGER NOT NULL DEFAULT 0,
+        poster_url TEXT NOT NULL DEFAULT '',
+        year TEXT NOT NULL DEFAULT '',
+        quality TEXT NOT NULL DEFAULT '',
+        codec TEXT NOT NULL DEFAULT '',
+        language TEXT NOT NULL DEFAULT '',
+        ext TEXT NOT NULL DEFAULT 'mp4',
+        stream_url_enc BLOB NOT NULL,
+        user_agent TEXT NOT NULL DEFAULT '',
+        http_referrer TEXT NOT NULL DEFAULT '',
+        PRIMARY KEY (id, gen)
+    );
+";
+
+/// The views reads use, one generation per source, and the row tables' indexes (P2-22).
+/// Each view's filter is a per-row subquery, not a join, so SQLite flattens the view even as the
+/// right side of a LEFT JOIN and keeps using the row table's indexes. The reads that walk a whole
+/// catalogue (`list_channels`, `list_groups`' counts, search's name fallbacks and guide channel
+/// map) join `sources` to the row tables instead: the subquery once per row cost them about a
+/// third on fixture L. The generation comes right after the source in every index, so a page or a
+/// lookup seeks within the shown generation.
+const CATALOG_VIEWS_DDL: &str = "
+    CREATE VIEW IF NOT EXISTS groups AS
+        SELECT rowid AS rowid, id, source_id, raw_id, name, order_index, is_hidden
+        FROM group_rows r
+        WHERE r.gen = (SELECT s.active_catalog_gen FROM sources s WHERE s.id = r.source_id);
+    CREATE VIEW IF NOT EXISTS channels AS
+        SELECT rowid AS rowid, id, source_id, group_id, group_title, provider_name, stream_id,
+               stream_url_dpapi, logo_url, tvg_id, tvg_name, channel_number, user_agent,
+               http_referrer, catchup_type, catchup_days, catchup_source, tvg_shift_minutes,
+               hls_audio_fallback
+        FROM channel_rows r
+        WHERE r.gen = (SELECT s.active_catalog_gen FROM sources s WHERE s.id = r.source_id);
+    CREATE VIEW IF NOT EXISTS vod_items AS
+        SELECT rowid AS rowid, id, source_id, kind, category_id, category_name, title, series_name,
+               season_num, episode_num, poster_url, year, quality, codec, language, ext,
+               stream_url_enc, user_agent, http_referrer
+        FROM vod_item_rows r
+        WHERE r.gen = (SELECT s.active_m3u_vod_gen FROM sources s WHERE s.id = r.source_id);
+    CREATE INDEX IF NOT EXISTS idx_group_rows_source ON group_rows(source_id, order_index);
+    CREATE INDEX IF NOT EXISTS idx_channel_rows_source ON channel_rows(source_id, gen);
+    CREATE INDEX IF NOT EXISTS idx_channel_rows_group ON channel_rows(group_id, gen);
+    CREATE INDEX IF NOT EXISTS idx_channel_rows_hls ON channel_rows(source_id, gen) WHERE hls_audio_fallback != 0;
+    CREATE INDEX IF NOT EXISTS idx_vod_item_rows_cat ON vod_item_rows(source_id, gen, kind, category_id);
+    CREATE INDEX IF NOT EXISTS idx_vod_item_rows_series ON vod_item_rows(source_id, gen, kind, series_name);
+";
+
+/// Which half of a source's catalogue a generation belongs to (P2-22): channels and groups
+/// switch together; M3U VOD items switch on their own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CatalogPart {
+    Channels,
+    Vod,
 }
 
-fn insert_groups_and_channels_tx(
-    tx: &rusqlite::Transaction<'_>,
-    source_id: &str,
-    groups: &[GroupInsert],
-    channels: &[ChannelInsert],
-    encrypted_urls: &[Option<Vec<u8>>],
-    prev_group_hidden: &HashMap<String, bool>,
-    prev_hls_fallback: &HashSet<String>,
-) -> AppResult<()> {
-    tx.execute("DELETE FROM channels_fts WHERE source_id = ?1", params![source_id])?;
-    tx.execute("DELETE FROM channels WHERE source_id = ?1", params![source_id])?;
-    tx.execute("DELETE FROM groups WHERE source_id = ?1", params![source_id])?;
+/// What one catalogue replace did (P2-22), for the refresh log.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct CatalogWriteStats {
+    /// Writer transactions: staging, the switch, and removing the old generation.
+    pub transactions: u32,
+    /// The longest any of them held the writer.
+    pub longest_tx_ms: f64,
+    /// From the start of staging to the switch: when the new catalogue is shown.
+    pub shown_after_ms: f64,
+    /// From the start of staging to the end of the old generation's removal.
+    pub total_ms: f64,
+    /// Rows of the replaced generation removed after the switch.
+    pub removed: usize,
+    /// The removal stopped early (teardown); the next start finishes it.
+    pub cleanup_incomplete: bool,
+}
 
-    {
-        let mut g_stmt = tx.prepare_cached(
-            "INSERT OR REPLACE INTO groups (id, source_id, raw_id, name, order_index, is_hidden) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        )?;
-        for g in groups {
-            let hidden = prev_group_hidden.get(&g.id).copied().unwrap_or(false);
-            g_stmt.execute(params![
-                g.id,
-                g.source_id,
-                g.raw_id,
-                g.name,
-                g.order_index,
-                hidden as i32
-            ])?;
-        }
+impl CatalogWriteStats {
+    fn note(&mut self, started: Instant) {
+        self.transactions += 1;
+        self.longest_tx_ms = self.longest_tx_ms.max(started.elapsed().as_secs_f64() * 1e3);
     }
+}
 
-    let (source_type_str, display_host): (String, String) = tx
-        .query_row(
-            "SELECT source_type, display_host FROM sources WHERE id = ?1",
-            params![source_id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()?
-        .unwrap_or_else(|| ("xtream".to_string(), String::new()));
-    let source_type = SourceType::from_str_lossy(&source_type_str);
+/// Rows per staging transaction of a catalogue replace, and per transaction removing the
+/// generation it replaced (P2-22). Measured on fixture M (release): 1,000-row transactions held the
+/// writer up to 60-75 ms and put a parallel toggle's p99 at 38 ms; 500 keeps both under 30 ms.
+const CATALOG_WRITE_CHUNK: usize = 500;
+const CATALOG_DELETE_CHUNK: usize = 500;
 
-    let name_cleanup: NameCleanupConfig = tx
-        .query_row(
-            "SELECT value_json FROM app_settings WHERE key = 'name_cleanup'",
-            [],
-            |r| r.get::<_, String>(0),
-        )
-        .optional()?
-        .and_then(|j| serde_json::from_str(&j).ok())
-        .unwrap_or_default();
-
-    let mut custom_names: HashMap<String, String> = HashMap::new();
-    {
-        let mut estmt = tx.prepare_cached(
-            "SELECT channel_ref, custom_name FROM channel_edits WHERE custom_name IS NOT NULL",
-        )?;
-        let erows = estmt.query_map([], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-        })?;
-        for r in erows {
-            let (cref, cname) = r?;
-            if !cname.trim().is_empty() {
-                custom_names.insert(cref, cname.trim().to_string());
-            }
-        }
+fn encrypt_m3u_vod_urls(items: &[ParsedM3uVodItem]) -> AppResult<Vec<Vec<u8>>> {
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        // With its header suffix (P1-32): the play path re-reads it with parse_pipe_headers.
+        let stored = crate::parsers::m3u::with_header_suffix(&item.url, &item.header_suffix);
+        out.push(vault::encrypt_db_secret(stored.as_bytes())?);
     }
-
-    {
-        let mut c_stmt = tx.prepare_cached(
-            r#"
-            INSERT INTO channels (
-                id, source_id, group_id, group_title, provider_name, stream_id,
-                stream_url_dpapi, logo_url, tvg_id, tvg_name, channel_number,
-                user_agent, http_referrer, catchup_type, catchup_days, catchup_source,
-                tvg_shift_minutes, hls_audio_fallback
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
-            "#,
-        )?;
-        let mut fts_stmt = tx.prepare_cached(
-            "INSERT INTO channels_fts (channel_id, source_id, display_name, provider_name, group_title)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-        )?;
-        // Only the last row per id, in order: the same rows and rowid order as INSERT OR REPLACE,
-        // without its per-row replace and foreign-key work (P2-10).
-        let keep = last_occurrence_mask(channels.iter().map(|c| c.id.as_str()));
-        let total = keep.iter().filter(|k| **k).count() as u64;
-        let mut done = 0u64;
-        for ((ch, enc), _) in channels.iter().zip(encrypted_urls.iter()).zip(keep.iter()).filter(|(_, k)| **k) {
-            // Progress and Cancel for a running refresh (P2-12); the caller's transaction
-            // rolls back on Cancelled, so the previous catalogue stays.
-            if done % JOB_CHECK_ROWS == 0 {
-                crate::jobs::checkpoint("Saving channels", done, total)?;
-            }
-            done += 1;
-            let hls = prev_hls_fallback.contains(&ch.id);
-            c_stmt.execute(params![
-                ch.id,
-                ch.source_id,
-                ch.group_id,
-                ch.group_title,
-                ch.provider_name,
-                ch.stream_id,
-                enc.as_deref(),
-                ch.logo_url,
-                ch.tvg_id,
-                ch.tvg_name,
-                ch.channel_number,
-                ch.user_agent,
-                ch.http_referrer,
-                ch.catchup_type,
-                ch.catchup_days,
-                ch.catchup_source,
-                ch.tvg_shift_minutes,
-                hls as i32,
-            ])?;
-            let ch_ref = make_channel_ref(
-                &source_type,
-                &display_host,
-                &ch.stream_id,
-                &ch.tvg_id,
-                &ch.provider_name,
-            );
-            let display_name = match custom_names.get(&ch_ref) {
-                Some(cn) => cn.clone(),
-                None => cleanup::clean_name(
-                    &ch.provider_name,
-                    name_cleanup.country_prefixes,
-                    &name_cleanup.prefixes,
-                ),
-            };
-            fts_stmt.execute(params![
-                ch.id,
-                ch.source_id,
-                display_name,
-                ch.provider_name,
-                ch.group_title,
-            ])?;
-        }
-    }
-    Ok(())
+    Ok(out)
 }
 
 /// One pending change to `watch_progress`, written by the bookkeeper (P2-10).
@@ -5423,9 +5843,6 @@ fn upsert_watch_progress(conn: &Connection, entry: &VodResumeEntry) -> AppResult
     Ok(())
 }
 
-/// Rows between progress reports and cancellation checks in a catalogue write (P2-12).
-const JOB_CHECK_ROWS: u64 = 500;
-
 /// For each item, whether it is the last one with its id. Inserting only those, in order, leaves
 /// the same rows in the same rowid order as `INSERT OR REPLACE` over all of them (a replace
 /// deletes the earlier row and appends the new one), without the per-row replace and
@@ -5440,40 +5857,30 @@ fn last_occurrence_mask<'a>(ids: impl Iterator<Item = &'a str>) -> Vec<bool> {
     ids.iter().enumerate().map(|(i, id)| last[id] == i).collect()
 }
 
-fn insert_m3u_vod_items_tx(
+/// Inserts one chunk of M3U VOD items under generation `gen` (P2-22). A movie's search row
+/// shares its rowid; a series' one search row shares its first episode's, so deleting a
+/// generation's rows by rowid deletes its search rows too.
+fn insert_m3u_vod_rows_tx(
     tx: &rusqlite::Transaction<'_>,
     source_id: &str,
-    items: &[ParsedM3uVodItem],
-    encrypted_urls: &[Vec<u8>],
+    gen: i64,
+    rows: &[((&ParsedM3uVodItem, &Vec<u8>), &String)],
+    seen_series: &mut HashSet<String>,
 ) -> AppResult<()> {
-    tx.execute(
-        "DELETE FROM vod_fts WHERE source_id = ?1 AND origin = 'm3u'",
-        params![source_id],
-    )?;
-    tx.execute("DELETE FROM vod_items WHERE source_id = ?1", params![source_id])?;
     let mut stmt = tx.prepare_cached(
         r#"
-        INSERT INTO vod_items (
-            id, source_id, kind, category_id, category_name, title,
+        INSERT INTO vod_item_rows (
+            id, gen, source_id, kind, category_id, category_name, title,
             series_name, season_num, episode_num, poster_url, year, quality, codec, language, ext,
             stream_url_enc, user_agent, http_referrer
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
         "#,
     )?;
     let mut fts_stmt = tx.prepare_cached(
-        "INSERT INTO vod_fts (item_id, source_id, kind, category_id, origin, title, category_name)
-         VALUES (?1, ?2, ?3, ?4, 'm3u', ?5, ?6)",
+        "INSERT INTO vod_fts (rowid, item_id, source_id, kind, category_id, origin, title, category_name)
+         VALUES (?1, ?2, ?3, ?4, ?5, 'm3u', ?6, ?7)",
     )?;
-    let mut seen_series: HashSet<String> = HashSet::new();
-    let ids: Vec<String> = items.iter().map(|it| make_m3u_vod_id(source_id, &it.stream_id, &it.url)).collect();
-    let keep = last_occurrence_mask(ids.iter().map(|s| s.as_str()));
-    let total = keep.iter().filter(|k| **k).count() as u64;
-    let mut done = 0u64;
-    for (((item, enc), id), _) in items.iter().zip(encrypted_urls.iter()).zip(ids.iter()).zip(keep.iter()).filter(|(_, k)| **k) {
-        if done % JOB_CHECK_ROWS == 0 {
-            crate::jobs::checkpoint("Saving VOD", done, total)?;
-        }
-        done += 1;
+    for ((item, enc), id) in rows {
         let kind = match item.kind {
             M3uMediaKind::Series => "series",
             _ => "movie",
@@ -5486,6 +5893,7 @@ fn insert_m3u_vod_items_tx(
         };
         stmt.execute(params![
             id,
+            gen,
             source_id,
             kind,
             cat_id,
@@ -5504,9 +5912,11 @@ fn insert_m3u_vod_items_tx(
             item.user_agent,
             item.referrer,
         ])?;
+        let rowid = tx.last_insert_rowid();
         if kind == "series" {
             if !item.series_name.is_empty() && seen_series.insert(item.series_name.clone()) {
                 fts_stmt.execute(params![
+                    rowid,
                     item.series_name,
                     source_id,
                     "series",
@@ -5516,14 +5926,7 @@ fn insert_m3u_vod_items_tx(
                 ])?;
             }
         } else {
-            fts_stmt.execute(params![
-                id,
-                source_id,
-                "movie",
-                cat_id,
-                stored_title,
-                item.group,
-            ])?;
+            fts_stmt.execute(params![rowid, id, source_id, "movie", cat_id, stored_title, item.group])?;
         }
     }
     Ok(())
@@ -6104,7 +6507,7 @@ mod tests {
         {
             let conn = db.read_conn();
             let uv: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-            assert_eq!(uv, 9);
+            assert_eq!(uv, 10);
             let mut tbl_stmt = conn
                 .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
                 .unwrap();
@@ -6114,6 +6517,19 @@ mod tests {
                 .map(|r| r.unwrap())
                 .collect();
             assert!(tbls.contains("channels_fts"));
+            for t in ["channel_rows", "group_rows", "vod_item_rows"] {
+                assert!(tbls.contains(t), "{t}");
+            }
+            let views: HashSet<String> = conn
+                .prepare("SELECT name FROM sqlite_master WHERE type = 'view'")
+                .unwrap()
+                .query_map([], |r| r.get(0))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect();
+            for v in ["channels", "groups", "vod_items"] {
+                assert!(views.contains(v), "{v}");
+            }
             assert!(tbls.contains("vod_fts"));
             assert!(tbls.contains("xtream_vod_fts"));
             assert!(tbls.contains("epg_fts"));
@@ -6129,7 +6545,16 @@ mod tests {
                 .map(|r| r.unwrap())
                 .collect();
             assert!(idxs.contains("idx_epg_source_gen"));
-            assert!(idxs.contains("idx_groups_source"));
+            for i in [
+                "idx_group_rows_source",
+                "idx_channel_rows_source",
+                "idx_channel_rows_group",
+                "idx_channel_rows_hls",
+                "idx_vod_item_rows_cat",
+                "idx_vod_item_rows_series",
+            ] {
+                assert!(idxs.contains(i), "{i}");
+            }
             assert!(idxs.contains("idx_epg_lower_stop"));
             assert!(idxs.contains("idx_xtream_vod_cat"));
             assert!(idxs.contains("idx_vod_details_source"));
@@ -6255,6 +6680,13 @@ mod tests {
             let db = Database::open(&db_path).unwrap();
             {
                 let conn = db.writer.lock();
+                // The catalogue as plain tables, as before migration 10 (P2-22).
+                conn.execute_batch(
+                    "DROP VIEW groups; DROP VIEW channels; DROP VIEW vod_items;
+                     DROP TABLE group_rows; DROP TABLE channel_rows; DROP TABLE vod_item_rows;",
+                )
+                .unwrap();
+                conn.execute_batch(LEGACY_CATALOG_TABLES_DDL).unwrap();
                 let enc = vault::encrypt_db_secret(b"http://example.com/movie/legacy.mp4").unwrap();
                 conn.execute(
                     "INSERT INTO channels (id, source_id, group_id, group_title, provider_name, stream_id, stream_url_dpapi)
@@ -6275,6 +6707,317 @@ mod tests {
             assert_eq!(detail.unwrap().name, "Legacy Movie");
         }
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn cat_group(sid: &str, raw: &str, name: &str, order: i32) -> GroupInsert {
+        GroupInsert {
+            id: format!("{sid}|{raw}"),
+            source_id: sid.into(),
+            raw_id: raw.into(),
+            name: name.into(),
+            order_index: order,
+        }
+    }
+
+    fn cat_channel(sid: &str, stream: &str, group_raw: &str, name: &str) -> ChannelInsert {
+        ChannelInsert {
+            id: format!("{sid}:{stream}"),
+            source_id: sid.into(),
+            group_id: format!("{sid}|{group_raw}"),
+            group_title: group_raw.into(),
+            provider_name: name.into(),
+            stream_id: stream.into(),
+            raw_m3u_url: None,
+            logo_url: String::new(),
+            tvg_id: String::new(),
+            tvg_name: String::new(),
+            channel_number: 0,
+            user_agent: String::new(),
+            http_referrer: String::new(),
+            catchup_type: String::new(),
+            catchup_days: 0,
+            catchup_source: String::new(),
+            tvg_shift_minutes: 0,
+        }
+    }
+
+    fn m3u_item(title: &str, stream: &str, series: &str, episode: i32) -> ParsedM3uVodItem {
+        ParsedM3uVodItem {
+            title: title.into(),
+            clean_title: title.into(),
+            group: if series.is_empty() { "Movies".into() } else { "Shows".into() },
+            logo: String::new(),
+            url: format!("http://example.com/vod/{stream}.mp4"),
+            stream_id: stream.into(),
+            kind: if series.is_empty() { M3uMediaKind::Movie } else { M3uMediaKind::Series },
+            series_name: series.into(),
+            season_num: if series.is_empty() { 0 } else { 1 },
+            episode_num: episode,
+            year: "2024".into(),
+            quality: String::new(),
+            codec: String::new(),
+            language: String::new(),
+            ext: "mp4".into(),
+            user_agent: String::new(),
+            referrer: String::new(),
+            header_suffix: String::new(),
+        }
+    }
+
+    fn channel_names(db: &Database) -> Vec<String> {
+        db.list_channels(true).unwrap().into_iter().map(|c| c.provider_name).collect()
+    }
+
+    fn channel_hits(db: &Database, q: &str) -> Vec<String> {
+        let mut ids: Vec<String> =
+            db.unified_search(q, &[], 0, 50).unwrap().channels.into_iter().map(|h| h.channel.id).collect();
+        ids.sort();
+        ids
+    }
+
+    fn group_hidden(db: &Database, id: &str) -> bool {
+        db.list_groups(Some("s1")).unwrap().into_iter().find(|g| g.id == id).expect("group").is_hidden
+    }
+
+    fn row_counts(db: &Database) -> (i64, i64, i64) {
+        (
+            count(db, "SELECT COUNT(*) FROM channel_rows"),
+            count(db, "SELECT COUNT(*) FROM group_rows"),
+            count(db, "SELECT COUNT(*) FROM channels_fts"),
+        )
+    }
+
+    #[test]
+    fn a_catalogue_replace_shows_only_after_the_flip_and_keeps_user_flags() {
+        let db = Database::open_in_memory().unwrap();
+        db.upsert_source(&make_test_source("s1")).unwrap();
+        let groups = [cat_group("s1", "1", "News", 0), cat_group("s1", "2", "Sport", 1), cat_group("s1", "3", "Kids", 2)];
+        let a = [
+            cat_channel("s1", "10", "1", "Alpha News"),
+            cat_channel("s1", "11", "2", "Alpha Sport"),
+            cat_channel("s1", "12", "3", "Alpha Kids"),
+        ];
+        db.replace_catalog("s1", &groups, &a, 1).unwrap();
+        db.set_group_hidden("s1|2", true).unwrap();
+        db.set_channel_hls_fallback("s1:10", true).unwrap();
+
+        // B is staged: nothing shown changes
+        let mut st = CatalogWriteStats::default();
+        let gen = db.begin_catalog_stage("s1").unwrap();
+        db.stage_catalog_groups(gen, &groups, &mut st).unwrap();
+        let b = [
+            cat_channel("s1", "12", "3", "Bravo Kids"),
+            cat_channel("s1", "10", "1", "Bravo News"),
+            cat_channel("s1", "13", "1", "Bravo Weather"),
+        ];
+        let enc = encrypt_channel_urls(&b).unwrap();
+        db.stage_catalog_channels("s1", gen, &b, &enc, &mut st).unwrap();
+        db.set_group_hidden("s1|3", true).unwrap(); // a user change while B is staged
+        assert_eq!(channel_names(&db), ["Alpha News", "Alpha Sport", "Alpha Kids"]);
+        assert_eq!(channel_hits(&db, "bravo"), Vec::<String>::new());
+        assert_eq!(channel_hits(&db, "alpha"), ["s1:10"]);
+        assert_eq!(db.get_source_by_id("s1").unwrap().unwrap().channel_count, 3);
+
+        // the flip shows B, in playlist order, with the user's flags
+        let (old, _) = db.flip_catalog("s1", Some(gen), None, Some(2), None, &mut st).unwrap();
+        assert_eq!(channel_names(&db), ["Bravo Kids", "Bravo News", "Bravo Weather"]);
+        assert!(!group_hidden(&db, "s1|1"));
+        assert!(group_hidden(&db, "s1|2"));
+        assert!(group_hidden(&db, "s1|3"));
+        assert!(db.get_channel_by_id("s1:10").unwrap().unwrap().hls_audio_fallback);
+        assert!(!db.get_channel_by_id("s1:12").unwrap().unwrap().hls_audio_fallback);
+        assert!(db.get_channel_by_id("s1:11").unwrap().is_none());
+        assert_eq!(channel_hits(&db, "bravo"), ["s1:10", "s1:13"]);
+        assert_eq!(channel_hits(&db, "alpha"), Vec::<String>::new());
+        let src = db.get_source_by_id("s1").unwrap().unwrap();
+        assert_eq!((src.channel_count, src.last_sync_ms), (3, 2));
+
+        // the old generation goes with its search rows; the shown one never does
+        assert_eq!(db.delete_catalog_gen("s1", CatalogPart::Channels, old, &mut st).unwrap(), 6);
+        assert_eq!(row_counts(&db), (3, 3, 3));
+        assert_eq!(db.delete_catalog_gen("s1", CatalogPart::Channels, gen, &mut st).unwrap(), 0);
+        assert_eq!(row_counts(&db), (3, 3, 3));
+
+        // a whole replace: same result, short transactions, the old rows removed
+        let saved = db.replace_catalog("s1", &groups, &a, 3).unwrap();
+        assert_eq!(channel_names(&db), ["Alpha News", "Alpha Sport", "Alpha Kids"]);
+        assert_eq!(saved.removed, 6);
+        assert!(saved.transactions >= 4 && !saved.cleanup_incomplete, "{saved:?}");
+        assert_eq!(row_counts(&db), (3, 3, 3));
+        assert!(group_hidden(&db, "s1|2") && group_hidden(&db, "s1|3"));
+        assert!(db.get_channel_by_id("s1:10").unwrap().unwrap().hls_audio_fallback);
+    }
+
+    #[test]
+    fn a_failed_or_cancelled_catalogue_replace_keeps_the_shown_one() {
+        let db = Database::open_in_memory().unwrap();
+        db.upsert_source(&make_test_source("s1")).unwrap();
+        let groups = [cat_group("s1", "1", "News", 0)];
+        db.replace_catalog("s1", &groups, &[cat_channel("s1", "10", "1", "Alpha News")], 1).unwrap();
+        let check = |db: &Database| {
+            assert_eq!(channel_names(db), ["Alpha News"]);
+            assert_eq!(channel_hits(db, "bravo"), Vec::<String>::new());
+            assert_eq!(channel_hits(db, "alpha"), ["s1:10"]);
+            let src = db.get_source_by_id("s1").unwrap().unwrap();
+            assert_eq!((src.channel_count, src.last_sync_ms), (1, 1));
+            assert_eq!(row_counts(db), (1, 1, 1));
+        };
+
+        // the second staging transaction fails (a channel of an unknown source): the first
+        // one's rows are removed again
+        let mut b: Vec<ChannelInsert> =
+            (0..1500).map(|i| cat_channel("s1", &format!("{}", 100 + i), "1", &format!("Bravo {i}"))).collect();
+        b[1200].source_id = "nope".into();
+        assert!(db.replace_catalog("s1", &groups, &b, 2).is_err());
+        check(&db);
+
+        // Cancel (P2-12): the groups were staged, the channels never start
+        let mgr = crate::jobs::JobManager::new();
+        let g = mgr.start("catalog", "s1", "Source", "save");
+        let job = g.job().clone();
+        job.cancel();
+        {
+            let _in_job = crate::jobs::enter(job);
+            assert!(db.replace_catalog("s1", &groups, &b[..10], 2).is_err());
+        }
+        check(&db);
+    }
+
+    #[test]
+    fn an_m3u_vod_replace_shows_only_after_the_flip_and_search_follows() {
+        let db = Database::open_in_memory().unwrap();
+        db.upsert_source(&SourceSummary { source_type: SourceType::M3u, ..make_test_source("s1") }).unwrap();
+        let a = [m3u_item("Alpha Film", "1", "", 0), m3u_item("Alpha Show E1", "2", "Alpha Show", 1), m3u_item("Alpha Show E2", "3", "Alpha Show", 2)];
+        db.replace_m3u_catalog_and_vod("s1", &[], &[], &a, 1, false).unwrap();
+        let titles = |db: &Database| -> Vec<String> {
+            db.list_m3u_vod_titles("s1", "all", false).unwrap().into_iter().map(|t| t.name).collect()
+        };
+        let series = |db: &Database, q: &str| -> Vec<String> {
+            db.unified_search(q, &[], 0, 20).unwrap().series.into_iter().map(|h| h.item.name).collect()
+        };
+        assert_eq!(titles(&db), ["Alpha Film"]);
+        assert_eq!(db.get_source_by_id("s1").unwrap().unwrap().vod_count, 3);
+
+        let b = [m3u_item("Bravo Film", "4", "", 0), m3u_item("Bravo Show E1", "5", "Bravo Show", 1)];
+        let enc = encrypt_m3u_vod_urls(&b).unwrap();
+        let mut st = CatalogWriteStats::default();
+        let gen = db.begin_catalog_stage("s1").unwrap();
+        db.stage_m3u_vod_items("s1", gen, &b, &enc, &mut st).unwrap();
+        assert_eq!(titles(&db), ["Alpha Film"]);
+        assert_eq!(vod_hits(&db, "bravo"), Vec::<String>::new());
+        assert_eq!(series(&db, "bravo"), Vec::<String>::new());
+        assert_eq!(series(&db, "alpha"), ["Alpha Show"]);
+
+        let (_, old) = db.flip_catalog("s1", None, Some(gen), None, None, &mut st).unwrap();
+        assert_eq!(titles(&db), ["Bravo Film"]);
+        assert_eq!(vod_hits(&db, "alpha"), Vec::<String>::new());
+        assert_eq!(series(&db, "bravo"), ["Bravo Show"]);
+        assert_eq!(series(&db, "alpha"), Vec::<String>::new());
+        assert_eq!(db.get_source_by_id("s1").unwrap().unwrap().vod_count, 2);
+        assert_eq!(db.delete_catalog_gen("s1", CatalogPart::Vod, old, &mut st).unwrap(), 3);
+        assert_eq!((count(&db, "SELECT COUNT(*) FROM vod_item_rows"), count(&db, "SELECT COUNT(*) FROM vod_fts")), (2, 2));
+
+        // clearing is a switch to an empty generation
+        db.clear_m3u_vod_items("s1").unwrap();
+        assert_eq!(titles(&db), Vec::<String>::new());
+        assert_eq!(db.get_source_by_id("s1").unwrap().unwrap().vod_count, 0);
+        assert_eq!((count(&db, "SELECT COUNT(*) FROM vod_item_rows"), count(&db, "SELECT COUNT(*) FROM vod_fts")), (0, 0));
+    }
+
+    #[test]
+    fn a_catalogue_refresh_cut_off_by_a_crash_is_listed_at_the_next_open_and_purged() {
+        let dir = std::env::temp_dir().join(format!("echostream_catalog_orphan_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("orphan.db");
+        let groups = [cat_group("s1", "1", "News", 0)];
+        let staged;
+        {
+            let db = Database::open(&path).unwrap();
+            db.upsert_source(&make_test_source("s1")).unwrap();
+            db.replace_catalog("s1", &groups, &[cat_channel("s1", "10", "1", "Alpha News")], 1).unwrap();
+            let mut st = CatalogWriteStats::default();
+            staged = db.begin_catalog_stage("s1").unwrap();
+            db.stage_catalog_groups(staged, &groups, &mut st).unwrap();
+            let b = [cat_channel("s1", "11", "1", "Bravo"), cat_channel("s1", "12", "1", "Charlie")];
+            db.stage_catalog_channels("s1", staged, &b, &encrypt_channel_urls(&b).unwrap(), &mut st).unwrap();
+            // no flip, no cleanup: the process ends here
+        }
+        let db = Database::open(&path).unwrap();
+        assert_eq!(*db.orphan_catalog_gens.lock(), [("s1".to_string(), CatalogPart::Channels, staged)]);
+        assert!(db.begin_catalog_stage("s1").unwrap() > staged);
+        assert_eq!(channel_names(&db), ["Alpha News"]);
+        assert_eq!(channel_hits(&db, "bravo"), Vec::<String>::new());
+        assert_eq!(db.purge_orphan_catalog_gens().unwrap(), 3);
+        assert_eq!(row_counts(&db), (1, 1, 1));
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migration_10_keeps_channels_groups_vod_items_and_their_search() {
+        let dir = std::env::temp_dir().join(format!("echostream_mig10_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("mig10.db");
+        {
+            let db = Database::open(&path).unwrap();
+            db.upsert_source(&SourceSummary { source_type: SourceType::M3u, ..make_test_source("s1") }).unwrap();
+            let conn = db.writer.lock();
+            // A version-9 database: plain catalogue tables, stale search rows.
+            conn.execute_batch(
+                "DROP VIEW groups; DROP VIEW channels; DROP VIEW vod_items;
+                 DROP TABLE group_rows; DROP TABLE channel_rows; DROP TABLE vod_item_rows;",
+            )
+            .unwrap();
+            conn.execute_batch(LEGACY_CATALOG_TABLES_DDL).unwrap();
+            let enc = vault::encrypt_db_secret(b"http://example.com/x.mp4").unwrap();
+            conn.execute_batch(
+                "INSERT INTO groups (id, source_id, raw_id, name, order_index, is_hidden) VALUES
+                    ('s1|1', 's1', '1', 'News', 0, 0), ('s1|2', 's1', '2', 'Sport', 1, 1);
+                 INSERT INTO channels (id, source_id, group_id, group_title, provider_name, stream_id, hls_audio_fallback) VALUES
+                    ('s1:12', 's1', 's1|1', 'News', 'Zulu News', '12', 0),
+                    ('s1:10', 's1', 's1|1', 'News', 'Alpha News', '10', 1),
+                    ('s1:11', 's1', 's1|2', 'Sport', 'Alpha Sport', '11', 0);
+                 DELETE FROM channels_fts;
+                 INSERT INTO channels_fts (channel_id, source_id, display_name, provider_name, group_title)
+                    VALUES ('s1:gone', 's1', 'Ghost', 'Ghost', 'News');
+                 DELETE FROM vod_fts;
+                 UPDATE sources SET active_catalog_gen = 7, active_m3u_vod_gen = 7;
+                 PRAGMA user_version = 9;",
+            )
+            .unwrap();
+            for (id, kind, title, series, ep) in [
+                ("s1:m1", "movie", "Alpha Film", "", 0),
+                ("s1:e1", "series", "Alpha Show E1", "Alpha Show", 1),
+                ("s1:e2", "series", "Alpha Show E2", "Alpha Show", 2),
+            ] {
+                conn.execute(
+                    "INSERT INTO vod_items (id, source_id, kind, category_id, category_name, title, series_name, episode_num, stream_url_enc)
+                     VALUES (?1, 's1', ?2, 'c', 'Cat', ?3, ?4, ?5, ?6)",
+                    params![id, kind, title, series, ep, enc.as_slice()],
+                )
+                .unwrap();
+            }
+        }
+        let db = Database::open(&path).unwrap();
+        assert_eq!(channel_names(&db), ["Zulu News", "Alpha News", "Alpha Sport"]);
+        assert!(group_hidden(&db, "s1|2") && !group_hidden(&db, "s1|1"));
+        assert!(db.get_channel_by_id("s1:10").unwrap().unwrap().hls_audio_fallback);
+        assert_eq!(channel_hits(&db, "alpha"), ["s1:10"]); // Sport is hidden
+        assert_eq!(channel_hits(&db, "ghost"), Vec::<String>::new());
+        assert_eq!(vod_hits(&db, "alpha"), ["s1:m1"]);
+        let series: Vec<String> = db.unified_search("alpha", &[], 0, 20).unwrap().series.into_iter().map(|h| h.item.name).collect();
+        assert_eq!(series, ["Alpha Show"]);
+        assert_eq!((count(&db, "SELECT COUNT(*) FROM channels_fts"), count(&db, "SELECT COUNT(*) FROM vod_fts")), (3, 2));
+
+        // the first replace after the migration switches from generation 0 and removes it
+        let saved = db
+            .replace_m3u_catalog_and_vod("s1", &[cat_group("s1", "1", "News", 0)], &[cat_channel("s1", "20", "1", "Bravo")], &[], 5, false)
+            .unwrap();
+        assert_eq!(saved.removed, 3 + 2 + 3);
+        assert_eq!(channel_names(&db), ["Bravo"]);
+        assert_eq!(row_counts(&db), (1, 1, 1));
+        drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

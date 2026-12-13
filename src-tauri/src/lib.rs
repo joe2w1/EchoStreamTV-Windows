@@ -239,6 +239,11 @@ pub fn run() {
                         Ok(n) => player_purge.push_log(&format!("Removed {n} VOD titles left by an unfinished import or cleanup")),
                         Err(e) => player_purge.push_log(&format!("Could not remove an unfinished VOD import: {e}")),
                     }
+                    match db_purge.purge_orphan_catalog_gens() {
+                        Ok(0) => {}
+                        Ok(n) => player_purge.push_log(&format!("Removed {n} catalogue rows left by an unfinished refresh or cleanup")),
+                        Err(e) => player_purge.push_log(&format!("Could not remove an unfinished catalogue refresh: {e}")),
+                    }
                 });
             }
 

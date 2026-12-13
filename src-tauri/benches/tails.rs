@@ -209,6 +209,66 @@ fn main() {
     let batches = stager.join().expect("stager");
     report(&mut out, "toggle_50_parallel_during_staging", ms, format!("{batches} 5,000-row staging batches alongside"));
 
+    // The same toggles while the M catalogue (50k channels, 100k VOD items) is replaced in a loop
+    // (P2-22 target: p99 <= 30 ms, no writer transaction over 250 ms). Each replace stages a new
+    // generation in short transactions, switches it in one, then removes the old one.
+    let stop = Arc::new(AtomicBool::new(false));
+    let replacer = {
+        let (db, stop, cat) = (Arc::clone(&db), Arc::clone(&stop), Arc::clone(&cat));
+        std::thread::spawn(move || {
+            let (mut runs, mut longest, mut txs, mut shown, mut total) = (0u32, 0f64, 0u32, 0f64, 0f64);
+            while !stop.load(Ordering::Relaxed) {
+                let s = db
+                    .replace_m3u_catalog_and_vod(SID, &cat.groups, &cat.channels, &cat.vod, gen::T0_MS, true)
+                    .expect("replace");
+                longest = longest.max(s.longest_tx_ms);
+                txs += s.transactions;
+                shown += s.shown_after_ms;
+                total += s.total_ms;
+                runs += 1;
+            }
+            (runs, longest, txs, shown / runs.max(1) as f64, total / runs.max(1) as f64)
+        })
+    };
+    std::thread::sleep(Duration::from_millis(300));
+    let workers: Vec<_> = (0..50)
+        .map(|w| {
+            let db = Arc::clone(&db);
+            std::thread::spawn(move || {
+                let entry = VodWatchlistEntry {
+                    item_key: format!("m3u:replace:{w}"),
+                    source_id: SID.into(),
+                    kind: "movie".into(),
+                    title: format!("Replace Movie {w}"),
+                    poster_url: String::new(),
+                    year: "2020".into(),
+                    rating: String::new(),
+                    added_at_ms: gen::T0_MS,
+                };
+                let mut ms = Vec::with_capacity(200);
+                for _ in 0..200 {
+                    let t0 = Instant::now();
+                    db.toggle_watchlist(&entry).expect("toggle");
+                    ms.push(t0.elapsed().as_secs_f64() * 1e3);
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                ms
+            })
+        })
+        .collect();
+    let ms: Vec<f64> = workers.into_iter().flat_map(|w| w.join().expect("worker")).collect();
+    stop.store(true, Ordering::Relaxed);
+    let (runs, longest, txs, shown, total) = replacer.join().expect("replacer");
+    report(
+        &mut out,
+        "toggle_50_parallel_during_catalog_replace_M",
+        ms,
+        format!(
+            "{runs} M catalogue replaces alongside, {txs} writer transactions, longest {longest:.1} ms; \
+             each shown after {shown:.0} ms, done in {total:.0} ms on average"
+        ),
+    );
+
     // The guide window while searches run back to back (P2-04 target: p99 <= 20 ms).
     let tvg: Vec<String> = gen::tvg_ids(gen::M).into_iter().skip(1000).take(30).collect();
     let now = gen::T0_MS + 3_600_000;
