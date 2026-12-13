@@ -1,0 +1,166 @@
+//! Tail-latency benchmarks (Sprint 5): Criterion reports medians, while the zap, write and
+//! guide-window budgets are p95/p99 figures under load. Each case runs an operation repeatedly
+//! while a background job loads the database, records every duration, and writes p50/p95/p99 to
+//! target/bench-tails.json, which scripts/bench.ps1 gates like the Criterion medians.
+
+mod common;
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use common::{gen, SID};
+use echostream_tv_lib::db::sqlite::Database;
+use echostream_tv_lib::models::VodWatchlistEntry;
+
+fn pct(sorted: &[f64], p: f64) -> f64 {
+    let i = ((sorted.len() as f64 - 1.0) * p).round() as usize;
+    sorted[i.min(sorted.len() - 1)]
+}
+
+fn report(out: &mut serde_json::Map<String, serde_json::Value>, name: &str, mut ms: Vec<f64>, note: String) {
+    ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let (p50, p95, p99, max) = (pct(&ms, 0.50), pct(&ms, 0.95), pct(&ms, 0.99), *ms.last().unwrap());
+    println!("{name:<44} n={:<6} p50 {p50:>9.3} ms  p95 {p95:>9.3} ms  p99 {p99:>9.3} ms  max {max:>9.3} ms  ({note})", ms.len());
+    for (k, v) in [("p50", p50), ("p95", p95), ("p99", p99)] {
+        out.insert(format!("tail/{name}/{k}"), ((v * 1e4).round() / 1e4).into());
+    }
+}
+
+/// Runs `bg` in a loop on its own thread while `fg` is timed `n` times (or for `max_time`).
+fn under_load(
+    bg: impl Fn() + Send + 'static,
+    n: usize,
+    max_time: Duration,
+    mut fg: impl FnMut(usize),
+) -> (Vec<f64>, u32) {
+    let stop = Arc::new(AtomicBool::new(false));
+    let loader = {
+        let stop = Arc::clone(&stop);
+        std::thread::spawn(move || {
+            let mut runs = 0u32;
+            while !stop.load(Ordering::Relaxed) {
+                bg();
+                runs += 1;
+            }
+            runs
+        })
+    };
+    std::thread::sleep(Duration::from_millis(300)); // let the load start
+    let t_end = Instant::now() + max_time;
+    let mut ms = Vec::with_capacity(n);
+    for i in 0..n {
+        let t0 = Instant::now();
+        fg(i);
+        ms.push(t0.elapsed().as_secs_f64() * 1e3);
+        if Instant::now() > t_end {
+            break;
+        }
+    }
+    stop.store(true, Ordering::Relaxed);
+    (ms, loader.join().expect("loader"))
+}
+
+fn main() {
+    let b = common::build_db(gen::M, true);
+    let path = b.dir.path().join("bench.db");
+    let db: Arc<Database> = Arc::new(Database::open(&path).expect("shared handle"));
+    let mut out = serde_json::Map::new();
+
+    // play_channel's database part while the M catalogue is being replaced (P2-02/P2-03 target:
+    // p95 <= 5 ms, p99 <= 10 ms).
+    let cat = Arc::new(common::catalog(gen::M));
+    let ids = [b.channel_ids[b.channel_ids.len() / 2].clone(), b.channel_ids[b.channel_ids.len() / 3].clone()];
+    let (ms, runs) = {
+        let (db_bg, cat) = (Arc::clone(&db), Arc::clone(&cat));
+        let db = Arc::clone(&db);
+        under_load(
+            move || {
+                db_bg.replace_m3u_catalog_and_vod(SID, &cat.groups, &cat.channels, &cat.vod, gen::T0_MS, true).expect("replace");
+            },
+            3000,
+            Duration::from_secs(20),
+            move |i| {
+                let ch = db.get_channel_by_id(&ids[i % 2]).expect("channel").expect("exists");
+                let _src = db.get_source_by_id(SID).expect("source");
+                if let Some(prev) = db.get_setting::<String>("last_channel_id").expect("setting") {
+                    if prev != ch.id {
+                        db.set_setting("prev_channel_id", &prev).expect("prev");
+                    }
+                }
+                db.set_setting("last_channel_id", &ch.id).expect("last");
+                db.record_recent_channel(&ch.id, gen::T0_MS).expect("recent");
+            },
+        )
+    };
+    report(&mut out, "zap_db_during_replace_M", ms, format!("{runs} catalogue replaces alongside"));
+
+    // 50 threads toggling the watchlist while an S guide import loops (P2-11 target: p99 <= 30 ms).
+    let xml = common::xmltv_file(&b.dir.path().to_path_buf(), gen::S);
+    let stop = Arc::new(AtomicBool::new(false));
+    let importer = {
+        let (db, stop, xml) = (Arc::clone(&db), Arc::clone(&stop), xml.clone());
+        std::thread::spawn(move || {
+            let mut runs = 0u32;
+            while !stop.load(Ordering::Relaxed) {
+                common::import_epg(&db, &xml, gen::S);
+                runs += 1;
+            }
+            runs
+        })
+    };
+    std::thread::sleep(Duration::from_millis(300));
+    let workers: Vec<_> = (0..50)
+        .map(|w| {
+            let db = Arc::clone(&db);
+            std::thread::spawn(move || {
+                let entry = VodWatchlistEntry {
+                    item_key: format!("m3u:bench:{w}"),
+                    source_id: SID.into(),
+                    kind: "movie".into(),
+                    title: format!("Bench Movie {w}"),
+                    poster_url: String::new(),
+                    year: "2020".into(),
+                    rating: String::new(),
+                    added_at_ms: gen::T0_MS,
+                };
+                let mut ms = Vec::with_capacity(40);
+                for _ in 0..40 {
+                    let t0 = Instant::now();
+                    db.toggle_watchlist(&entry).expect("toggle");
+                    ms.push(t0.elapsed().as_secs_f64() * 1e3);
+                }
+                ms
+            })
+        })
+        .collect();
+    let ms: Vec<f64> = workers.into_iter().flat_map(|w| w.join().expect("worker")).collect();
+    stop.store(true, Ordering::Relaxed);
+    let runs = importer.join().expect("importer");
+    report(&mut out, "toggle_50_parallel_during_import", ms, format!("{runs} S guide imports alongside"));
+
+    // The guide window while searches run back to back (P2-04 target: p99 <= 20 ms).
+    let tvg: Vec<String> = gen::tvg_ids(gen::M).into_iter().skip(1000).take(30).collect();
+    let now = gen::T0_MS + 3_600_000;
+    let (ms, runs) = {
+        let db_bg = Arc::clone(&db);
+        let db = Arc::clone(&db);
+        under_load(
+            move || {
+                for q in ["a", "news", "zzqxv"] {
+                    db_bg.unified_search(q, &[], now, 40).expect("search");
+                }
+            },
+            2000,
+            Duration::from_secs(15),
+            move |_| {
+                db.query_epg_window_shifted(&tvg, now, now + 4 * 3_600_000, 0).expect("window");
+            },
+        )
+    };
+    report(&mut out, "epg_window_during_search_M", ms, format!("{runs} search rounds alongside"));
+
+    let target = std::env::var("CARGO_TARGET_DIR").map(std::path::PathBuf::from).unwrap_or_else(|_| std::path::PathBuf::from("target"));
+    std::fs::create_dir_all(&target).ok();
+    std::fs::write(target.join("bench-tails.json"), serde_json::to_string_pretty(&serde_json::Value::Object(out)).unwrap()).expect("write tails");
+}

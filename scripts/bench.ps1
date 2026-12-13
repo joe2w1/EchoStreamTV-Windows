@@ -3,7 +3,7 @@
   Runs the Criterion benchmarks (P2-01) and compares them with the stored baseline.
 
 .DESCRIPTION
-  Builds and runs the parse, db and search benches (feature perf-fixtures: the database key is a
+  Builds and runs the parse, db, search and tails benches (feature perf-fixtures: the database key is a
   throwaway one, the Credential Manager is never used). Collects each benchmark's median and:
     - writes src-tauri\benches\bench-baseline.json if there is none (or with -UpdateBaseline);
     - otherwise compares, and exits 1 if any benchmark is more than -Threshold slower (15%) and
@@ -26,7 +26,7 @@ param(
     [switch]$UpdateBaseline,
     [double]$Threshold = 0.15,
     [double]$MinDeltaMs = 0.05,
-    [string[]]$Bench = @('parse', 'db', 'search')
+    [string[]]$Bench = @('parse', 'db', 'search', 'tails')
 )
 
 $ErrorActionPreference = 'Stop'
@@ -63,6 +63,11 @@ Get-ChildItem -Path $criterionDir -Recurse -Filter 'estimates.json' |
         $est = Get-Content -Raw -Path $_.FullName | ConvertFrom-Json
         $results[$meta.full_id] = [math]::Round($est.median.point_estimate / 1e6, 4)
     }
+# The tails bench (p50/p95/p99 under load) writes its own file.
+$tailsPath = Join-Path $crate 'target\bench-tails.json'
+if ((Test-Path $tailsPath) -and (Get-Item $tailsPath).LastWriteTime -ge $started) {
+    (Get-Content -Raw -Path $tailsPath | ConvertFrom-Json).PSObject.Properties | Sort-Object Name | ForEach-Object { $results[$_.Name] = [double]$_.Value }
+}
 if ($results.Count -eq 0) { throw "no benchmark results found under $criterionDir" }
 
 $cpu = (Get-CimInstance Win32_Processor | Select-Object -First 1)
