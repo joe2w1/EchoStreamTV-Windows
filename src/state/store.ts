@@ -218,6 +218,8 @@ class Store {
   private listeners = new Set<{ fn: Listener; keys?: Set<keyof AppStoreState> }>();
   private channelById = new Map<string, ChannelItem>();
   private modalClosers: { id: string; onClose?: () => void }[] = [];
+  /** When the last catalogue reload started (a `catalog-updated` older than this is covered). */
+  lastCatalogReloadAt = 0;
 
   get(): AppStoreState {
     return this.state;
@@ -415,6 +417,7 @@ class Store {
   }
 
   async reloadCatalogData(): Promise<void> {
+    this.lastCatalogReloadAt = Date.now();
     const activeChannelId = this.state.currentChannelId ?? this.state.telemetry.channelId;
     const [sources, groups, channels, recentIds, reminders, recordings, bundle] = await Promise.all([
       api.listSources(),

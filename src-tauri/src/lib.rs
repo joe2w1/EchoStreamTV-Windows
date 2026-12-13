@@ -10,6 +10,7 @@ pub mod perf;
 pub mod player;
 pub mod recording;
 pub mod relay;
+pub mod scheduler;
 pub mod security;
 pub mod teardown;
 
@@ -211,126 +212,16 @@ pub fn run() {
                 _ => {}
             });
 
-            if !installer_setup_mode {
-                let db_for_warm = Arc::clone(&db);
-                let http_for_warm = http;
-                let player_for_warm = Arc::clone(&player);
-                let creds_cache_for_warm = Arc::clone(&creds_cache);
-                let jobs_for_warm = Arc::clone(&jobs);
-                tauri::async_runtime::spawn(async move {
-                    tokio::time::sleep(Duration::from_secs(20)).await;
-                    let sources = match tokio::task::spawn_blocking({
-                        let db = Arc::clone(&db_for_warm);
-                        move || db.list_sources()
-                    })
-                    .await
-                    {
-                        Ok(Ok(s)) => s,
-                        _ => return,
-                    };
-
-                    let now_ms = chrono::Utc::now().timestamp_millis();
-                    const VOD_CACHE_TTL_MS: i64 = 86_400_000;
-
-                    for src in sources {
-                        if !src.is_active || src.source_type != crate::models::SourceType::Xtream {
-                            continue;
-                        }
-                        let creds = {
-                            let cached = creds_cache_for_warm
-                                .read()
-                                .get(&src.id)
-                                .map(|z| z.clone_inner());
-                            if let Some(c) = cached {
-                                Some(c)
-                            } else {
-                                let sid = src.id.clone();
-                                let loaded = tokio::task::spawn_blocking(move || {
-                                    crate::security::vault::load_source_credentials(&sid)
-                                })
-                                .await
-                                .ok()
-                                .and_then(|r| r.ok())
-                                .flatten();
-                                if let Some(ref c) = loaded {
-                                    creds_cache_for_warm.write().insert(
-                                        src.id.clone(),
-                                        ZeroizingSourceCredentials::new(c.clone()),
-                                    );
-                                }
-                                loaded
-                            }
-                        };
-                        let Some(crate::models::SourceCredentials::Xtream(xc)) = creds else {
-                            continue;
-                        };
-
-                        for is_series in [false, true] {
-                            let synced_at = tokio::task::spawn_blocking({
-                                let db = Arc::clone(&db_for_warm);
-                                let sid = src.id.clone();
-                                move || db.get_xtream_vod_cache_synced_at(&sid, is_series)
-                            })
-                            .await
-                            .ok()
-                            .and_then(|r| r.ok())
-                            .flatten();
-
-                            let is_stale = match synced_at {
-                                Some(ts) => now_ms - ts >= VOD_CACHE_TTL_MS,
-                                None => true,
-                            };
-                            if is_stale {
-                                let label = if is_series { "Series" } else { "Movies" };
-                                // Through the single-flight VOD sync (P2-05): if a refresh or the
-                                // VOD view is already syncing this list, wait for it.
-                                match commands::sync_vod_single(
-                                    &jobs_for_warm,
-                                    &http_for_warm,
-                                    Arc::clone(&db_for_warm),
-                                    &src.id,
-                                    &src.name,
-                                    &xc,
-                                    &src.user_agent,
-                                    &src.referrer,
-                                    is_series,
-                                    now_ms,
-                                )
-                                .await
-                                {
-                                    Ok(commands::VodSyncRun::Joined(o)) => {
-                                        player_for_warm.push_log(&format!(
-                                            "Background VOD {} warm for '{}': joined a running sync ({:?})",
-                                            label, src.name, o.state
-                                        ));
-                                        if o.state == crate::jobs::JobState::Cancelled {
-                                            break; // as the post-sync does: a cancel stops this source's VOD sync
-                                        }
-                                    }
-                                    Ok(commands::VodSyncRun::Synced(cats, titles)) => {
-                                        player_for_warm.push_log(&format!(
-                                            "Background VOD {} warm for '{}': {} categories, {} titles",
-                                            label, src.name, cats, titles
-                                        ));
-                                    }
-                                    Err(crate::error::AppError::Cancelled) => {
-                                        player_for_warm.push_log(&format!(
-                                            "Background VOD {} warm cancelled for '{}'; kept the previous list",
-                                            label, src.name
-                                        ));
-                                        break; // a cancelled VOD sync stops this source's remaining VOD sync
-                                    }
-                                    Err(e) => {
-                                        player_for_warm.push_log(&format!(
-                                            "Background VOD {} warm failed for '{}': {}",
-                                            label, src.name, e
-                                        ));
-                                    }
-                                }
-                            }
-                        }
-                    }
+            // Auto-refresh and VOD freshness run in the backend (P2-06); the renderer only
+            // reloads when `catalog-updated` arrives.
+            {
+                let app_for_updates = app.handle().clone();
+                jobs.on_catalog_updated(move |ev| {
+                    let _ = tauri::Emitter::emit(&app_for_updates, "catalog-updated", ev);
                 });
+            }
+            if !installer_setup_mode {
+                crate::scheduler::spawn(app.handle().clone());
             }
 
             Ok(())

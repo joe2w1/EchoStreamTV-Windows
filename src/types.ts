@@ -297,6 +297,13 @@ export interface VodSeriesDetail {
   seasons: VodSeason[];
 }
 
+/** Sent after a refresh, guide import or VOD sync commits (P2-06). */
+export interface CatalogUpdated {
+  sourceId: string;
+  /** "channels" (catalogue, M3U VOD included), "guide", "movies" or "series". */
+  kinds: string[];
+}
+
 /** Progress of a long-running job (P2-12): a catalogue refresh, guide sync or VOD sync. */
 export interface JobEvent {
   jobId: number;
