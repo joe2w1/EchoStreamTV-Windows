@@ -103,6 +103,57 @@ impl DvrManager {
         }
     }
 
+    /// Rows left in `recording` by a crash or a killed process (P1-19). Each becomes `partial` if
+    /// its file holds data, else `failed`, with bytesWritten set to the file's real size. If the
+    /// recording's window is still open, a continuation row (`<id>-part2`, `-part3`, ...) is
+    /// scheduled from now to the same end, and the scheduler's first tick starts it. Call before
+    /// `spawn_scheduler`. Returns (rows reconciled, continuations scheduled).
+    pub fn reconcile_interrupted(&self) -> (usize, usize) {
+        let Ok(items) = self.db.list_recordings() else {
+            return (0, 0);
+        };
+        let mut taken: std::collections::HashSet<String> = items.iter().map(|i| i.id.clone()).collect();
+        let now = now_ms();
+        let (mut reconciled, mut continued) = (0, 0);
+        for item in items.iter().filter(|i| i.state == "recording") {
+            let size = if item.file_path.trim().is_empty() {
+                0
+            } else {
+                std::fs::metadata(&item.file_path).map(|m| m.len()).unwrap_or(0)
+            };
+            let state = if size > 0 { "partial" } else { "failed" };
+            if self
+                .db
+                .update_recording_progress(&item.id, state, size, "app closed during recording")
+                .is_ok()
+            {
+                reconciled += 1;
+            }
+            if now >= item.stop_utc_ms || item.stream_url.is_empty() {
+                continue;
+            }
+            let (base, part) = split_part_suffix(&item.id);
+            let mut next_part = part + 1;
+            while taken.contains(&format!("{base}-part{next_part}")) {
+                next_part += 1;
+            }
+            let mut next = item.clone();
+            next.id = format!("{base}-part{next_part}");
+            next.title = format!("{} (part {next_part})", strip_part_title(&item.title));
+            next.start_utc_ms = now;
+            next.state = "scheduled".into();
+            next.file_path = String::new();
+            next.bytes_written = 0;
+            next.position_ms = 0;
+            next.note = format!("continues an interrupted recording ({})", item.id);
+            if self.db.upsert_recording(&next).is_ok() {
+                taken.insert(next.id);
+                continued += 1;
+            }
+        }
+        (reconciled, continued)
+    }
+
     pub fn spawn_scheduler(self: &Arc<Self>) -> tauri::async_runtime::JoinHandle<()> {
         let mgr = Arc::clone(self);
         tauri::async_runtime::spawn(async move {
@@ -357,6 +408,27 @@ async fn remove_file_with_retry(p: &std::path::Path) -> AppResult<()> {
     }
 }
 
+/// `rec-part3` -> (`rec`, 3); `rec` -> (`rec`, 1).
+fn split_part_suffix(id: &str) -> (&str, u32) {
+    if let Some(pos) = id.rfind("-part") {
+        if let Ok(n) = id[pos + 5..].parse::<u32>() {
+            return (&id[..pos], n);
+        }
+    }
+    (id, 1)
+}
+
+/// `News (part 2)` -> `News`.
+fn strip_part_title(title: &str) -> &str {
+    if let Some(pos) = title.rfind(" (part ") {
+        let tail = &title[pos + 7..];
+        if tail.ends_with(')') && tail[..tail.len() - 1].parse::<u32>().is_ok() {
+            return &title[..pos];
+        }
+    }
+    title
+}
+
 fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -387,4 +459,87 @@ pub fn safe_recording_filename(title: &str, channel_name: &str, start_utc_ms: i6
     }
     let trimmed = safe.trim_end_matches(['.', ' ']);
     format!("{trimmed}.ts")
+}
+
+
+#[cfg(test)]
+mod reconcile_tests {
+    use super::*;
+
+    fn rec(id: &str, title: &str, state: &str, file: &str, start: i64, stop: i64) -> RecordingItem {
+        RecordingItem {
+            id: id.into(),
+            channel_id: "s1:1".into(),
+            source_id: "s1".into(),
+            channel_name: "News 24".into(),
+            title: title.into(),
+            start_utc_ms: start,
+            stop_utc_ms: stop,
+            state: state.into(),
+            file_path: file.into(),
+            bytes_written: 1,
+            note: String::new(),
+            position_ms: 0,
+            stream_url: "http://tv.test/live/a.ts".into(),
+            has_stream: true,
+            user_agent: String::new(),
+            referrer: String::new(),
+        }
+    }
+
+    #[test]
+    fn interrupted_rows_are_settled_and_open_windows_continue() {
+        let dir = std::env::temp_dir().join(format!("echo-p119-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let with_data = dir.join("with-data.ts");
+        std::fs::write(&with_data, vec![0u8; 4096]).unwrap();
+        let empty = dir.join("empty.ts");
+        std::fs::write(&empty, b"").unwrap();
+
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let now = now_ms();
+        // Open window, file has data: partial + continuation.
+        db.upsert_recording(&rec("r1", "Match", "recording", with_data.to_str().unwrap(), now - 60_000, now + 600_000)).unwrap();
+        // Open window, empty file, already a part 2: failed + part 3 (part 3 already taken -> part 4).
+        db.upsert_recording(&rec("r2-part2", "Talk (part 2)", "recording", empty.to_str().unwrap(), now - 60_000, now + 600_000)).unwrap();
+        db.upsert_recording(&rec("r2-part3", "Talk (part 3)", "done", "", now - 60_000, now + 600_000)).unwrap();
+        // Window over, no file: failed, no continuation.
+        db.upsert_recording(&rec("r3", "Old", "recording", "", now - 600_000, now - 60_000)).unwrap();
+        // Untouched states.
+        db.upsert_recording(&rec("r4", "Done", "done", "", now - 600_000, now - 60_000)).unwrap();
+
+        let dvr = DvrManager::new(Arc::clone(&db), dir.clone(), LiveShare::new());
+        assert_eq!(dvr.reconcile_interrupted(), (3, 2));
+
+        let all = db.list_recordings().unwrap();
+        let get = |id: &str| all.iter().find(|r| r.id == id).cloned();
+        let r1 = get("r1").unwrap();
+        assert_eq!((r1.state.as_str(), r1.bytes_written), ("partial", 4096));
+        assert_eq!(r1.note, "app closed during recording");
+        assert_eq!(get("r2-part2").unwrap().state, "failed");
+        assert_eq!(get("r3").unwrap().state, "failed");
+        assert_eq!(get("r4").unwrap().state, "done");
+        assert!(all.iter().all(|r| r.state != "recording"));
+
+        let c1 = get("r1-part2").expect("continuation of r1");
+        assert_eq!((c1.state.as_str(), c1.title.as_str()), ("scheduled", "Match (part 2)"));
+        assert_eq!(c1.stop_utc_ms, r1.stop_utc_ms);
+        assert!(c1.start_utc_ms >= now && c1.file_path.is_empty() && c1.stream_url == r1.stream_url);
+        let c2 = get("r2-part4").expect("continuation of r2-part2 skips the taken part 3");
+        assert_eq!(c2.title, "Talk (part 4)");
+        assert!(get("r3-part2").is_none());
+
+        // A second run finds nothing left to do.
+        assert_eq!(dvr.reconcile_interrupted(), (0, 0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn part_suffixes_parse() {
+        assert_eq!(split_part_suffix("rec_1-part3"), ("rec_1", 3));
+        assert_eq!(split_part_suffix("rec_1"), ("rec_1", 1));
+        assert_eq!(split_part_suffix("rec-partx"), ("rec-partx", 1));
+        assert_eq!(strip_part_title("News (part 2)"), "News");
+        assert_eq!(strip_part_title("News (part two)"), "News (part two)");
+    }
 }

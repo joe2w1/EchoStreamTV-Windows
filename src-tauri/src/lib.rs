@@ -108,6 +108,11 @@ pub fn run() {
                 app_data_dir()?.join("recordings"),
                 Arc::clone(&live_share),
             );
+            // Rows a crash or a killed process left in `recording` (P1-19), before the first tick.
+            let (reconciled, continued) = dvr.reconcile_interrupted();
+            if reconciled > 0 {
+                eprintln!("DVR: {reconciled} interrupted recording(s) settled, {continued} continued");
+            }
             dvr.spawn_scheduler();
 
             let player = PlayerManager::new(
