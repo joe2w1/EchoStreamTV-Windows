@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use parking_lot::{Mutex, MutexGuard};
 use std::time::Instant;
 
@@ -22,8 +22,50 @@ use crate::security::vault;
 
 pub struct Database {
     writer: Mutex<Connection>,
+    /// Reader 0 is kept for short interactive lookups (`read_conn_interactive`); searches and
+    /// lists use readers 1.. (`read_conn`), so a slow search never queues a zap or the guide
+    /// window behind it (P2-04).
     readers: Vec<Mutex<Connection>>,
     read_idx: AtomicUsize,
+    /// Interactive writers waiting for the writer right now; bulk writers let them go first
+    /// (P2-11).
+    interactive_waiting: AtomicUsize,
+    /// Set by the app teardown: new bulk transactions are refused so the writer drains.
+    bulk_closed: AtomicBool,
+}
+
+thread_local! {
+    /// Readers this thread holds right now (bit i = reader i), so a nested read never blocks on
+    /// a reader its own thread already has.
+    static HELD_READERS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// A read connection. Dereferences to `Connection`; dropping it releases the reader.
+pub(crate) struct ReadGuard<'a> {
+    guard: MutexGuard<'a, Connection>,
+    bit: u32,
+}
+
+impl<'a> ReadGuard<'a> {
+    fn held(i: usize, guard: MutexGuard<'a, Connection>) -> Self {
+        let bit = 1u32 << i;
+        HELD_READERS.with(|h| h.set(h.get() | bit));
+        ReadGuard { guard, bit }
+    }
+}
+
+impl std::ops::Deref for ReadGuard<'_> {
+    type Target = Connection;
+    fn deref(&self) -> &Connection {
+        &self.guard
+    }
+}
+
+impl Drop for ReadGuard<'_> {
+    fn drop(&mut self) {
+        let bit = self.bit;
+        HELD_READERS.with(|h| h.set(h.get() & !bit));
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -80,14 +122,18 @@ impl Database {
                 path,
                 OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
             )?;
-            rconn.execute_batch(
+            // 16 MB page cache per reader: with the writer's 64 MB the ceiling is 128 MB. The
+            // interactive reader keeps temporary b-trees in memory (tiny); the search readers put
+            // their sorts and DISTINCTs in temporary files instead of the heap (P2-04).
+            let temp_store = if readers.is_empty() { "MEMORY" } else { "FILE" };
+            rconn.execute_batch(&format!(
                 "PRAGMA query_only = ON;
-                 PRAGMA cache_size = -64000;
-                 PRAGMA temp_store = MEMORY;
+                 PRAGMA cache_size = -16000;
+                 PRAGMA temp_store = {temp_store};
                  PRAGMA mmap_size = 268435456;
                  PRAGMA busy_timeout = 5000;
-                 PRAGMA foreign_keys = ON;",
-            )?;
+                 PRAGMA foreign_keys = ON;"
+            ))?;
             readers.push(Mutex::new(rconn));
         }
 
@@ -95,6 +141,8 @@ impl Database {
             writer: Mutex::new(writer),
             readers,
             read_idx: AtomicUsize::new(0),
+            interactive_waiting: AtomicUsize::new(0),
+            bulk_closed: AtomicBool::new(false),
         })
     }
 
@@ -109,20 +157,99 @@ impl Database {
             writer: Mutex::new(writer),
             readers: Vec::new(),
             read_idx: AtomicUsize::new(0),
+            interactive_waiting: AtomicUsize::new(0),
+            bulk_closed: AtomicBool::new(false),
         })
     }
 
-    fn read_conn(&self) -> MutexGuard<'_, Connection> {
+    /// The writer for short user-facing writes (watchlist, resume, settings, reminders,
+    /// recordings, edits, zap bookkeeping). While one waits, bulk writers hold back between
+    /// their transactions, so it waits for at most one bulk transaction (P2-11).
+    pub(crate) fn write_interactive(&self) -> MutexGuard<'_, Connection> {
+        if let Some(g) = self.writer.try_lock() {
+            return g;
+        }
+        self.interactive_waiting.fetch_add(1, Ordering::SeqCst);
+        let g = self.writer.lock();
+        self.interactive_waiting.fetch_sub(1, Ordering::SeqCst);
+        g
+    }
+
+    /// The writer for one transaction of a bulk job (catalogue replace, guide or VOD staging
+    /// and commit, FTS rebuild, source delete). Lets waiting interactive writers go first, and
+    /// is refused once the teardown has closed the bulk lane (P2-11).
+    pub(crate) fn write_bulk(&self) -> AppResult<MutexGuard<'_, Connection>> {
+        let yield_until = Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            if self.bulk_closed.load(Ordering::SeqCst) {
+                return Err(crate::error::AppError::Invalid("the app is closing; import stopped".into()));
+            }
+            // Interactive writers first; bounded so a burst of them cannot stall an import.
+            while self.interactive_waiting.load(Ordering::SeqCst) > 0 && Instant::now() < yield_until {
+                std::thread::sleep(std::time::Duration::from_micros(200));
+            }
+            let g = self.writer.lock();
+            if self.interactive_waiting.load(Ordering::SeqCst) > 0 && Instant::now() < yield_until {
+                drop(g); // one queued while this job waited for the lock: let it in first
+                continue;
+            }
+            return Ok(g);
+        }
+    }
+
+    /// Teardown (P1-21): refuse new bulk transactions so the writer drains; a job in the middle
+    /// of a transaction finishes it and stops at its next one.
+    pub fn close_bulk_lane(&self) {
+        self.bulk_closed.store(true, Ordering::SeqCst);
+    }
+
+    /// A reader for searches, lists and other longer reads: the first free one of readers 1..,
+    /// starting at a round-robin index. Blocks only when all of them are busy (P2-04).
+    pub(crate) fn read_conn(&self) -> ReadGuard<'_> {
+        let n = self.readers.len();
+        if n <= 1 {
+            return self.acquire_reader(&[0]);
+        }
+        let start = self.read_idx.fetch_add(1, Ordering::Relaxed);
+        let order: Vec<usize> = (0..n - 1).map(|k| 1 + (start + k) % (n - 1)).collect();
+        self.acquire_reader(&order)
+    }
+
+    /// A reader for short lookups on interactive paths (play, PIN checks, guide window,
+    /// settings): reader 0, or any free search reader if reader 0 is busy (P2-04).
+    pub(crate) fn read_conn_interactive(&self) -> ReadGuard<'_> {
+        let order: Vec<usize> = (0..self.readers.len()).collect();
+        self.acquire_reader(&order)
+    }
+
+    /// Takes the first free reader in `order`; if all are busy, waits for the first one this
+    /// thread does not already hold. Without readers (in-memory databases) reads use the writer.
+    fn acquire_reader(&self, order: &[usize]) -> ReadGuard<'_> {
         if self.readers.is_empty() {
-            self.writer.lock()
-        } else {
-            let idx = self.read_idx.fetch_add(1, Ordering::Relaxed) % self.readers.len();
-            self.readers[idx].lock()
+            return ReadGuard { guard: self.writer.lock(), bit: 0 };
+        }
+        let held = HELD_READERS.with(|h| h.get());
+        for &i in order {
+            if held & (1 << i) == 0 {
+                if let Some(g) = self.readers[i].try_lock() {
+                    return ReadGuard::held(i, g);
+                }
+            }
+        }
+        let wait_on = order
+            .iter()
+            .copied()
+            .chain(0..self.readers.len())
+            .find(|&i| held & (1 << i) == 0);
+        match wait_on {
+            Some(i) => ReadGuard::held(i, self.readers[i].lock()),
+            // This thread holds every reader (deep nesting): read through the writer.
+            None => ReadGuard { guard: self.writer.lock(), bit: 0 },
         }
     }
 
     pub fn upsert_source(&self, s: &SourceSummary) -> AppResult<()> {
-        let conn = self.writer.lock();
+        let conn = self.write_interactive();
         if s.is_primary {
             conn.execute("UPDATE sources SET is_primary = 0 WHERE id != ?1", params![s.id])?;
         }
@@ -179,7 +306,22 @@ impl Database {
         Ok(max_slot.map(|v| v + 1).unwrap_or(0))
     }
 
+    /// Source rows only, with the channel and VOD counts stored at the end of each refresh: no
+    /// scan of `channels`, `vod_items` or `xtream_vod_titles` (P2-03).
     pub fn list_sources(&self) -> AppResult<Vec<SourceSummary>> {
+        let conn = self.read_conn_interactive();
+        let mut stmt = conn.prepare_cached(SOURCE_META_LIST_SQL)?;
+        let rows = stmt.query_map([], map_source_summary_row)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// Settings only: counts every source's channels and VOD titles live. Playback and search
+    /// use `list_sources`, which reads the counts stored at the end of each refresh (P2-03).
+    pub fn list_sources_with_counts(&self) -> AppResult<Vec<SourceSummary>> {
         let conn = self.read_conn();
         let mut stmt = conn.prepare_cached(
             r#"
@@ -209,7 +351,7 @@ impl Database {
     }
 
     pub fn update_source_epg_flag(&self, source_id: &str, has_epg: bool) -> AppResult<()> {
-        let conn = self.writer.lock();
+        let conn = self.write_interactive();
         conn.execute(
             "UPDATE sources SET has_epg_url = ?2 WHERE id = ?1",
             params![source_id, has_epg as i32],
@@ -224,7 +366,7 @@ impl Database {
         max_connections: Option<i32>,
         server_offset_sec: i32,
     ) -> AppResult<()> {
-        let conn = self.writer.lock();
+        let conn = self.write_interactive();
         conn.execute(
             "UPDATE sources SET expiry_epoch = ?2, max_connections = ?3, server_offset_sec = ?4 WHERE id = ?1",
             params![source_id, expiry_epoch, max_connections, server_offset_sec],
@@ -235,7 +377,7 @@ impl Database {
     /// Per-source "Trust anyway" for an untrusted certificate (P1-31). Kept out of
     /// `upsert_source`, so a refresh or edit never changes it.
     pub fn set_source_insecure_tls(&self, source_id: &str, allow: bool) -> AppResult<bool> {
-        let conn = self.writer.lock();
+        let conn = self.write_interactive();
         let n = conn.execute(
             "UPDATE sources SET allow_insecure_tls = ?2 WHERE id = ?1",
             params![source_id, allow as i32],
@@ -243,27 +385,10 @@ impl Database {
         Ok(n > 0)
     }
 
+    /// One source row with its stored counts (P2-03): the zap path's only source lookup.
     pub fn get_source_by_id(&self, source_id: &str) -> AppResult<Option<SourceSummary>> {
-        let conn = self.read_conn();
-        let mut stmt = conn.prepare_cached(
-            r#"
-            SELECT s.id, s.name, s.source_type, s.display_host, s.slot, s.is_active,
-                   s.is_primary, s.epg_offset_minutes, s.user_agent, s.referrer,
-                   s.last_sync_ms, s.expiry_epoch, s.max_connections, s.server_offset_sec,
-                   s.has_epg_url,
-                   COALESCE(cc.cnt, 0) AS ch_count,
-                   COALESCE(vc.cnt, 0) + COALESCE(xc.cnt, 0) AS vod_count,
-                   s.allow_insecure_tls
-            FROM sources s
-            LEFT JOIN (SELECT source_id, COUNT(*) AS cnt FROM channels GROUP BY source_id) cc
-                ON cc.source_id = s.id
-            LEFT JOIN (SELECT source_id, COUNT(*) AS cnt FROM vod_items GROUP BY source_id) vc
-                ON vc.source_id = s.id
-            LEFT JOIN (SELECT source_id, COUNT(DISTINCT is_series || ':' || id) AS cnt FROM xtream_vod_titles GROUP BY source_id) xc
-                ON xc.source_id = s.id
-            WHERE s.id = ?1
-            "#,
-        )?;
+        let conn = self.read_conn_interactive();
+        let mut stmt = conn.prepare_cached(SOURCE_META_BY_ID_SQL)?;
         let res = stmt.query_row(params![source_id], map_source_summary_row).optional()?;
         Ok(res)
     }
@@ -273,7 +398,7 @@ impl Database {
     }
 
     pub fn delete_source(&self, source_id: &str) -> AppResult<()> {
-        let mut conn = self.writer.lock();
+        let mut conn = self.write_bulk()?;
         let tx = conn.transaction()?;
         tx.execute("DELETE FROM channels_fts WHERE source_id = ?1", params![source_id])?;
         tx.execute("DELETE FROM vod_fts WHERE source_id = ?1", params![source_id])?;
@@ -284,7 +409,7 @@ impl Database {
     }
 
     pub fn set_source_active(&self, source_id: &str, active: bool) -> AppResult<()> {
-        let conn = self.writer.lock();
+        let conn = self.write_interactive();
         if !active {
             let other_active: i64 = conn.query_row(
                 "SELECT COUNT(*) FROM sources WHERE is_active = 1 AND id != ?1",
@@ -305,7 +430,7 @@ impl Database {
     }
 
     pub fn set_source_primary(&self, source_id: &str) -> AppResult<()> {
-        let mut conn = self.writer.lock();
+        let mut conn = self.write_interactive();
         let tx = conn.transaction()?;
         tx.execute("UPDATE sources SET is_primary = 0", [])?;
         tx.execute(
@@ -354,7 +479,7 @@ impl Database {
         let (prev_group_hidden, prev_hls_fallback) = self.load_preserved_catalog_flags(source_id)?;
         let encrypted_urls = encrypt_channel_urls(channels)?;
 
-        let mut conn = self.writer.lock();
+        let mut conn = self.write_bulk()?;
         let tx = conn.transaction()?;
         insert_groups_and_channels_tx(
             &tx,
@@ -369,6 +494,7 @@ impl Database {
             "UPDATE sources SET last_sync_ms = ?2 WHERE id = ?1",
             params![source_id, sync_ms],
         )?;
+        store_source_counts_tx(&tx, source_id)?;
         tx.commit()?;
         Ok(())
     }
@@ -390,7 +516,7 @@ impl Database {
             encrypted_vod_urls.push(vault::encrypt_db_secret(stored.as_bytes())?);
         }
 
-        let mut conn = self.writer.lock();
+        let mut conn = self.write_bulk()?;
         let tx = conn.transaction()?;
         insert_groups_and_channels_tx(
             &tx,
@@ -406,6 +532,7 @@ impl Database {
             "UPDATE sources SET last_sync_ms = ?2, has_epg_url = ?3 WHERE id = ?1",
             params![source_id, sync_ms, has_epg as i32],
         )?;
+        store_source_counts_tx(&tx, source_id)?;
         tx.commit()?;
         Ok(())
     }
@@ -485,7 +612,7 @@ impl Database {
     }
 
     pub fn set_group_hidden(&self, group_id: &str, hidden: bool) -> AppResult<()> {
-        let conn = self.writer.lock();
+        let conn = self.write_interactive();
         conn.execute(
             "UPDATE groups SET is_hidden = ?2 WHERE id = ?1",
             params![group_id, hidden as i32],
@@ -494,7 +621,7 @@ impl Database {
     }
 
     pub fn bulk_set_groups_hidden(&self, updates: &[(String, bool)]) -> AppResult<()> {
-        let mut conn = self.writer.lock();
+        let mut conn = self.write_interactive();
         let tx = conn.transaction()?;
         {
             let mut stmt = tx.prepare_cached("UPDATE groups SET is_hidden = ?2 WHERE id = ?1")?;
@@ -724,7 +851,7 @@ impl Database {
 
     pub fn get_channel_by_id(&self, channel_id: &str) -> AppResult<Option<ChannelItem>> {
         let name_cleanup = self.get_setting::<NameCleanupConfig>("name_cleanup")?.unwrap_or_default();
-        let conn = self.read_conn();
+        let conn = self.read_conn_interactive();
         let mut stmt = conn.prepare_cached(
             r#"
             SELECT c.id, c.source_id, c.group_id, c.group_title, c.provider_name, c.stream_id,
@@ -847,7 +974,7 @@ impl Database {
     }
 
     pub fn get_channel_raw_m3u_url(&self, channel_id: &str) -> AppResult<Option<String>> {
-        let conn = self.read_conn();
+        let conn = self.read_conn_interactive();
         let blob: Option<Option<Vec<u8>>> = conn
             .query_row(
                 "SELECT stream_url_dpapi FROM channels WHERE id = ?1",
@@ -865,7 +992,7 @@ impl Database {
     }
 
     pub fn get_channel_headers(&self, channel_id: &str) -> AppResult<(String, String)> {
-        let conn = self.read_conn();
+        let conn = self.read_conn_interactive();
         let row: Option<(String, String)> = conn
             .query_row(
                 "SELECT user_agent, http_referrer FROM channels WHERE id = ?1",
@@ -888,21 +1015,23 @@ impl Database {
             encrypted_urls.push(vault::encrypt_db_secret(stored.as_bytes())?);
         }
 
-        let mut conn = self.writer.lock();
+        let mut conn = self.write_bulk()?;
         let tx = conn.transaction()?;
         insert_m3u_vod_items_tx(&tx, source_id, items, &encrypted_urls)?;
+        store_source_counts_tx(&tx, source_id)?;
         tx.commit()?;
         Ok(())
     }
 
     pub fn clear_m3u_vod_items(&self, source_id: &str) -> AppResult<()> {
-        let mut conn = self.writer.lock();
+        let mut conn = self.write_bulk()?;
         let tx = conn.transaction()?;
         tx.execute(
             "DELETE FROM vod_fts WHERE source_id = ?1 AND origin = 'm3u'",
             params![source_id],
         )?;
         tx.execute("DELETE FROM vod_items WHERE source_id = ?1", params![source_id])?;
+        store_source_counts_tx(&tx, source_id)?;
         tx.commit()?;
         Ok(())
     }
@@ -1214,7 +1343,7 @@ impl Database {
     }
 
     pub fn get_m3u_vod_stream_url(&self, item_id: &str) -> AppResult<Option<(String, String, String)>> {
-        let conn = self.read_conn();
+        let conn = self.read_conn_interactive();
         let row: Option<(Vec<u8>, String, String)> = conn
             .query_row(
                 "SELECT stream_url_enc, user_agent, http_referrer FROM vod_items WHERE id = ?1",
@@ -1240,7 +1369,7 @@ impl Database {
     }
 
     pub fn unhide_all_channels_and_groups(&self) -> AppResult<usize> {
-        let mut conn = self.writer.lock();
+        let mut conn = self.write_interactive();
         let tx = conn.transaction()?;
         let g = tx.execute("UPDATE groups SET is_hidden = 0 WHERE is_hidden != 0", [])?;
         let c = tx.execute(
@@ -1302,7 +1431,7 @@ impl Database {
     }
 
     pub fn set_channel_hls_fallback(&self, channel_id: &str, enabled: bool) -> AppResult<()> {
-        let conn = self.writer.lock();
+        let conn = self.write_interactive();
         conn.execute(
             "UPDATE channels SET hls_audio_fallback = ?2 WHERE id = ?1",
             params![channel_id, enabled as i32],
@@ -1311,7 +1440,7 @@ impl Database {
     }
 
     pub fn upsert_channel_edit(&self, edit: &ChannelEditInput) -> AppResult<()> {
-        let conn = self.writer.lock();
+        let conn = self.write_interactive();
         let existing: Option<(bool, Option<i32>, bool, Option<String>, Option<i32>, bool)> = conn
             .query_row(
                 "SELECT is_favorite, favorite_order, is_hidden, custom_name, group_order, is_locked FROM channel_edits WHERE channel_ref = ?1",
@@ -1441,7 +1570,7 @@ impl Database {
         if ordered_refs.is_empty() {
             return Ok(());
         }
-        let mut conn = self.writer.lock();
+        let mut conn = self.write_interactive();
         let tx = conn.transaction()?;
         let sql = if scope == "favorite" {
             "INSERT INTO channel_edits (channel_ref, favorite_order)
@@ -1463,7 +1592,7 @@ impl Database {
     }
 
     pub fn clear_all_channel_locks(&self) -> AppResult<usize> {
-        let conn = self.writer.lock();
+        let conn = self.write_interactive();
         let count = conn.execute(
             "UPDATE channel_edits SET is_locked = 0 WHERE is_locked != 0",
             [],
@@ -1522,7 +1651,7 @@ impl Database {
 
     /// Whether any series of this source is locked.
     pub fn source_has_locked_series(&self, source_id: &str) -> AppResult<bool> {
-        let conn = self.read_conn();
+        let conn = self.read_conn_interactive();
         let prefix = format!("series:{source_id}:");
         Ok(conn
             .query_row(
@@ -1535,7 +1664,7 @@ impl Database {
     }
 
     pub fn is_vod_locked(&self, item_key: &str) -> AppResult<bool> {
-        let conn = self.read_conn();
+        let conn = self.read_conn_interactive();
         let exists: bool = conn
             .query_row(
                 "SELECT 1 FROM vod_locks WHERE item_key = ?1",
@@ -1548,7 +1677,7 @@ impl Database {
     }
 
     pub fn set_vod_locked(&self, item_key: &str, locked: bool) -> AppResult<()> {
-        let conn = self.writer.lock();
+        let conn = self.write_interactive();
         if locked {
             let now_ms = chrono::Utc::now().timestamp_millis();
             conn.execute(
@@ -1562,13 +1691,13 @@ impl Database {
     }
 
     pub fn clear_all_vod_locks(&self) -> AppResult<usize> {
-        let conn = self.writer.lock();
+        let conn = self.write_interactive();
         let count = conn.execute("DELETE FROM vod_locks", [])?;
         Ok(count)
     }
 
     pub fn get_channel_id_by_ref(&self, target_ref: &str) -> AppResult<Option<String>> {
-        let conn = self.read_conn();
+        let conn = self.read_conn_interactive();
         let mut stmt = conn.prepare_cached(
             "SELECT c.id, c.provider_name, c.stream_id, c.tvg_id, s.source_type, s.display_host
              FROM channels c
@@ -1648,7 +1777,7 @@ impl Database {
     }
 
     pub fn rebuild_channels_fts(&self) -> AppResult<()> {
-        let mut conn = self.writer.lock();
+        let mut conn = self.write_bulk()?;
         let tx = conn.transaction()?;
         rebuild_channels_fts_tx(&tx)?;
         tx.commit()?;
@@ -1679,7 +1808,7 @@ impl Database {
     }
 
     pub fn replace_epg_for_source(&self, source_id: &str, programs: &[EpgProgram]) -> AppResult<()> {
-        let mut conn = self.writer.lock();
+        let mut conn = self.write_bulk()?;
         let tx = conn.transaction()?;
         tx.execute("DELETE FROM epg_fts WHERE source_id = ?1", params![source_id])?;
         tx.execute(
@@ -1694,7 +1823,7 @@ impl Database {
     /// Starts staging a new guide for `source_id` in a TEMP table on the writer connection. The
     /// live guide is untouched until `commit_epg_stage`, so a failed download keeps it (P1-01).
     pub fn begin_epg_stage(&self, source_id: &str) -> AppResult<()> {
-        let conn = self.writer.lock();
+        let conn = self.write_bulk()?;
         conn.execute_batch(
             "CREATE TEMP TABLE IF NOT EXISTS epg_programs_stage (
                 id, source_id, channel_tvg_id, title, description,
@@ -1708,7 +1837,7 @@ impl Database {
         if programs.is_empty() {
             return Ok(());
         }
-        let mut conn = self.writer.lock();
+        let mut conn = self.write_bulk()?;
         let tx = conn.transaction()?;
         {
             let mut stmt = tx.prepare_cached(
@@ -1729,7 +1858,7 @@ impl Database {
 
     /// Replaces the live guide of `source_id` with the staged one in one transaction.
     pub fn commit_epg_stage(&self, source_id: &str) -> AppResult<usize> {
-        let mut conn = self.writer.lock();
+        let mut conn = self.write_bulk()?;
         let tx = conn.transaction()?;
         tx.execute("DELETE FROM epg_fts WHERE source_id = ?1", params![source_id])?;
         tx.execute("DELETE FROM epg_programs WHERE source_id = ?1", params![source_id])?;
@@ -1751,7 +1880,7 @@ impl Database {
     }
 
     pub fn discard_epg_stage(&self, source_id: &str) -> AppResult<()> {
-        let conn = self.writer.lock();
+        let conn = self.write_bulk()?;
         conn.execute_batch(
             "CREATE TEMP TABLE IF NOT EXISTS epg_programs_stage (
                 id, source_id, channel_tvg_id, title, description,
@@ -1764,7 +1893,7 @@ impl Database {
     /// Starts staging Xtream VOD titles in a TEMP table on the writer connection. The live
     /// tables are untouched until `commit_xtream_vod_stage` (P1-01).
     pub fn begin_xtream_vod_stage(&self, source_id: &str, is_series: bool) -> AppResult<()> {
-        let conn = self.writer.lock();
+        let conn = self.write_bulk()?;
         conn.execute_batch(XTREAM_VOD_STAGE_DDL)?;
         conn.execute(
             "DELETE FROM temp.xtream_vod_titles_stage WHERE source_id = ?1 AND is_series = ?2",
@@ -1784,7 +1913,7 @@ impl Database {
             return Ok(());
         }
         let is_series_i = is_series as i32;
-        let mut conn = self.writer.lock();
+        let mut conn = self.write_bulk()?;
         let tx = conn.transaction()?;
         {
             let mut stmt = tx.prepare_cached(
@@ -1824,7 +1953,7 @@ impl Database {
     ) -> AppResult<()> {
         let is_series_i = is_series as i32;
         let kind = if is_series { "series" } else { "movie" };
-        let mut conn = self.writer.lock();
+        let mut conn = self.write_bulk()?;
         conn.execute_batch(XTREAM_VOD_STAGE_DDL)?;
         let tx = conn.transaction()?;
         tx.execute(
@@ -1874,12 +2003,13 @@ impl Database {
             "DELETE FROM temp.xtream_vod_titles_stage WHERE source_id = ?1 AND is_series = ?2",
             params![source_id, is_series_i],
         )?;
+        store_source_counts_tx(&tx, source_id)?;
         tx.commit()?;
         Ok(())
     }
 
     pub fn discard_xtream_vod_stage(&self, source_id: &str, is_series: bool) -> AppResult<()> {
-        let conn = self.writer.lock();
+        let conn = self.write_bulk()?;
         conn.execute_batch(XTREAM_VOD_STAGE_DDL)?;
         conn.execute(
             "DELETE FROM temp.xtream_vod_titles_stage WHERE source_id = ?1 AND is_series = ?2",
@@ -1989,7 +2119,7 @@ impl Database {
 
     pub fn max_guide_shift_margin_ms(&self) -> AppResult<i64> {
         let global_min = self.get_display_settings()?.global_epg_offset_minutes as i64;
-        let conn = self.read_conn();
+        let conn = self.read_conn_interactive();
         let mut stmt = conn.prepare_cached(
             "SELECT s.epg_offset_minutes,
                     COALESCE(MAX(c.tvg_shift_minutes), 0),
@@ -2036,7 +2166,7 @@ impl Database {
         let m = margin_ms.abs();
         let lo = from_ms.saturating_sub(m);
         let hi = to_ms.saturating_add(m);
-        let conn = self.read_conn();
+        let conn = self.read_conn_interactive();
         let mut out = Vec::new();
         // Query in chunks to respect SQLite variable limit
         for chunk in deduped.chunks(400) {
@@ -2135,7 +2265,7 @@ impl Database {
     }
 
     pub fn record_recent_channel(&self, channel_id: &str, now_ms: i64) -> AppResult<()> {
-        let conn = self.writer.lock();
+        let conn = self.write_interactive();
         conn.execute(
             "INSERT INTO recents (channel_id, played_at_ms) VALUES (?1, ?2)
              ON CONFLICT(channel_id) DO UPDATE SET played_at_ms = excluded.played_at_ms",
@@ -2144,8 +2274,49 @@ impl Database {
         Ok(())
     }
 
+    /// Writes coalesced zap bookkeeping in one transaction (P2-02, see `bookkeeping`).
+    pub fn apply_zap_bookkeeping(
+        &self,
+        last: Option<&str>,
+        prev: Option<&str>,
+        recents: &[(String, i64)],
+        progress: &[WatchProgressOp],
+    ) -> AppResult<()> {
+        let mut conn = self.write_interactive();
+        let tx = conn.transaction()?;
+        for op in progress {
+            match op {
+                WatchProgressOp::Save(e) => upsert_watch_progress(&tx, e)?,
+                WatchProgressOp::Delete(k) => {
+                    tx.execute("DELETE FROM watch_progress WHERE item_key = ?1", params![k])?;
+                }
+            }
+        }
+        {
+            let mut set = tx.prepare_cached(
+                "INSERT INTO app_settings (key, value_json) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json",
+            )?;
+            if let Some(p) = prev {
+                set.execute(params!["prev_channel_id", serde_json::to_string(p)?])?;
+            }
+            if let Some(l) = last {
+                set.execute(params!["last_channel_id", serde_json::to_string(l)?])?;
+            }
+            let mut rec = tx.prepare_cached(
+                "INSERT INTO recents (channel_id, played_at_ms) VALUES (?1, ?2)
+                 ON CONFLICT(channel_id) DO UPDATE SET played_at_ms = excluded.played_at_ms",
+            )?;
+            for (c, t) in recents {
+                rec.execute(params![c, t])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn list_recent_channel_ids(&self, limit: usize) -> AppResult<Vec<String>> {
-        let conn = self.read_conn();
+        let conn = self.read_conn_interactive();
         let mut stmt = conn.prepare_cached(
             "SELECT channel_id FROM recents ORDER BY played_at_ms DESC LIMIT ?1",
         )?;
@@ -2158,52 +2329,12 @@ impl Database {
     }
 
     pub fn save_vod_resume(&self, entry: &VodResumeEntry) -> AppResult<()> {
-        let conn = self.writer.lock();
-        conn.execute(
-            r#"
-            INSERT INTO watch_progress (
-                item_key, source_id, kind, stream_id, ext, title, subtitle, poster_url,
-                position_sec, duration_sec, updated_at_ms, finished, series_id, season, episode
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
-            ON CONFLICT(item_key) DO UPDATE SET
-                source_id = excluded.source_id,
-                kind = CASE WHEN excluded.kind != '' THEN excluded.kind ELSE watch_progress.kind END,
-                stream_id = CASE WHEN excluded.stream_id != '' THEN excluded.stream_id ELSE watch_progress.stream_id END,
-                ext = CASE WHEN excluded.ext != '' THEN excluded.ext ELSE watch_progress.ext END,
-                title = CASE WHEN excluded.title != '' THEN excluded.title ELSE watch_progress.title END,
-                subtitle = CASE WHEN excluded.subtitle != '' THEN excluded.subtitle ELSE watch_progress.subtitle END,
-                poster_url = CASE WHEN excluded.poster_url != '' THEN excluded.poster_url ELSE watch_progress.poster_url END,
-                position_sec = excluded.position_sec,
-                duration_sec = excluded.duration_sec,
-                updated_at_ms = excluded.updated_at_ms,
-                finished = excluded.finished,
-                series_id = CASE WHEN excluded.series_id != '' THEN excluded.series_id ELSE watch_progress.series_id END,
-                season = CASE WHEN excluded.season != 0 THEN excluded.season ELSE watch_progress.season END,
-                episode = CASE WHEN excluded.episode != 0 THEN excluded.episode ELSE watch_progress.episode END
-            "#,
-            params![
-                entry.item_key,
-                entry.source_id,
-                if entry.kind.is_empty() { "movie" } else { entry.kind.as_str() },
-                entry.stream_id,
-                if entry.ext.is_empty() { "mp4" } else { entry.ext.as_str() },
-                entry.title,
-                entry.subtitle,
-                entry.poster_url,
-                entry.position_sec,
-                entry.duration_sec,
-                entry.updated_at_ms,
-                entry.finished as i32,
-                entry.series_id,
-                entry.season,
-                entry.episode,
-            ],
-        )?;
-        Ok(())
+        let conn = self.write_interactive();
+        upsert_watch_progress(&conn, entry)
     }
 
     pub fn get_vod_resume(&self, item_key: &str) -> AppResult<Option<VodResumeEntry>> {
-        let conn = self.read_conn();
+        let conn = self.read_conn_interactive();
         let res = conn
             .query_row(
                 "SELECT item_key, source_id, kind, stream_id, ext, title, subtitle, poster_url,
@@ -2269,7 +2400,7 @@ impl Database {
     }
 
     pub fn delete_watch_progress(&self, item_key: &str) -> AppResult<()> {
-        let conn = self.writer.lock();
+        let conn = self.write_interactive();
         conn.execute(
             "DELETE FROM watch_progress WHERE item_key = ?1",
             params![item_key],
@@ -2310,7 +2441,7 @@ impl Database {
         now_ms: i64,
     ) -> AppResult<()> {
         let payload_json = serde_json::to_string(value)?;
-        let conn = self.writer.lock();
+        let conn = self.write_interactive();
         conn.execute(
             "INSERT OR REPLACE INTO vod_details_cache (cache_key, source_id, kind, item_id, payload_json, cached_at_ms)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
@@ -3353,7 +3484,7 @@ impl Database {
     }
 
     pub fn toggle_watchlist(&self, entry: &VodWatchlistEntry) -> AppResult<bool> {
-        let conn = self.writer.lock();
+        let conn = self.write_interactive();
         let exists: bool = conn
             .query_row(
                 "SELECT 1 FROM vod_watchlist WHERE item_key = ?1",
@@ -3412,7 +3543,7 @@ impl Database {
     }
 
     pub fn add_reminder(&self, rem: &ReminderItem) -> AppResult<()> {
-        let conn = self.writer.lock();
+        let conn = self.write_interactive();
         conn.execute(
             "INSERT OR REPLACE INTO reminders (id, channel_id, channel_ref, channel_name, title, start_utc_ms, stop_utc_ms, fired)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
@@ -3455,19 +3586,19 @@ impl Database {
     }
 
     pub fn delete_reminder(&self, id: &str) -> AppResult<()> {
-        let conn = self.writer.lock();
+        let conn = self.write_interactive();
         conn.execute("DELETE FROM reminders WHERE id = ?1", params![id])?;
         Ok(())
     }
 
     pub fn mark_reminder_fired(&self, id: &str) -> AppResult<()> {
-        let conn = self.writer.lock();
+        let conn = self.write_interactive();
         conn.execute("UPDATE reminders SET fired = 1 WHERE id = ?1", params![id])?;
         Ok(())
     }
 
     pub fn prune_expired_reminders(&self, now_ms: i64) -> AppResult<usize> {
-        let conn = self.writer.lock();
+        let conn = self.write_interactive();
         let count = conn.execute("DELETE FROM reminders WHERE stop_utc_ms <= ?1", params![now_ms])?;
         Ok(count)
     }
@@ -3479,7 +3610,7 @@ impl Database {
         } else {
             Some(crate::security::vault::encrypt_db_secret(item.stream_url.as_bytes())?)
         };
-        let conn = self.writer.lock();
+        let conn = self.write_interactive();
         let now_ms = chrono::Utc::now().timestamp_millis();
         conn.execute(
             r#"
@@ -3546,7 +3677,7 @@ impl Database {
     }
 
     pub fn get_recording(&self, id: &str) -> AppResult<Option<crate::recording::RecordingItem>> {
-        let conn = self.read_conn();
+        let conn = self.read_conn_interactive();
         let res = conn
             .query_row(
                 "SELECT id, channel_id, source_id, channel_name, title, start_utc_ms, stop_utc_ms,
@@ -3568,7 +3699,7 @@ impl Database {
         bytes_written: u64,
         note: &str,
     ) -> AppResult<()> {
-        let conn = self.writer.lock();
+        let conn = self.write_interactive();
         conn.execute(
             "UPDATE recordings SET status = ?2, bytes_written = ?3, note = ?4 WHERE id = ?1",
             params![id, state, bytes_written as i64, note],
@@ -3577,14 +3708,14 @@ impl Database {
     }
 
     pub fn delete_recording(&self, id: &str) -> AppResult<()> {
-        let conn = self.writer.lock();
+        let conn = self.write_interactive();
         conn.execute("DELETE FROM recordings WHERE id = ?1", params![id])?;
         Ok(())
     }
 
     pub fn set_setting<T: serde::Serialize>(&self, key: &str, value: &T) -> AppResult<()> {
         let json = serde_json::to_string(value)?;
-        let conn = self.writer.lock();
+        let conn = self.write_interactive();
         conn.execute(
             "INSERT INTO app_settings (key, value_json) VALUES (?1, ?2)
              ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json",
@@ -3594,7 +3725,7 @@ impl Database {
     }
 
     pub fn get_setting<T: serde::de::DeserializeOwned>(&self, key: &str) -> AppResult<Option<T>> {
-        let conn = self.read_conn();
+        let conn = self.read_conn_interactive();
         let raw: Option<String> = conn
             .query_row(
                 "SELECT value_json FROM app_settings WHERE key = ?1",
@@ -3715,7 +3846,9 @@ fn migrate_conn(conn: &mut Connection) -> AppResult<()> {
             max_connections INTEGER,
             server_offset_sec INTEGER NOT NULL DEFAULT 0,
             has_epg_url INTEGER NOT NULL DEFAULT 0,
-            allow_insecure_tls INTEGER NOT NULL DEFAULT 0
+            allow_insecure_tls INTEGER NOT NULL DEFAULT 0,
+            ch_count INTEGER NOT NULL DEFAULT 0,
+            vod_count INTEGER NOT NULL DEFAULT 0
         );
 
         CREATE TABLE IF NOT EXISTS groups (
@@ -4055,6 +4188,31 @@ fn migrate_conn(conn: &mut Connection) -> AppResult<()> {
         }
         conn.execute_batch("PRAGMA user_version = 6;")?;
     }
+    if user_version < 7 {
+        // P2-03: stored per-source counts, so source lookups stop scanning the catalogue.
+        let cols: Vec<String> = conn
+            .prepare("PRAGMA table_info(sources)")?
+            .query_map([], |r| r.get::<_, String>(1))?
+            .filter_map(Result::ok)
+            .collect();
+        let tx = conn.transaction()?;
+        if !cols.iter().any(|c| c == "ch_count") {
+            tx.execute_batch("ALTER TABLE sources ADD COLUMN ch_count INTEGER NOT NULL DEFAULT 0;")?;
+        }
+        if !cols.iter().any(|c| c == "vod_count") {
+            tx.execute_batch("ALTER TABLE sources ADD COLUMN vod_count INTEGER NOT NULL DEFAULT 0;")?;
+        }
+        let ids: Vec<String> = tx
+            .prepare("SELECT id FROM sources")?
+            .query_map([], |r| r.get(0))?
+            .filter_map(Result::ok)
+            .collect();
+        for id in &ids {
+            store_source_counts_tx(&tx, id)?;
+        }
+        tx.execute_batch("PRAGMA user_version = 7;")?;
+        tx.commit()?;
+    }
     // Needs the vault key, so it is not part of a versioned step: a key that cannot be read
     // leaves the plain text in place until the next start instead of failing the open.
     let _ = encrypt_plaintext_recording_urls(conn);
@@ -4257,6 +4415,34 @@ fn migrate_legacy_m3u_vod_from_channels(conn: &mut Connection) -> AppResult<()> 
         }
     }
     tx.commit()?;
+    Ok(())
+}
+
+macro_rules! source_meta_select {
+    () => {
+        "SELECT s.id, s.name, s.source_type, s.display_host, s.slot, s.is_active, \
+                s.is_primary, s.epg_offset_minutes, s.user_agent, s.referrer, \
+                s.last_sync_ms, s.expiry_epoch, s.max_connections, s.server_offset_sec, \
+                s.has_epg_url, s.ch_count, s.vod_count, s.allow_insecure_tls \
+         FROM sources s"
+    };
+}
+/// Source lookups for playback and search read stored counts, never the catalogue (P2-03).
+const SOURCE_META_BY_ID_SQL: &str = concat!(source_meta_select!(), " WHERE s.id = ?1");
+const SOURCE_META_LIST_SQL: &str = concat!(source_meta_select!(), " ORDER BY s.is_primary DESC, s.slot ASC");
+
+/// Stores a source's channel and VOD counts. Called inside every transaction that replaces or
+/// clears a source's channels, M3U VOD items or Xtream VOD titles, so the stored counts change
+/// in the same commit as the rows they count.
+fn store_source_counts_tx(conn: &Connection, source_id: &str) -> AppResult<()> {
+    conn.prepare_cached(
+        "UPDATE sources SET
+             ch_count = (SELECT COUNT(*) FROM channels WHERE source_id = ?1),
+             vod_count = (SELECT COUNT(*) FROM vod_items WHERE source_id = ?1)
+                       + (SELECT COUNT(DISTINCT is_series || ':' || id) FROM xtream_vod_titles WHERE source_id = ?1)
+         WHERE id = ?1",
+    )?
+    .execute(params![source_id])?;
     Ok(())
 }
 
@@ -4560,7 +4746,7 @@ fn insert_groups_and_channels_tx(
     {
         let mut c_stmt = tx.prepare_cached(
             r#"
-            INSERT OR REPLACE INTO channels (
+            INSERT INTO channels (
                 id, source_id, group_id, group_title, provider_name, stream_id,
                 stream_url_dpapi, logo_url, tvg_id, tvg_name, channel_number,
                 user_agent, http_referrer, catchup_type, catchup_days, catchup_source,
@@ -4572,7 +4758,18 @@ fn insert_groups_and_channels_tx(
             "INSERT INTO channels_fts (channel_id, source_id, display_name, provider_name, group_title)
              VALUES (?1, ?2, ?3, ?4, ?5)",
         )?;
-        for (ch, enc) in channels.iter().zip(encrypted_urls.iter()) {
+        // Only the last row per id, in order: the same rows and rowid order as INSERT OR REPLACE,
+        // without its per-row replace and foreign-key work (P2-10).
+        let keep = last_occurrence_mask(channels.iter().map(|c| c.id.as_str()));
+        let total = keep.iter().filter(|k| **k).count() as u64;
+        let mut done = 0u64;
+        for ((ch, enc), _) in channels.iter().zip(encrypted_urls.iter()).zip(keep.iter()).filter(|(_, k)| **k) {
+            // Progress and Cancel for a running refresh (P2-12); the caller's transaction
+            // rolls back on Cancelled, so the previous catalogue stays.
+            if done % JOB_CHECK_ROWS == 0 {
+                crate::jobs::checkpoint("Saving channels", done, total)?;
+            }
+            done += 1;
             let hls = prev_hls_fallback.contains(&ch.id);
             c_stmt.execute(params![
                 ch.id,
@@ -4621,6 +4818,130 @@ fn insert_groups_and_channels_tx(
     Ok(())
 }
 
+/// One pending change to `watch_progress`, written by the bookkeeper (P2-10).
+#[derive(Debug, Clone, PartialEq)]
+pub enum WatchProgressOp {
+    Save(VodResumeEntry),
+    Delete(String),
+}
+
+impl WatchProgressOp {
+    pub fn item_key(&self) -> &str {
+        match self {
+            WatchProgressOp::Save(e) => &e.item_key,
+            WatchProgressOp::Delete(k) => k,
+        }
+    }
+}
+
+/// The row `upsert_watch_progress` leaves when `entry` is written over `stored`, worked out in
+/// memory so readers can overlay unwritten changes. Mirrors the SQL below, including its
+/// defaults ("movie", "mp4") for an empty kind or extension.
+pub fn merge_watch_progress(stored: Option<VodResumeEntry>, entry: &VodResumeEntry) -> VodResumeEntry {
+    let mut new = entry.clone();
+    if new.kind.is_empty() {
+        new.kind = "movie".into();
+    }
+    if new.ext.is_empty() {
+        new.ext = "mp4".into();
+    }
+    let Some(old) = stored else { return new };
+    let pick = |n: String, o: String| if n.is_empty() { o } else { n };
+    VodResumeEntry {
+        item_key: new.item_key,
+        source_id: new.source_id,
+        kind: new.kind,
+        stream_id: pick(new.stream_id, old.stream_id),
+        ext: new.ext,
+        title: pick(new.title, old.title),
+        subtitle: pick(new.subtitle, old.subtitle),
+        poster_url: pick(new.poster_url, old.poster_url),
+        position_sec: new.position_sec,
+        duration_sec: new.duration_sec,
+        updated_at_ms: new.updated_at_ms,
+        finished: new.finished,
+        series_id: pick(new.series_id, old.series_id),
+        season: if new.season != 0 { new.season } else { old.season },
+        episode: if new.episode != 0 { new.episode } else { old.episode },
+    }
+}
+
+/// Applies `ops` (oldest first) for `item_key` on top of its stored row.
+pub fn apply_watch_progress_ops(
+    mut cur: Option<VodResumeEntry>,
+    item_key: &str,
+    ops: &[WatchProgressOp],
+) -> Option<VodResumeEntry> {
+    for op in ops.iter().filter(|o| o.item_key() == item_key) {
+        cur = match op {
+            WatchProgressOp::Save(e) => Some(merge_watch_progress(cur, e)),
+            WatchProgressOp::Delete(_) => None,
+        };
+    }
+    cur
+}
+
+fn upsert_watch_progress(conn: &Connection, entry: &VodResumeEntry) -> AppResult<()> {
+    conn.prepare_cached(
+            r#"
+            INSERT INTO watch_progress (
+                item_key, source_id, kind, stream_id, ext, title, subtitle, poster_url,
+                position_sec, duration_sec, updated_at_ms, finished, series_id, season, episode
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+            ON CONFLICT(item_key) DO UPDATE SET
+                source_id = excluded.source_id,
+                kind = CASE WHEN excluded.kind != '' THEN excluded.kind ELSE watch_progress.kind END,
+                stream_id = CASE WHEN excluded.stream_id != '' THEN excluded.stream_id ELSE watch_progress.stream_id END,
+                ext = CASE WHEN excluded.ext != '' THEN excluded.ext ELSE watch_progress.ext END,
+                title = CASE WHEN excluded.title != '' THEN excluded.title ELSE watch_progress.title END,
+                subtitle = CASE WHEN excluded.subtitle != '' THEN excluded.subtitle ELSE watch_progress.subtitle END,
+                poster_url = CASE WHEN excluded.poster_url != '' THEN excluded.poster_url ELSE watch_progress.poster_url END,
+                position_sec = excluded.position_sec,
+                duration_sec = excluded.duration_sec,
+                updated_at_ms = excluded.updated_at_ms,
+                finished = excluded.finished,
+                series_id = CASE WHEN excluded.series_id != '' THEN excluded.series_id ELSE watch_progress.series_id END,
+                season = CASE WHEN excluded.season != 0 THEN excluded.season ELSE watch_progress.season END,
+                episode = CASE WHEN excluded.episode != 0 THEN excluded.episode ELSE watch_progress.episode END
+            "#,
+    )?
+    .execute(params![
+        entry.item_key,
+        entry.source_id,
+        if entry.kind.is_empty() { "movie" } else { entry.kind.as_str() },
+        entry.stream_id,
+        if entry.ext.is_empty() { "mp4" } else { entry.ext.as_str() },
+        entry.title,
+        entry.subtitle,
+        entry.poster_url,
+        entry.position_sec,
+        entry.duration_sec,
+        entry.updated_at_ms,
+        entry.finished as i32,
+        entry.series_id,
+        entry.season,
+        entry.episode,
+    ])?;
+    Ok(())
+}
+
+/// Rows between progress reports and cancellation checks in a catalogue write (P2-12).
+const JOB_CHECK_ROWS: u64 = 500;
+
+/// For each item, whether it is the last one with its id. Inserting only those, in order, leaves
+/// the same rows in the same rowid order as `INSERT OR REPLACE` over all of them (a replace
+/// deletes the earlier row and appends the new one), without the per-row replace and
+/// foreign-key work (P2-10). 100-row multi-VALUES statements were measured 18-22% slower than
+/// these single-row cached statements on this schema, so they are not used.
+fn last_occurrence_mask<'a>(ids: impl Iterator<Item = &'a str>) -> Vec<bool> {
+    let ids: Vec<&str> = ids.collect();
+    let mut last: HashMap<&str, usize> = HashMap::with_capacity(ids.len());
+    for (i, id) in ids.iter().enumerate() {
+        last.insert(id, i);
+    }
+    ids.iter().enumerate().map(|(i, id)| last[id] == i).collect()
+}
+
 fn insert_m3u_vod_items_tx(
     tx: &rusqlite::Transaction<'_>,
     source_id: &str,
@@ -4634,7 +4955,7 @@ fn insert_m3u_vod_items_tx(
     tx.execute("DELETE FROM vod_items WHERE source_id = ?1", params![source_id])?;
     let mut stmt = tx.prepare_cached(
         r#"
-        INSERT OR REPLACE INTO vod_items (
+        INSERT INTO vod_items (
             id, source_id, kind, category_id, category_name, title,
             series_name, season_num, episode_num, poster_url, year, quality, codec, language, ext,
             stream_url_enc, user_agent, http_referrer
@@ -4646,8 +4967,15 @@ fn insert_m3u_vod_items_tx(
          VALUES (?1, ?2, ?3, ?4, 'm3u', ?5, ?6)",
     )?;
     let mut seen_series: HashSet<String> = HashSet::new();
-    for (item, enc) in items.iter().zip(encrypted_urls.iter()) {
-        let id = make_m3u_vod_id(source_id, &item.stream_id, &item.url);
+    let ids: Vec<String> = items.iter().map(|it| make_m3u_vod_id(source_id, &it.stream_id, &it.url)).collect();
+    let keep = last_occurrence_mask(ids.iter().map(|s| s.as_str()));
+    let total = keep.iter().filter(|k| **k).count() as u64;
+    let mut done = 0u64;
+    for (((item, enc), id), _) in items.iter().zip(encrypted_urls.iter()).zip(ids.iter()).zip(keep.iter()).filter(|(_, k)| **k) {
+        if done % JOB_CHECK_ROWS == 0 {
+            crate::jobs::checkpoint("Saving VOD", done, total)?;
+        }
+        done += 1;
         let kind = match item.kind {
             M3uMediaKind::Series => "series",
             _ => "movie",
@@ -4977,7 +5305,7 @@ mod tests {
         {
             let conn = db.read_conn();
             let uv: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-            assert_eq!(uv, 6);
+            assert_eq!(uv, 7);
             let mut tbl_stmt = conn
                 .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
                 .unwrap();
@@ -6110,5 +6438,494 @@ mod tests {
         let stats_after = db.get_catalog_stats().unwrap();
         assert_eq!(stats_after.vod_movie_count, 1);
         assert_eq!(stats_after.vod_series_count, 1);
+    }
+}
+
+#[cfg(test)]
+mod source_meta_tests {
+    //! P2-03: source lookups read stored counts instead of scanning the catalogue.
+    use super::*;
+    use crate::models::{SourceSummary, SourceType, VodCategory, VodTitle};
+    use crate::parsers::m3u::{M3uMediaKind, ParsedM3uVodItem};
+
+    fn source(id: &str, kind: SourceType) -> SourceSummary {
+        SourceSummary {
+            id: id.into(),
+            name: id.into(),
+            source_type: kind,
+            display_host: "fixture.test".into(),
+            slot: 1,
+            is_active: true,
+            is_primary: false,
+            epg_offset_minutes: 0,
+            user_agent: String::new(),
+            referrer: String::new(),
+            last_sync_ms: 0,
+            expiry_epoch: None,
+            max_connections: None,
+            server_offset_sec: 0,
+            has_epg_url: false,
+            channel_count: 0,
+            vod_count: 0,
+            allow_insecure_tls: false,
+        }
+    }
+
+    fn catalog(sid: &str, n: usize, m3u: bool) -> (Vec<GroupInsert>, Vec<ChannelInsert>) {
+        let groups = vec![GroupInsert {
+            id: format!("{sid}|g"),
+            source_id: sid.into(),
+            raw_id: "g".into(),
+            name: "G".into(),
+            order_index: 0,
+        }];
+        let channels = (0..n)
+            .map(|i| ChannelInsert {
+                id: format!("{sid}:{i}"),
+                source_id: sid.into(),
+                group_id: format!("{sid}|g"),
+                group_title: "G".into(),
+                provider_name: format!("Channel {i}"),
+                stream_id: i.to_string(),
+                raw_m3u_url: m3u.then(|| format!("http://fixture.test/live/{i}.ts")),
+                logo_url: String::new(),
+                tvg_id: String::new(),
+                tvg_name: String::new(),
+                channel_number: i as i32,
+                user_agent: String::new(),
+                http_referrer: String::new(),
+                catchup_type: String::new(),
+                catchup_days: 0,
+                catchup_source: String::new(),
+                tvg_shift_minutes: 0,
+            })
+            .collect();
+        (groups, channels)
+    }
+
+    fn m3u_vod(n: usize) -> Vec<ParsedM3uVodItem> {
+        (0..n)
+            .map(|i| ParsedM3uVodItem {
+                title: format!("Movie {i}"),
+                clean_title: format!("Movie {i}"),
+                group: "Movies".into(),
+                logo: String::new(),
+                url: format!("http://fixture.test/movie/{i}.mp4"),
+                stream_id: format!("v{i}"),
+                kind: M3uMediaKind::Movie,
+                series_name: String::new(),
+                season_num: 0,
+                episode_num: 0,
+                year: String::new(),
+                quality: String::new(),
+                codec: String::new(),
+                language: String::new(),
+                ext: "mp4".into(),
+                user_agent: String::new(),
+                referrer: String::new(),
+                header_suffix: String::new(),
+            })
+            .collect()
+    }
+
+    fn title(id: &str, cat: &str) -> VodTitle {
+        VodTitle { id: id.into(), name: format!("Movie {id}"), category_id: cat.into(), ..Default::default() }
+    }
+
+    fn plan(db: &Database, sql: &str, args: &[&dyn rusqlite::ToSql]) -> String {
+        let conn = db.read_conn();
+        let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+        let rows = stmt.query_map(args, |r| r.get::<_, String>(3)).unwrap();
+        rows.filter_map(Result::ok).collect::<Vec<_>>().join(" | ")
+    }
+
+    fn stored(db: &Database, id: &str) -> (usize, usize) {
+        let s = db.get_source_by_id(id).unwrap().unwrap();
+        let listed = db.list_sources().unwrap().into_iter().find(|s| s.id == id).unwrap();
+        assert_eq!((s.channel_count, s.vod_count), (listed.channel_count, listed.vod_count));
+        (s.channel_count, s.vod_count)
+    }
+
+    fn live(db: &Database, id: &str) -> (usize, usize) {
+        let s = db.list_sources_with_counts().unwrap().into_iter().find(|s| s.id == id).unwrap();
+        (s.channel_count, s.vod_count)
+    }
+
+    #[test]
+    fn source_lookups_never_touch_the_catalogue() {
+        let db = Database::open_in_memory().unwrap();
+        for (sql, with_arg) in [(SOURCE_META_BY_ID_SQL, true), (SOURCE_META_LIST_SQL, false)] {
+            let p = if with_arg { plan(&db, sql, &[&"s1"]) } else { plan(&db, sql, &[]) };
+            for table in ["channels", "vod_items", "xtream_vod_titles"] {
+                assert!(!p.contains(table), "{table} appears in the plan: {p}");
+            }
+        }
+        // The channel lookup on the zap path is a primary-key search on both tables.
+        let p = plan(
+            &db,
+            "SELECT c.id, s.source_type FROM channels c JOIN sources s ON s.id = c.source_id WHERE c.id = ?1",
+            &[&"s1:1"],
+        );
+        assert!(!p.contains("SCAN"), "zap channel lookup scans: {p}");
+    }
+
+    #[test]
+    fn stored_counts_follow_every_catalogue_change() {
+        let db = Database::open_in_memory().unwrap();
+        db.upsert_source(&source("x1", SourceType::Xtream)).unwrap();
+        db.upsert_source(&source("m1", SourceType::M3u)).unwrap();
+
+        // Xtream live catalogue, then VOD titles through the stage (title 10 sits in two categories).
+        let (groups, channels) = catalog("x1", 3, false);
+        db.replace_catalog("x1", &groups, &channels, 1).unwrap();
+        assert_eq!(stored(&db, "x1"), (3, 0));
+        db.begin_xtream_vod_stage("x1", false).unwrap();
+        db.stage_xtream_vod_title_batch("x1", false, &[title("10", "c1"), title("10", "c2"), title("11", "c1")], 0)
+            .unwrap();
+        let cats = vec![
+            VodCategory { id: "c1".into(), name: "A".into() },
+            VodCategory { id: "c2".into(), name: "B".into() },
+        ];
+        db.commit_xtream_vod_stage("x1", false, &cats, 2).unwrap();
+        assert_eq!(stored(&db, "x1"), live(&db, "x1"));
+        assert_eq!(stored(&db, "x1").0, 3);
+        assert!(stored(&db, "x1").1 >= 2);
+
+        // M3U catalogue with VOD, then a VOD-only replace, then a clear.
+        let (groups, channels) = catalog("m1", 5, true);
+        db.replace_m3u_catalog_and_vod("m1", &groups, &channels, &m3u_vod(4), 3, true).unwrap();
+        assert_eq!(stored(&db, "m1"), (5, 4));
+        db.replace_m3u_vod_items("m1", &m3u_vod(2)).unwrap();
+        assert_eq!(stored(&db, "m1"), (5, 2));
+        db.clear_m3u_vod_items("m1").unwrap();
+        assert_eq!(stored(&db, "m1"), (5, 0));
+        assert_eq!(stored(&db, "m1"), live(&db, "m1"));
+
+        // Saving the source again keeps its stored counts; the other source is untouched.
+        db.upsert_source(&source("m1", SourceType::M3u)).unwrap();
+        assert_eq!(stored(&db, "m1"), (5, 0));
+        assert_eq!(stored(&db, "x1"), live(&db, "x1"));
+    }
+
+    #[test]
+    fn migration_v7_backfills_counts() {
+        let dir = std::env::temp_dir().join(format!("echostream-p203-mig-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("t.db");
+        {
+            let db = Database::open(&path).unwrap();
+            db.upsert_source(&source("m1", SourceType::M3u)).unwrap();
+            let (groups, channels) = catalog("m1", 7, true);
+            db.replace_m3u_catalog_and_vod("m1", &groups, &channels, &m3u_vod(3), 1, true).unwrap();
+            // Look like a v6 database whose counts were never stored.
+            let conn = db.writer.lock();
+            conn.execute_batch("UPDATE sources SET ch_count = 0, vod_count = 0; PRAGMA user_version = 6;").unwrap();
+        }
+        let db = Database::open(&path).unwrap();
+        assert_eq!(stored(&db, "m1"), (7, 3));
+        let v: i64 = db.read_conn().query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert!(v >= 7);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod reader_pool_tests {
+    //! P2-04: interactive lookups never queue behind a long read, and nested reads never wait
+    //! on a reader their own thread holds.
+    use super::*;
+    use std::sync::{Arc, Barrier};
+    use std::time::Duration;
+
+    fn file_db(tag: &str) -> (std::path::PathBuf, Arc<Database>) {
+        let dir = std::env::temp_dir().join(format!("echostream-p204-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Arc::new(Database::open(&dir.join("t.db")).unwrap());
+        (dir, db)
+    }
+
+    fn reader_index(g: &ReadGuard<'_>) -> Option<u32> {
+        (g.bit != 0).then(|| g.bit.trailing_zeros())
+    }
+
+    #[test]
+    fn readers_are_configured_per_role() {
+        let (dir, db) = file_db("pragma");
+        assert_eq!(db.readers.len(), crate::db::DB_READ_POOL_SIZE);
+        for (i, r) in db.readers.iter().enumerate() {
+            let c = r.lock();
+            let cache: i64 = c.query_row("PRAGMA cache_size", [], |r| r.get(0)).unwrap();
+            let temp: i64 = c.query_row("PRAGMA temp_store", [], |r| r.get(0)).unwrap();
+            assert_eq!(cache, -16000, "reader {i} cache");
+            assert_eq!(temp, if i == 0 { 2 } else { 1 }, "reader {i} temp_store (2 = MEMORY, 1 = FILE)");
+        }
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn search_reads_skip_reader_zero_and_busy_readers() {
+        let (dir, db) = file_db("pick");
+        let a = db.read_conn();
+        let b = db.read_conn();
+        let c = db.read_conn();
+        let mut got: Vec<u32> = [&a, &b, &c].iter().map(|g| reader_index(g).unwrap()).collect();
+        got.sort();
+        assert_eq!(got, vec![1, 2, 3], "three search reads take the three search readers");
+        let i = db.read_conn_interactive();
+        assert_eq!(reader_index(&i), Some(0));
+        drop((a, b, c, i));
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn interactive_lookups_do_not_wait_for_long_reads() {
+        let (dir, db) = file_db("hol");
+        // Three threads each hold a search reader for 1.5 s, like three slow searches.
+        let start = Arc::new(Barrier::new(4));
+        let holders: Vec<_> = (0..3)
+            .map(|_| {
+                let (db, start) = (Arc::clone(&db), Arc::clone(&start));
+                std::thread::spawn(move || {
+                    let g = db.read_conn();
+                    start.wait();
+                    std::thread::sleep(Duration::from_millis(1500));
+                    drop(g);
+                })
+            })
+            .collect();
+        start.wait();
+        let t0 = Instant::now();
+        for _ in 0..50 {
+            db.query_epg_window_shifted(&["ch1".to_string()], 0, 3_600_000, 0).unwrap();
+            db.get_setting::<String>("last_channel_id").unwrap();
+        }
+        let took = t0.elapsed();
+        assert!(took < Duration::from_millis(500), "50 interactive lookups took {took:?} with all search readers busy");
+        // A second interactive caller while reader 0 is busy takes a free search reader if any;
+        // here all are busy, so it waits for reader 0 only, not behind a search.
+        for h in holders {
+            h.join().unwrap();
+        }
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nested_reads_never_wait_on_their_own_reader() {
+        let (dir, db) = file_db("nest");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let db2 = Arc::clone(&db);
+        std::thread::spawn(move || {
+            // Hold every reader on this thread, then read again: falls back to the writer.
+            let g0 = db2.read_conn_interactive();
+            let g1 = db2.read_conn();
+            let g2 = db2.read_conn();
+            let g3 = db2.read_conn();
+            let inner = db2.get_setting::<String>("nothing").unwrap();
+            let again = db2.read_conn();
+            let fell_back = again.bit == 0;
+            drop((g0, g1, g2, g3, again));
+            let _ = tx.send((inner, fell_back));
+        });
+        let (inner, fell_back) = rx.recv_timeout(Duration::from_secs(5)).expect("nested reads deadlocked");
+        assert_eq!(inner, None);
+        assert!(fell_back);
+        // All readers were released: four fresh reads succeed at once.
+        let all: Vec<_> = (0..3).map(|_| db.read_conn()).collect();
+        assert!(all.iter().all(|g| g.bit != 0));
+        drop(all);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod writer_lane_tests {
+    //! P2-11: an interactive write waits for at most one bulk transaction, and the teardown can
+    //! close the bulk lane.
+    use super::*;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    #[test]
+    fn interactive_writes_wait_for_one_bulk_transaction_at_most() {
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let bulk_db = Arc::clone(&db);
+        let bulk = std::thread::spawn(move || {
+            // A bulk job of 60 back-to-back 20 ms transactions (1.2 s), re-taking the writer at once.
+            for _ in 0..60 {
+                let g = bulk_db.write_bulk().unwrap();
+                std::thread::sleep(Duration::from_millis(20));
+                drop(g);
+            }
+        });
+        std::thread::sleep(Duration::from_millis(50));
+        let mut worst = Duration::ZERO;
+        for i in 0..20 {
+            let t0 = Instant::now();
+            db.set_setting("lane_test", &i).unwrap();
+            worst = worst.max(t0.elapsed());
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        bulk.join().unwrap();
+        assert!(worst < Duration::from_millis(60), "an interactive write waited {worst:?}");
+    }
+
+    #[test]
+    fn closing_the_bulk_lane_stops_imports_but_not_interactive_writes() {
+        let db = Database::open_in_memory().unwrap();
+        db.upsert_source(&tests_support::source("s1")).unwrap();
+        db.close_bulk_lane();
+        let err = db.begin_epg_stage("s1").unwrap_err().to_string();
+        assert!(err.contains("closing"), "{err}");
+        db.set_setting("still", &1).unwrap();
+        assert_eq!(db.get_setting::<i32>("still").unwrap(), Some(1));
+    }
+
+    mod tests_support {
+        use crate::models::{SourceSummary, SourceType};
+        pub fn source(id: &str) -> SourceSummary {
+            SourceSummary {
+                id: id.into(),
+                name: id.into(),
+                source_type: SourceType::M3u,
+                display_host: "fixture.test".into(),
+                slot: 1,
+                is_active: true,
+                is_primary: false,
+                epg_offset_minutes: 0,
+                user_agent: String::new(),
+                referrer: String::new(),
+                last_sync_ms: 0,
+                expiry_epoch: None,
+                max_connections: None,
+                server_offset_sec: 0,
+                has_epg_url: false,
+                channel_count: 0,
+                vod_count: 0,
+                allow_insecure_tls: false,
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod dedup_insert_tests {
+    //! P2-10: inserting only each id's last occurrence gives the same rows, in the same rowid
+    //! order, as INSERT OR REPLACE over all of them.
+    use super::*;
+
+    #[test]
+    fn last_occurrence_mask_matches_insert_or_replace() {
+        let cases: Vec<Vec<&str>> = vec![
+            vec!["a", "b", "a", "c"],
+            vec!["x", "x", "x"],
+            vec!["a", "b", "c"],
+            vec!["b", "a", "b", "a", "c", "b"],
+            vec![],
+        ];
+        let conn = Connection::open_in_memory().unwrap();
+        for ids in cases {
+            conn.execute_batch("DROP TABLE IF EXISTS t; CREATE TABLE t (id TEXT PRIMARY KEY, pos INTEGER);").unwrap();
+            for (i, id) in ids.iter().enumerate() {
+                conn.execute("INSERT OR REPLACE INTO t (id, pos) VALUES (?1, ?2)", params![id, i as i64]).unwrap();
+            }
+            let want: Vec<(String, i64)> = conn
+                .prepare("SELECT id, pos FROM t ORDER BY rowid")
+                .unwrap()
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect();
+            let mask = last_occurrence_mask(ids.iter().copied());
+            let got: Vec<(String, i64)> = ids
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| mask[*i])
+                .map(|(i, id)| (id.to_string(), i as i64))
+                .collect();
+            assert_eq!(got, want, "ids {ids:?}");
+        }
+    }
+
+    #[test]
+    fn a_playlist_with_duplicate_ids_keeps_the_last_entry_in_its_place() {
+        let db = Database::open_in_memory().unwrap();
+        let src = {
+            let mut s = crate::db::sqlite::dedup_test_source("m1");
+            s.source_type = crate::models::SourceType::M3u;
+            s
+        };
+        db.upsert_source(&src).unwrap();
+        let ch = |id: &str, name: &str| ChannelInsert {
+            id: id.into(),
+            source_id: "m1".into(),
+            group_id: "m1|g".into(),
+            group_title: "G".into(),
+            provider_name: name.into(),
+            stream_id: id.into(),
+            raw_m3u_url: Some(format!("http://fixture.test/{name}.ts")),
+            logo_url: String::new(),
+            tvg_id: String::new(),
+            tvg_name: String::new(),
+            channel_number: 0,
+            user_agent: String::new(),
+            http_referrer: String::new(),
+            catchup_type: String::new(),
+            catchup_days: 0,
+            catchup_source: String::new(),
+            tvg_shift_minutes: 0,
+        };
+        let groups = vec![GroupInsert { id: "m1|g".into(), source_id: "m1".into(), raw_id: "g".into(), name: "G".into(), order_index: 0 }];
+        let channels = vec![ch("m1:1", "One"), ch("m1:2", "Two"), ch("m1:1", "One again"), ch("m1:3", "Three")];
+        db.replace_m3u_catalog_and_vod("m1", &groups, &channels, &[], 1, false).unwrap();
+        db.replace_m3u_catalog_and_vod("m1", &groups, &channels, &[], 2, false).unwrap(); // over existing rows
+        let rows: Vec<(String, String)> = db
+            .read_conn()
+            .prepare("SELECT id, provider_name FROM channels ORDER BY rowid")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(
+            rows,
+            vec![
+                ("m1:2".to_string(), "Two".to_string()),
+                ("m1:1".to_string(), "One again".to_string()),
+                ("m1:3".to_string(), "Three".to_string()),
+            ]
+        );
+        let fts: i64 = db.read_conn().query_row("SELECT COUNT(*) FROM channels_fts", [], |r| r.get(0)).unwrap();
+        assert_eq!(fts, 3, "one search row per kept channel");
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn dedup_test_source(id: &str) -> SourceSummary {
+    SourceSummary {
+        id: id.into(),
+        name: id.into(),
+        source_type: crate::models::SourceType::Xtream,
+        display_host: "fixture.test".into(),
+        slot: 1,
+        is_active: true,
+        is_primary: false,
+        epg_offset_minutes: 0,
+        user_agent: String::new(),
+        referrer: String::new(),
+        last_sync_ms: 0,
+        expiry_epoch: None,
+        max_connections: None,
+        server_offset_sec: 0,
+        has_epg_url: false,
+        channel_count: 0,
+        vod_count: 0,
+        allow_insecure_tls: false,
     }
 }

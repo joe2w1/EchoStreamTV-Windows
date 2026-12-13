@@ -376,7 +376,7 @@ pub struct VodSeriesDetail {
     pub release_date: String,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VodResumeEntry {
     pub item_key: String,

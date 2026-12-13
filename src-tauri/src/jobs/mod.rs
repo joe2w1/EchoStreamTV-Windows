@@ -1,0 +1,572 @@
+//! Long-running jobs (catalogue refresh, guide sync, VOD sync): progress events and
+//! cancellation (P2-12).
+//!
+//! A job is started by [`JobManager::start`] and runs inside [`scope`]. Code inside the scope
+//! reports progress and checks for cancellation without being handed the job:
+//! - async code reads it with [`current`] (a task-local);
+//! - `run_blocking` closures re-enter it on their blocking thread, so database code calls
+//!   [`checkpoint`] / [`check`] between batches;
+//! - `spawn_response_reader` reports downloaded bytes and stops the download when cancelled.
+//!
+//! Events go to every subscriber (`subscribe_jobs`, a `tauri::ipc::Channel`), throttled to
+//! 10 Hz per job the way IPTVnator's `operation-progress-throttle.ts` does it: the first
+//! report, every new phase (after any report still pending from the old one), a report that
+//! reaches its total and the terminal event always go out at once.
+//!
+//! Cancellation is cooperative: it lands at the next batch boundary (a few hundred rows) or
+//! download chunk. A catalogue replace is one transaction, so a cancelled refresh rolls back
+//! and leaves the previous catalogue; a guide or Xtream VOD import discards its staging.
+
+use parking_lot::Mutex;
+use serde::Serialize;
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
+use std::time::{Duration, Instant};
+
+use crate::error::{AppError, AppResult};
+
+/// At most one progress event per job per interval (10 Hz).
+pub const MIN_EMIT_INTERVAL: Duration = Duration::from_millis(100);
+/// Subscribers kept; a reloaded page subscribes again, so the oldest are dropped.
+const MAX_SINKS: usize = 4;
+
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum JobState {
+    Running,
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct JobEvent {
+    pub job_id: u64,
+    /// "catalog", "epg" or "vod".
+    pub kind: String,
+    pub source_id: String,
+    pub source_name: String,
+    pub phase: String,
+    pub current: u64,
+    /// 0 when the total is not known (no Content-Length, say).
+    pub total: u64,
+    pub state: JobState,
+    pub message: Option<String>,
+}
+
+type Sink = Arc<dyn Fn(&JobEvent) -> bool + Send + Sync>;
+
+pub struct JobManager {
+    next_id: AtomicU64,
+    jobs: Mutex<HashMap<u64, Job>>,
+    sinks: Mutex<Vec<Sink>>,
+    /// Set when the app starts closing: jobs started afterwards begin cancelled.
+    closing: AtomicBool,
+    me: Weak<JobManager>,
+}
+
+struct Progress {
+    phase: String,
+    current: u64,
+    total: u64,
+    last_emit: Option<Instant>,
+    pending: bool,
+}
+
+struct JobInner {
+    id: u64,
+    kind: String,
+    source_id: String,
+    source_name: String,
+    cancel: AtomicBool,
+    cancel_notify: tokio::sync::Notify,
+    finished: AtomicBool,
+    progress: Mutex<Progress>,
+    mgr: Weak<JobManager>,
+}
+
+/// A running job. Cheap to clone; all clones are the same job.
+#[derive(Clone)]
+pub struct Job(Arc<JobInner>);
+
+/// Owns a job's lifetime: [`JobGuard::finish`] sends its terminal event. Dropped without
+/// finishing (a panic, a dropped future), it reports the job as failed so the UI never keeps
+/// a row for a job that is gone.
+pub struct JobGuard(Job);
+
+impl JobManager {
+    pub fn new() -> Arc<Self> {
+        Arc::new_cyclic(|me| JobManager {
+            next_id: AtomicU64::new(1),
+            jobs: Mutex::new(HashMap::new()),
+            sinks: Mutex::new(Vec::new()),
+            closing: AtomicBool::new(false),
+            me: me.clone(),
+        })
+    }
+
+    pub fn start(&self, kind: &str, source_id: &str, source_name: &str, phase: &str) -> JobGuard {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let job = Job(Arc::new(JobInner {
+            id,
+            kind: kind.to_string(),
+            source_id: source_id.to_string(),
+            source_name: source_name.to_string(),
+            // After shutdown() a job (a VOD sync queued behind a guide sync, say) starts
+            // cancelled, so it stops at its first check instead of failing on the closed lane.
+            cancel: AtomicBool::new(self.closing.load(Ordering::Acquire)),
+            cancel_notify: tokio::sync::Notify::new(),
+            finished: AtomicBool::new(false),
+            progress: Mutex::new(Progress {
+                phase: phase.to_string(),
+                current: 0,
+                total: 0,
+                last_emit: None,
+                pending: false,
+            }),
+            mgr: self.me.clone(),
+        }));
+        self.jobs.lock().insert(id, job.clone());
+        {
+            let mut p = job.0.progress.lock();
+            p.last_emit = Some(Instant::now());
+            self.emit(&job.event(&p, JobState::Running, None));
+        }
+        JobGuard(job)
+    }
+
+    /// Adds a subscriber and returns the jobs running now, so a late subscriber can draw them.
+    pub fn subscribe(&self, sink: impl Fn(&JobEvent) -> bool + Send + Sync + 'static) -> Vec<JobEvent> {
+        {
+            let mut sinks = self.sinks.lock();
+            sinks.push(Arc::new(sink));
+            let excess = sinks.len().saturating_sub(MAX_SINKS);
+            sinks.drain(..excess);
+        }
+        self.snapshot()
+    }
+
+    pub fn snapshot(&self) -> Vec<JobEvent> {
+        let jobs: Vec<Job> = self.jobs.lock().values().cloned().collect();
+        let mut out: Vec<JobEvent> = jobs
+            .iter()
+            .map(|j| {
+                let p = j.0.progress.lock();
+                j.event(&p, JobState::Running, None)
+            })
+            .collect();
+        out.sort_by_key(|e| e.job_id);
+        out
+    }
+
+    /// Asks a job to stop. False when no such job is running.
+    pub fn cancel(&self, job_id: u64) -> bool {
+        let job = self.jobs.lock().get(&job_id).cloned();
+        match job {
+            Some(j) => {
+                j.cancel();
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The app is closing: cancels every running job and every job started from now on.
+    /// Returns how many were running.
+    pub fn shutdown(&self) -> usize {
+        self.closing.store(true, Ordering::Release);
+        self.cancel_all()
+    }
+
+    /// Asks every running job to stop.
+    pub fn cancel_all(&self) -> usize {
+        let jobs: Vec<Job> = self.jobs.lock().values().cloned().collect();
+        for j in &jobs {
+            j.cancel();
+        }
+        jobs.len()
+    }
+
+    pub fn running(&self) -> usize {
+        self.jobs.lock().len()
+    }
+
+    fn emit(&self, ev: &JobEvent) {
+        let sinks: Vec<Sink> = self.sinks.lock().clone();
+        let mut dead = Vec::new();
+        for (i, s) in sinks.iter().enumerate() {
+            if !s(ev) {
+                dead.push(Arc::as_ptr(&sinks[i]) as *const () as usize);
+            }
+        }
+        if !dead.is_empty() {
+            self.sinks
+                .lock()
+                .retain(|s| !dead.contains(&(Arc::as_ptr(s) as *const () as usize)));
+        }
+    }
+}
+
+impl Job {
+    pub fn id(&self) -> u64 {
+        self.0.id
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.0.cancel.load(Ordering::Acquire)
+    }
+
+    pub fn cancel(&self) {
+        self.0.cancel.store(true, Ordering::Release);
+        self.0.cancel_notify.notify_waiters();
+    }
+
+    /// `Err(AppError::Cancelled)` once the job has been cancelled.
+    pub fn check(&self) -> AppResult<()> {
+        if self.is_cancelled() {
+            Err(AppError::Cancelled)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Resolves once the job is cancelled.
+    pub async fn cancelled(&self) {
+        loop {
+            let notified = self.0.cancel_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.is_cancelled() {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    /// Runs `fut` until it finishes or the job is cancelled; dropping `fut` on cancel stops
+    /// any request it has in flight.
+    pub async fn cancellable<T>(&self, fut: impl std::future::Future<Output = AppResult<T>>) -> AppResult<T> {
+        tokio::select! {
+            biased;
+            _ = self.cancelled() => Err(AppError::Cancelled),
+            r = fut => r,
+        }
+    }
+
+    /// Starts a new phase; its first report always goes out.
+    pub fn phase(&self, phase: &str, total: u64) {
+        self.report(phase, 0, total);
+    }
+
+    /// Progress in the current phase.
+    pub fn progress(&self, current: u64, total: u64) {
+        let phase = self.0.progress.lock().phase.clone();
+        self.report(&phase, current, total);
+    }
+
+    pub fn report(&self, phase: &str, current: u64, total: u64) {
+        let Some(mgr) = self.0.mgr.upgrade() else { return };
+        let mut p = self.0.progress.lock();
+        let now = Instant::now();
+        if p.phase != phase {
+            if p.pending {
+                mgr.emit(&self.event(&p, JobState::Running, None));
+            }
+            p.phase = phase.to_string();
+            p.current = current;
+            p.total = total;
+            p.pending = false;
+            p.last_emit = Some(now);
+            mgr.emit(&self.event(&p, JobState::Running, None));
+            return;
+        }
+        p.current = current;
+        p.total = total;
+        let due = p.last_emit.map_or(true, |t| now.duration_since(t) >= MIN_EMIT_INTERVAL)
+            || (total > 0 && current >= total);
+        if due {
+            p.pending = false;
+            p.last_emit = Some(now);
+            mgr.emit(&self.event(&p, JobState::Running, None));
+        } else {
+            p.pending = true;
+        }
+    }
+
+    fn finish_with(&self, state: JobState, message: Option<String>) {
+        if self.0.finished.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let Some(mgr) = self.0.mgr.upgrade() else { return };
+        {
+            let mut p = self.0.progress.lock();
+            if p.pending {
+                p.pending = false;
+                mgr.emit(&self.event(&p, JobState::Running, None));
+            }
+            mgr.emit(&self.event(&p, state, message));
+        }
+        mgr.jobs.lock().remove(&self.0.id);
+    }
+
+    fn event(&self, p: &Progress, state: JobState, message: Option<String>) -> JobEvent {
+        JobEvent {
+            job_id: self.0.id,
+            kind: self.0.kind.clone(),
+            source_id: self.0.source_id.clone(),
+            source_name: self.0.source_name.clone(),
+            phase: p.phase.clone(),
+            current: p.current,
+            total: p.total,
+            state,
+            message,
+        }
+    }
+}
+
+impl JobGuard {
+    pub fn job(&self) -> &Job {
+        &self.0
+    }
+
+    /// Sends the terminal event. A job that was cancelled ends as cancelled whatever its
+    /// result, and its error becomes `AppError::Cancelled` (the step that noticed may have
+    /// failed with something else, such as a cut-off download).
+    pub fn finish<T>(self, res: AppResult<T>) -> AppResult<T> {
+        let job = self.0.clone();
+        std::mem::forget(self);
+        if job.is_cancelled() {
+            job.finish_with(JobState::Cancelled, None);
+            return Err(AppError::Cancelled);
+        }
+        match &res {
+            Ok(_) => job.finish_with(JobState::Completed, None),
+            Err(e) => job.finish_with(JobState::Failed, Some(e.to_string())),
+        }
+        res
+    }
+}
+
+impl Drop for JobGuard {
+    fn drop(&mut self) {
+        let state = if self.0.is_cancelled() { JobState::Cancelled } else { JobState::Failed };
+        self.0.finish_with(state, Some("the job stopped unexpectedly".into()));
+    }
+}
+
+tokio::task_local! {
+    static TASK_JOB: Job;
+}
+
+thread_local! {
+    static THREAD_JOB: RefCell<Option<Job>> = const { RefCell::new(None) };
+}
+
+/// Runs `fut` with `job` as the current job of its task.
+pub async fn scope<F: std::future::Future>(job: Job, fut: F) -> F::Output {
+    TASK_JOB.scope(job, fut).await
+}
+
+/// The job of the current task, or of the current blocking thread.
+pub fn current() -> Option<Job> {
+    TASK_JOB
+        .try_with(|j| j.clone())
+        .ok()
+        .or_else(|| THREAD_JOB.with(|c| c.borrow().clone()))
+}
+
+/// Makes `job` the current job of this (blocking) thread until the guard drops.
+pub fn enter(job: Job) -> EnterGuard {
+    let prev = THREAD_JOB.with(|c| c.borrow_mut().replace(job));
+    EnterGuard(prev)
+}
+
+pub struct EnterGuard(Option<Job>);
+
+impl Drop for EnterGuard {
+    fn drop(&mut self) {
+        let prev = self.0.take();
+        THREAD_JOB.with(|c| *c.borrow_mut() = prev);
+    }
+}
+
+/// Reports progress to the current job, if any, and fails once it is cancelled. Bulk writes
+/// call it every few hundred rows; outside a job it does nothing.
+pub fn checkpoint(phase: &str, current: u64, total: u64) -> AppResult<()> {
+    match current_thread_job() {
+        Some(j) => {
+            j.report(phase, current, total);
+            j.check()
+        }
+        None => Ok(()),
+    }
+}
+
+/// Runs `fut` until it finishes or the current job, if any, is cancelled.
+pub async fn cancellable<T>(fut: impl std::future::Future<Output = AppResult<T>>) -> AppResult<T> {
+    match current() {
+        Some(j) => j.cancellable(fut).await,
+        None => fut.await,
+    }
+}
+
+/// Fails once the current job, if any, is cancelled.
+pub fn check() -> AppResult<()> {
+    match current() {
+        Some(j) => j.check(),
+        None => Ok(()),
+    }
+}
+
+fn current_thread_job() -> Option<Job> {
+    THREAD_JOB.with(|c| c.borrow().clone()).or_else(|| TASK_JOB.try_with(|j| j.clone()).ok())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn collecting(mgr: &JobManager) -> Arc<Mutex<Vec<JobEvent>>> {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let s = Arc::clone(&seen);
+        mgr.subscribe(move |ev| {
+            s.lock().push(ev.clone());
+            true
+        });
+        seen
+    }
+
+    #[test]
+    fn throttles_to_ten_hz_but_keeps_first_phase_changes_totals_and_terminal() {
+        let mgr = JobManager::new();
+        let seen = collecting(&mgr);
+        let g = mgr.start("catalog", "s1", "Source", "download");
+        let job = g.job().clone();
+        job.phase("download", 1000);
+        for i in 1..=500 {
+            job.progress(i, 1000); // all inside one interval: coalesced
+        }
+        job.phase("save", 10); // the pending download report goes out first
+        job.progress(10, 10); // reaches its total: goes out at once
+        let _ = g.finish(Ok::<(), AppError>(()));
+        let ev = seen.lock().clone();
+        let tags: Vec<(String, u64, JobState)> = ev.iter().map(|e| (e.phase.clone(), e.current, e.state)).collect();
+        assert_eq!(
+            tags,
+            vec![
+                ("download".into(), 0, JobState::Running),
+                ("download".into(), 500, JobState::Running),
+                ("save".into(), 0, JobState::Running),
+                ("save".into(), 10, JobState::Running),
+                ("save".into(), 10, JobState::Completed),
+            ],
+            "first report of the 500 coalesced into the phase-change flush"
+        );
+        assert_eq!(mgr.running(), 0);
+    }
+
+    #[test]
+    fn emits_again_after_the_interval() {
+        let mgr = JobManager::new();
+        let seen = collecting(&mgr);
+        let g = mgr.start("epg", "s1", "Source", "guide");
+        let job = g.job().clone();
+        job.progress(1, 0);
+        std::thread::sleep(MIN_EMIT_INTERVAL + Duration::from_millis(20));
+        job.progress(2, 0);
+        drop(g);
+        let currents: Vec<u64> = seen.lock().iter().map(|e| e.current).collect();
+        assert_eq!(currents, vec![0, 2, 2], "start, the report after the interval, terminal");
+        assert_eq!(seen.lock().last().unwrap().state, JobState::Failed, "dropped unfinished");
+    }
+
+    #[test]
+    fn cancel_reaches_checkpoints_on_entered_threads_and_wins_over_other_errors() {
+        let mgr = JobManager::new();
+        let seen = collecting(&mgr);
+        let g = mgr.start("catalog", "s1", "Source", "save");
+        let job = g.job().clone();
+        let worker = {
+            let job = job.clone();
+            std::thread::spawn(move || {
+                let _e = enter(job);
+                let mut rows = 0u64;
+                loop {
+                    rows += 500;
+                    if let Err(e) = checkpoint("save", rows, 0) {
+                        return (rows, e);
+                    }
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            })
+        };
+        std::thread::sleep(Duration::from_millis(30));
+        assert!(mgr.cancel(job.id()));
+        let (_, err) = worker.join().unwrap();
+        assert!(matches!(err, AppError::Cancelled));
+        assert!(checkpoint("save", 1, 1).is_ok(), "no job on this thread");
+        let res = g.finish::<()>(Err(AppError::Invalid("download cut off".into())));
+        assert!(matches!(res, Err(AppError::Cancelled)));
+        assert_eq!(seen.lock().last().unwrap().state, JobState::Cancelled);
+        assert!(!mgr.cancel(job.id()), "finished jobs are gone");
+    }
+
+    #[tokio::test]
+    async fn cancellable_stops_a_pending_future_and_scope_sets_current() {
+        let mgr = JobManager::new();
+        let g = mgr.start("vod", "s1", "Source", "titles");
+        let job = g.job().clone();
+        let canceller = {
+            let job = job.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                job.cancel();
+            })
+        };
+        let t = Instant::now();
+        let r = scope(job.clone(), async {
+            assert_eq!(current().map(|j| j.id()), Some(job.id()));
+            job.cancellable(async {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                Ok::<(), AppError>(())
+            })
+            .await
+        })
+        .await;
+        assert!(matches!(r, Err(AppError::Cancelled)));
+        assert!(t.elapsed() < Duration::from_secs(1));
+        assert!(current().is_none(), "scope ended");
+        canceller.await.unwrap();
+        let _ = g.finish(r);
+    }
+
+    #[test]
+    fn after_shutdown_new_jobs_start_cancelled() {
+        let mgr = JobManager::new();
+        let running = mgr.start("epg", "s1", "Source", "guide");
+        assert_eq!(mgr.shutdown(), 1);
+        assert!(running.job().is_cancelled());
+        let later = mgr.start("vod", "s1", "Source", "titles");
+        assert!(later.job().is_cancelled(), "a job queued behind the cancelled one");
+        assert!(matches!(later.finish(Ok::<(), AppError>(())), Err(AppError::Cancelled)));
+        let _ = running.finish(Ok::<(), AppError>(()));
+    }
+
+    #[test]
+    fn a_failing_sink_is_dropped() {
+        let mgr = JobManager::new();
+        let calls = Arc::new(AtomicU64::new(0));
+        let c = Arc::clone(&calls);
+        mgr.subscribe(move |_| {
+            c.fetch_add(1, Ordering::Relaxed);
+            false
+        });
+        let g = mgr.start("epg", "s1", "Source", "guide");
+        g.job().phase("save", 1);
+        let _ = g.finish(Ok::<(), AppError>(()));
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+    }
+}

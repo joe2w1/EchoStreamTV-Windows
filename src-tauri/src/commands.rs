@@ -10,7 +10,9 @@ use tauri::{Manager, State};
 use url::Url;
 use uuid::Uuid;
 
-use crate::db::sqlite::{make_source_key, ChannelInsert, Database, GroupInsert};
+use crate::db::sqlite::{
+    apply_watch_progress_ops, make_source_key, ChannelInsert, Database, GroupInsert, WatchProgressOp,
+};
 use crate::error::{AppError, AppResult};
 use crate::models::{
     CatalogStats, ChannelEditInput, ChannelGroup, ChannelItem, ConnectionTestResult,
@@ -49,6 +51,10 @@ pub struct AppState {
     pub playback_settings: Arc<RwLock<PlaybackSettings>>,
     pub creds_cache: Arc<RwLock<HashMap<String, ZeroizingSourceCredentials>>>,
     pub relay_sessions: Arc<RelaySessions>,
+    /// Last/previous/recent channel writes, off the zap path (P2-02).
+    pub zap_book: Arc<crate::bookkeeping::ZapBookkeeper>,
+    /// Refreshes and syncs with progress and cancellation (P2-12).
+    pub jobs: Arc<crate::jobs::JobManager>,
 }
 
 type CredentialsCache = RwLock<HashMap<String, ZeroizingSourceCredentials>>;
@@ -125,9 +131,14 @@ where
     F: FnOnce() -> AppResult<T> + Send + 'static,
     T: Send + 'static,
 {
-    tokio::task::spawn_blocking(f)
-        .await
-        .map_err(|e| AppError::Invalid(format!("Background task failed: {e}")))?
+    // A job's blocking steps check for cancellation and report progress (P2-12).
+    let job = crate::jobs::current();
+    tokio::task::spawn_blocking(move || {
+        let _job = job.map(crate::jobs::enter);
+        f()
+    })
+    .await
+    .map_err(|e| AppError::Invalid(format!("Background task failed: {e}")))?
 }
 
 async fn run_blocking_infallible<F, T>(f: F) -> AppResult<T>
@@ -135,9 +146,13 @@ where
     F: FnOnce() -> T + Send + 'static,
     T: Send + 'static,
 {
-    tokio::task::spawn_blocking(f)
-        .await
-        .map_err(|e| AppError::Invalid(format!("Background task failed: {e}")))
+    let job = crate::jobs::current();
+    tokio::task::spawn_blocking(move || {
+        let _job = job.map(crate::jobs::enter);
+        f()
+    })
+    .await
+    .map_err(|e| AppError::Invalid(format!("Background task failed: {e}")))
 }
 
 #[derive(Debug, Serialize)]
@@ -180,8 +195,9 @@ pub fn finish_installer_setup(app: tauri::AppHandle) {
 
 #[tauri::command]
 pub async fn list_sources(state: State<'_, AppState>) -> AppResult<Vec<SourceSummary>> {
+    // The Settings and account lists show live counts; playback and search use the stored ones.
     let db = Arc::clone(&state.db);
-    run_blocking(move || db.list_sources()).await
+    run_blocking(move || db.list_sources_with_counts()).await
 }
 
 #[tauri::command]
@@ -642,6 +658,7 @@ pub async fn refresh_source_catalog(
 }
 
 async fn run_epg_sync_for_source(
+    jobs: Arc<crate::jobs::JobManager>,
     http: Client,
     db: Arc<Database>,
     player: Arc<PlayerManager>,
@@ -656,6 +673,28 @@ async fn run_epg_sync_for_source(
         player.push_log(&format!("EPG sync skipped for '{}': empty XMLTV URL", source_name));
         return;
     }
+    // Runs as a job: progress events, and Cancel discards the staged guide (P2-12).
+    let guard = jobs.start("epg", &source_id, &source_name, "Downloading guide");
+    let res = crate::jobs::scope(
+        guard.job().clone(),
+        epg_sync_job(http, db, player, source_id, source_name, xmltv_url, user_agent, referrer, now_ms),
+    )
+    .await;
+    let _ = guard.finish(res);
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn epg_sync_job(
+    http: Client,
+    db: Arc<Database>,
+    player: Arc<PlayerManager>,
+    source_id: String,
+    source_name: String,
+    xmltv_url: String,
+    user_agent: String,
+    referrer: String,
+    now_ms: i64,
+) -> AppResult<usize> {
     // Wall time of the whole sync, download included (closed when this function returns).
     let _perf = tracing::info_span!("perf.epg_import");
 
@@ -672,7 +711,7 @@ async fn run_epg_sync_for_source(
                 "EPG allowed-ids query failed for '{}': {}",
                 source_name, e
             ));
-            return;
+            return Err(e);
         }
     };
 
@@ -691,7 +730,8 @@ async fn run_epg_sync_for_source(
         req = req.header("Referer", referrer.trim());
     }
 
-    let resp = match req.send().await {
+    let sent = crate::jobs::cancellable(async { Ok(req.send().await) }).await?;
+    let resp = match sent {
         Ok(r) if r.status().is_success() => r,
         Ok(r) => {
             player.push_log(&format!(
@@ -699,12 +739,13 @@ async fn run_epg_sync_for_source(
                 source_name,
                 r.status()
             ));
-            return;
+            return Err(AppError::Invalid(format!("EPG fetch returned HTTP {}", r.status())));
         }
         Err(e) => {
             // without_url: an Xtream XMLTV URL carries the username and password.
-            player.push_log(&format!("EPG fetch failed for '{}': {}", source_name, e.without_url()));
-            return;
+            let e = e.without_url();
+            player.push_log(&format!("EPG fetch failed for '{}': {}", source_name, e));
+            return Err(AppError::from(e));
         }
     };
 
@@ -719,6 +760,7 @@ async fn run_epg_sync_for_source(
     let parse_res = run_blocking(move || {
         db_for_epg.begin_epg_stage(&sid)?;
         xmltv::parse_xmltv_stream(&sid, reader, &allowed, win_start, win_end, 5000, |batch| {
+            crate::jobs::check()?; // Cancel lands between batches
             db_for_epg.stage_epg_batch(batch)
         })
     })
@@ -734,8 +776,13 @@ async fn run_epg_sync_for_source(
         (_, Some(pe)) => Err(AppError::Invalid(format!("EPG download failed: {pe}"))),
         (res, None) => res,
     };
+    // Cancelled after the last batch: discard rather than commit.
+    let parse_res = parse_res.and_then(|c| crate::jobs::check().map(|_| c));
     let parse_res = match parse_res {
         Ok(count) => {
+            if let Some(j) = crate::jobs::current() {
+                j.phase("Saving guide", 0);
+            }
             let db_c = Arc::clone(&db);
             let sid_c = source_id.clone();
             run_blocking(move || db_c.commit_epg_stage(&sid_c).map(|_| count)).await
@@ -749,18 +796,19 @@ async fn run_epg_sync_for_source(
     };
     match parse_res {
         Ok(count) => {
-            {
-                player.push_log(&format!(
-                    "EPG synced for '{}': {} programs",
-                    source_name, count
-                ));
-            }
+            player.push_log(&format!("EPG synced for '{}': {} programs", source_name, count));
+            Ok(count)
         }
         Err(e) => {
+            if crate::jobs::check().is_err() {
+                player.push_log(&format!("EPG sync cancelled for '{}'; kept the previous guide", source_name));
+                return Err(AppError::Cancelled);
+            }
             player.notify_sync_problem(&format!(
                 "EPG sync failed for '{}': {} (kept the previous guide)",
                 source_name, e
             ));
+            Err(e)
         }
     }
 }
@@ -811,6 +859,7 @@ pub fn m3u_catalog_inserts(
 }
 
 fn spawn_background_epg_sync(
+    jobs: Arc<crate::jobs::JobManager>,
     http: Client,
     db: Arc<Database>,
     player: Arc<PlayerManager>,
@@ -826,6 +875,7 @@ fn spawn_background_epg_sync(
     }
     tauri::async_runtime::spawn(async move {
         run_epg_sync_for_source(
+            jobs,
             http,
             db,
             player,
@@ -841,6 +891,7 @@ fn spawn_background_epg_sync(
 }
 
 fn spawn_background_xtream_post_sync(
+    jobs: Arc<crate::jobs::JobManager>,
     http: Client,
     db: Arc<Database>,
     player: Arc<PlayerManager>,
@@ -854,6 +905,7 @@ fn spawn_background_xtream_post_sync(
 ) {
     tauri::async_runtime::spawn(async move {
         run_epg_sync_for_source(
+            Arc::clone(&jobs),
             http.clone(),
             Arc::clone(&db),
             Arc::clone(&player),
@@ -868,18 +920,29 @@ fn spawn_background_xtream_post_sync(
 
         for is_series in [false, true] {
             let label = if is_series { "Series" } else { "Movies" };
-            match xtream::sync_xtream_vod_cache(
-                &http,
-                Arc::clone(&db),
-                &source_id,
-                &creds,
-                &user_agent,
-                &referrer,
-                is_series,
-                now_ms,
+            let guard = jobs.start("vod", &source_id, &source_name, &format!("Downloading {}", label.to_lowercase()));
+            let res = crate::jobs::scope(
+                guard.job().clone(),
+                xtream::sync_xtream_vod_cache(
+                    &http,
+                    Arc::clone(&db),
+                    &source_id,
+                    &creds,
+                    &user_agent,
+                    &referrer,
+                    is_series,
+                    now_ms,
+                ),
             )
-            .await
-            {
+            .await;
+            match guard.finish(res) {
+                Err(AppError::Cancelled) => {
+                    player.push_log(&format!(
+                        "VOD {} sync cancelled for '{}'; kept the previous list",
+                        label, source_name
+                    ));
+                    break; // a cancelled VOD sync stops this source's remaining VOD sync
+                }
                 Ok((cats, titles)) => {
                     player.push_log(&format!(
                         "VOD {} cache synced for '{}': {} categories, {} titles",
@@ -926,17 +989,33 @@ async fn refresh_source_catalog_inner(
             return Err(e);
         }
     };
+    // The rest runs as a job: progress events, and Cancel stops it at the next batch with the
+    // previous catalogue intact (P2-12).
+    let guard = state.jobs.start("catalog", source_id, &src.name, "Downloading");
+    let res = crate::jobs::scope(guard.job().clone(), refresh_catalog_job(state, source_id, src, creds)).await;
+    if matches!(res, Err(AppError::Cancelled)) || guard.job().is_cancelled() {
+        state.player.push_log(&format!("Source refresh cancelled for {source_id}; kept the previous catalog"));
+    }
+    guard.finish(res)
+}
+
+async fn refresh_catalog_job(
+    state: &AppState,
+    source_id: &str,
+    src: SourceSummary,
+    creds: SourceCredentials,
+) -> AppResult<SourceSummary> {
     let now_ms = Utc::now().timestamp_millis();
 
     match creds {
         SourceCredentials::Xtream(xc) => {
-            let cat_res = xtream::fetch_live_catalog(
+            let cat_res = crate::jobs::cancellable(xtream::fetch_live_catalog(
                 &state.http,
                 source_id,
                 &xc,
                 &src.user_agent,
                 &src.referrer,
-            )
+            ))
             .await;
             match cat_res {
                 Ok((groups, channels)) => {
@@ -990,6 +1069,7 @@ async fn refresh_source_catalog_inner(
                         xtream::build_xmltv_url(&xc)
                     };
                     spawn_background_xtream_post_sync(
+                        Arc::clone(&state.jobs),
                         state.http.clone(),
                         Arc::clone(&state.db),
                         Arc::clone(&state.player),
@@ -1019,14 +1099,17 @@ async fn refresh_source_catalog_inner(
             if !src.referrer.is_empty() {
                 req = req.header("Referer", &src.referrer);
             }
-            let resp = req.send().await.map_err(|e| {
-                // without_url: playlist URLs often carry the username and password.
-                let e = e.without_url();
-                state
-                    .player
-                    .push_log(&format!("M3U fetch failed for '{}': {}", src.name, e));
-                e
-            })?;
+            let resp = crate::jobs::cancellable(async {
+                req.send().await.map_err(|e| {
+                    // without_url: playlist URLs often carry the username and password.
+                    let e = e.without_url();
+                    state
+                        .player
+                        .push_log(&format!("M3U fetch failed for '{}': {}", src.name, e));
+                    AppError::from(e)
+                })
+            })
+            .await?;
             if !resp.status().is_success() {
                 let msg = format!("M3U playlist returned HTTP {}", resp.status());
                 state
@@ -1133,6 +1216,7 @@ async fn refresh_source_catalog_inner(
             ));
 
             spawn_background_epg_sync(
+                Arc::clone(&state.jobs),
                 state.http.clone(),
                 Arc::clone(&state.db),
                 Arc::clone(&state.player),
@@ -1243,7 +1327,8 @@ pub async fn list_recent_channel_ids(
     limit: usize,
 ) -> AppResult<Vec<String>> {
     let db = Arc::clone(&state.db);
-    run_blocking(move || db.list_recent_channel_ids(limit)).await
+    let zap_book = Arc::clone(&state.zap_book);
+    run_blocking(move || Ok(zap_book.merge_recents(db.list_recent_channel_ids(limit)?, limit))).await
 }
 
 #[tauri::command]
@@ -1568,6 +1653,7 @@ pub async fn play_channel(state: State<'_, AppState>, channel_id: String) -> App
     let player_log = Arc::clone(&state.player);
     let creds_cache = Arc::clone(&state.creds_cache);
     let dvr = Arc::clone(&state.dvr);
+    let zap_book = Arc::clone(&state.zap_book);
 
     let res = run_blocking(move || {
         let perf_zap = tracing::info_span!("perf.zap");
@@ -1579,13 +1665,8 @@ pub async fn play_channel(state: State<'_, AppState>, channel_id: String) -> App
         parental::update_active_watching_channel(Some(&ch.id));
         let resolved = resolve_channel_stream(&db, &creds_cache, &ch, &settings.default_format)?;
 
-        if let Some(prev) = db.get_setting::<String>("last_channel_id")? {
-            if prev != ch.id {
-                let _ = db.set_setting("prev_channel_id", &prev);
-            }
-        }
-        let _ = db.set_setting("last_channel_id", &ch.id);
-        let _ = db.record_recent_channel(&ch.id, Utc::now().timestamp_millis());
+        // Memory only: written within 500 ms by the bookkeeping thread, never on the zap path.
+        zap_book.note_zap(&ch.id, Utc::now().timestamp_millis());
 
         let (url, fallback_hls_url, fallback_ts_url, is_recording_channel) =
             if let Some(share_url) = dvr.active_share_url_for_channel(&ch.id) {
@@ -1892,6 +1973,7 @@ pub async fn play_vod_episode(
         }
     };
     let db = Arc::clone(&state.db);
+    let book = Arc::clone(&state.zap_book);
     let player = Arc::clone(&state.player);
 
     let res = run_blocking(move || {
@@ -1905,7 +1987,20 @@ pub async fn play_vod_episode(
         }
         // The owning series is looked up here, not taken from the caller (P1-27): leaving out
         // series_id used to skip the series lock. The argument only adds a candidate.
-        let found = db.episode_series_candidates(&source_id, &episode_id)?;
+        let found = book.read_progress(|ops| -> AppResult<Vec<String>> {
+            let mut found = db.episode_series_candidates(&source_id, &episode_id)?;
+            // Unwritten progress names series too (P2-10): without them a just-saved episode
+            // would skip its series lock until the bookkeeper wrote it.
+            for key in progress_op_keys(ops) {
+                if let Some(e) = apply_watch_progress_ops(db.get_vod_resume(&key)?, &key, ops) {
+                    let same_episode = e.item_key == ep_key || e.stream_id == episode_id;
+                    if e.source_id == source_id && same_episode && !e.series_id.is_empty() && !found.contains(&e.series_id) {
+                        found.push(e.series_id);
+                    }
+                }
+            }
+            Ok(found)
+        })?;
         let mut candidates = found.clone();
         if let Some(sid) = series_id.as_deref().filter(|s| !s.is_empty()) {
             if !candidates.iter().any(|c| c == sid) {
@@ -2573,13 +2668,33 @@ pub async fn fetch_series_detail_cmd(
     }
 }
 
+/// Streams the progress of every refresh and sync (P2-12) and returns the ones running now.
+#[tauri::command]
+pub async fn subscribe_jobs(
+    state: State<'_, AppState>,
+    on_event: tauri::ipc::Channel<crate::jobs::JobEvent>,
+) -> AppResult<Vec<crate::jobs::JobEvent>> {
+    Ok(state.jobs.subscribe(move |ev| on_event.send(ev.clone()).is_ok()))
+}
+
+/// Asks a running job to stop at its next batch; false when it already ended.
+#[tauri::command]
+pub async fn cancel_job(state: State<'_, AppState>, job_id: u64) -> AppResult<bool> {
+    let found = state.jobs.cancel(job_id);
+    if found {
+        state.player.push_log(&format!("Job {job_id}: cancel requested"));
+    }
+    Ok(found)
+}
+
 #[tauri::command]
 pub async fn save_vod_resume(
     state: State<'_, AppState>,
     entry: VodResumeEntry,
 ) -> AppResult<()> {
-    let db = Arc::clone(&state.db);
-    run_blocking(move || db.save_vod_resume(&entry)).await
+    // Written behind (P2-10): a resume save no longer waits for a catalogue replace.
+    state.zap_book.note_progress(WatchProgressOp::Save(entry));
+    Ok(())
 }
 
 #[tauri::command]
@@ -2588,7 +2703,11 @@ pub async fn get_vod_resume(
     item_key: String,
 ) -> AppResult<Option<VodResumeEntry>> {
     let db = Arc::clone(&state.db);
-    run_blocking(move || db.get_vod_resume(&item_key)).await
+    let book = Arc::clone(&state.zap_book);
+    run_blocking(move || {
+        book.read_progress(|ops| Ok(apply_watch_progress_ops(db.get_vod_resume(&item_key)?, &item_key, ops)))
+    })
+    .await
 }
 
 #[tauri::command]
@@ -2911,7 +3030,11 @@ pub async fn reset_unreadable_vault_key() -> AppResult<()> {
 #[tauri::command]
 pub async fn get_settings_bundle(state: State<'_, AppState>) -> AppResult<SettingsBundle> {
     let db = Arc::clone(&state.db);
+    let zap_book = Arc::clone(&state.zap_book);
     run_blocking(move || {
+        let mut last_channel_id = db.get_setting::<String>("last_channel_id")?;
+        let mut prev_channel_id = db.get_setting::<String>("prev_channel_id")?;
+        zap_book.overlay_last_prev(&mut last_channel_id, &mut prev_channel_id);
         Ok(SettingsBundle {
             playback: db.get_playback_settings()?,
             display: db.get_display_settings()?,
@@ -2921,8 +3044,8 @@ pub async fn get_settings_bundle(state: State<'_, AppState>) -> AppResult<Settin
             keybindings: db
                 .get_setting::<Value>("keybindings")?
                 .unwrap_or(Value::Null),
-            last_channel_id: db.get_setting::<String>("last_channel_id")?,
-            prev_channel_id: db.get_setting::<String>("prev_channel_id")?,
+            last_channel_id,
+            prev_channel_id,
             active_group_preset: db.get_setting::<String>("active_group_preset")?,
             ui_prefs: db.get_setting::<Value>("ui_prefs")?.unwrap_or(Value::Null),
         })
@@ -3427,8 +3550,53 @@ pub async fn list_watch_progress(
     limit: Option<usize>,
 ) -> AppResult<Vec<VodResumeEntry>> {
     let db = Arc::clone(&state.db);
+    let book = Arc::clone(&state.zap_book);
     let lim = limit.unwrap_or(200);
-    run_blocking(move || db.list_watch_progress(unfinished_only, lim)).await
+    run_blocking(move || {
+        book.read_progress(|ops| {
+            // A pending delete can pull a row out of the stored page: read one extra per key.
+            let extra = progress_op_keys(ops).len();
+            let stored = db.list_watch_progress(unfinished_only, lim + extra)?;
+            let mut out = overlay_progress(&db, stored, ops, |e| {
+                !unfinished_only || (!e.finished && e.position_sec >= 30.0)
+            })?;
+            out.sort_by(|a, b| b.updated_at_ms.cmp(&a.updated_at_ms));
+            out.truncate(lim);
+            Ok(out)
+        })
+    })
+    .await
+}
+
+/// The distinct item keys of `ops`, in first-seen order.
+fn progress_op_keys(ops: &[WatchProgressOp]) -> Vec<String> {
+    let mut keys: Vec<String> = Vec::new();
+    for op in ops {
+        if !keys.iter().any(|k| k == op.item_key()) {
+            keys.push(op.item_key().to_string());
+        }
+    }
+    keys
+}
+
+/// `stored` with the unwritten changes in `ops` applied: each changed row is replaced by its
+/// merged state, or dropped, and kept only if `keep` accepts it. The caller re-sorts.
+fn overlay_progress(
+    db: &Database,
+    mut stored: Vec<VodResumeEntry>,
+    ops: &[WatchProgressOp],
+    keep: impl Fn(&VodResumeEntry) -> bool,
+) -> AppResult<Vec<VodResumeEntry>> {
+    for key in progress_op_keys(ops) {
+        let base = match stored.iter().position(|e| e.item_key == key) {
+            Some(i) => Some(stored.remove(i)),
+            None => db.get_vod_resume(&key)?,
+        };
+        if let Some(e) = apply_watch_progress_ops(base, &key, ops).filter(|e| keep(e)) {
+            stored.push(e);
+        }
+    }
+    Ok(stored)
 }
 
 #[tauri::command]
@@ -3438,7 +3606,18 @@ pub async fn list_series_progress(
     series_id: String,
 ) -> AppResult<Vec<VodResumeEntry>> {
     let db = Arc::clone(&state.db);
-    run_blocking(move || db.list_series_progress(&source_id, &series_id)).await
+    let book = Arc::clone(&state.zap_book);
+    run_blocking(move || {
+        book.read_progress(|ops| {
+            let stored = db.list_series_progress(&source_id, &series_id)?;
+            let mut out = overlay_progress(&db, stored, ops, |e| e.source_id == source_id && e.series_id == series_id)?;
+            out.sort_by(|a, b| {
+                (a.season, a.episode).cmp(&(b.season, b.episode)).then(b.updated_at_ms.cmp(&a.updated_at_ms))
+            });
+            Ok(out)
+        })
+    })
+    .await
 }
 
 #[tauri::command]
@@ -3446,8 +3625,8 @@ pub async fn delete_watch_progress(
     state: State<'_, AppState>,
     item_key: String,
 ) -> AppResult<()> {
-    let db = Arc::clone(&state.db);
-    run_blocking(move || db.delete_watch_progress(&item_key)).await
+    state.zap_book.note_progress(WatchProgressOp::Delete(item_key));
+    Ok(())
 }
 
 #[tauri::command]
