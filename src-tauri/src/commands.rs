@@ -768,16 +768,22 @@ async fn epg_sync_job(
     let sid = source_id.clone();
     let db_for_epg = Arc::clone(&db);
 
-    // Stage the new guide and swap it in only after the whole download parsed; a failed
-    // download keeps the previous guide (P1-01).
-    let parse_res = run_blocking(move || {
-        db_for_epg.begin_epg_stage(&sid)?;
-        xmltv::parse_xmltv_stream(&sid, reader, &allowed, win_start, win_end, 5000, |batch| {
+    // Write the new guide as a new generation and make it the guide only after the whole
+    // download parsed; until then every read shows the previous one, and a failed download
+    // keeps it (P1-01, P2-08).
+    let staged = run_blocking(move || {
+        let gen = db_for_epg.begin_epg_stage(&sid)?;
+        let res = xmltv::parse_xmltv_stream(&sid, reader, &allowed, win_start, win_end, 5000, |batch| {
             crate::jobs::check()?; // Cancel lands between batches
-            db_for_epg.stage_epg_batch(batch)
-        })
+            db_for_epg.stage_epg_batch(gen, batch)
+        });
+        Ok((gen, res))
     })
     .await;
+    let (gen, parse_res) = match staged {
+        Ok((gen, res)) => (Some(gen), res),
+        Err(e) => (None, Err(e)),
+    };
 
     let pump_res = pump_handle.await;
     let pump_err = match pump_res {
@@ -798,20 +804,55 @@ async fn epg_sync_job(
             }
             let db_c = Arc::clone(&db);
             let sid_c = source_id.clone();
-            run_blocking(move || db_c.commit_epg_stage(&sid_c).map(|_| count)).await
+            let gen = gen.expect("a parsed import has a generation");
+            match run_blocking(move || db_c.flip_epg_stage(&sid_c, gen)).await {
+                Ok(None) => Ok(0),
+                Ok(Some(old)) => {
+                    // The new guide shows from here; removing the old one is housekeeping
+                    // (P2-08). It is not cancelled; if the app closes first, the next start
+                    // finishes it.
+                    player.push_log(&format!("EPG synced for '{}': {} programs", source_name, count));
+                    if let Some(j) = crate::jobs::current() {
+                        j.phase("Removing the old guide", 0);
+                    }
+                    let t0 = std::time::Instant::now();
+                    let db_c = Arc::clone(&db);
+                    let sid_c = source_id.clone();
+                    match run_blocking(move || db_c.delete_epg_gen(&sid_c, old)).await {
+                        Ok(n) => player.push_log(&format!(
+                            "EPG cleanup for '{}': removed {} old programmes in {} ms",
+                            source_name,
+                            n,
+                            t0.elapsed().as_millis()
+                        )),
+                        Err(e) => player.push_log(&format!(
+                            "EPG cleanup for '{}' stopped: {} (the next start finishes it)",
+                            source_name, e
+                        )),
+                    }
+                    Ok(count.max(1))
+                }
+                Err(e) => Err(e),
+            }
         }
         Err(e) => {
-            let db_c = Arc::clone(&db);
-            let sid_c = source_id.clone();
-            let _ = run_blocking(move || db_c.discard_epg_stage(&sid_c)).await;
+            if let Some(gen) = gen {
+                let db_c = Arc::clone(&db);
+                let sid_c = source_id.clone();
+                let _ = run_blocking(move || db_c.discard_epg_stage(&sid_c, gen)).await;
+            }
             Err(e)
         }
     };
     match parse_res {
-        Ok(count) => {
-            player.push_log(&format!("EPG synced for '{}': {} programs", source_name, count));
-            Ok(count)
+        Ok(0) => {
+            player.push_log(&format!(
+                "EPG sync for '{}' found no programmes for its channels; kept the previous guide",
+                source_name
+            ));
+            Ok(0)
         }
+        Ok(count) => Ok(count), // logged at the flip
         Err(e) => {
             if crate::jobs::check().is_err() {
                 player.push_log(&format!("EPG sync cancelled for '{}'; kept the previous guide", source_name));

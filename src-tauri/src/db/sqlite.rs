@@ -32,7 +32,53 @@ pub struct Database {
     interactive_waiting: AtomicUsize,
     /// Set by the app teardown: new bulk transactions are refused so the writer drains.
     bulk_closed: AtomicBool,
+    /// Guide generations left behind by a crash or a teardown mid-import, listed when the
+    /// database opens (before any import can start) and deleted by `purge_orphan_epg_gens`.
+    orphan_epg_gens: Mutex<Vec<(String, i64)>>,
+    /// Background WAL checkpoints on their own connection (file databases only).
+    checkpointer: Mutex<Option<Checkpointer>>,
 }
+
+/// Copies the WAL back into the database file on its own connection, every
+/// `CHECKPOINT_EVERY`, instead of at whichever commit crosses the auto-checkpoint size: with
+/// guide imports writing straight into the indexed tables (P2-08) that commit was as often a
+/// user's toggle as an import batch. PASSIVE checkpoints never block the writer or readers.
+struct Checkpointer {
+    stop: Option<std::sync::mpsc::Sender<()>>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+const CHECKPOINT_EVERY: std::time::Duration = std::time::Duration::from_millis(250);
+
+impl Checkpointer {
+    fn start(path: &Path) -> AppResult<Self> {
+        let conn = Connection::open(path)?;
+        conn.execute_batch("PRAGMA busy_timeout = 5000;")?;
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let handle = std::thread::Builder::new().name("db-checkpoint".into()).spawn(move || {
+            while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = rx.recv_timeout(CHECKPOINT_EVERY) {
+                let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+            }
+        })?;
+        Ok(Self { stop: Some(tx), handle: Some(handle) })
+    }
+}
+
+impl Drop for Checkpointer {
+    fn drop(&mut self) {
+        self.stop.take(); // wakes the thread, which then exits and closes its connection
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+/// Rows deleted per transaction when an old guide generation is cleaned up (P2-08).
+const EPG_DELETE_CHUNK: usize = 250;
+/// Programmes written per transaction. The guide now goes straight into the indexed table and
+/// its search index, so a transaction is short enough that an interactive write queued behind
+/// it waits only briefly (P2-08, P2-11).
+const EPG_WRITE_CHUNK: usize = 1_000;
 
 thread_local! {
     /// Readers this thread holds right now (bit i = reader i), so a nested read never blocks on
@@ -115,6 +161,10 @@ impl Database {
              PRAGMA foreign_keys = ON;",
         )?;
         migrate_conn(&mut writer)?;
+        let orphans = find_orphan_epg_gens(&writer)?;
+        // Checkpoints run on the checkpointer's connection, not inside commits (P2-08).
+        writer.execute_batch("PRAGMA wal_autocheckpoint = 0;")?;
+        let checkpointer = Checkpointer::start(path)?;
 
         let mut readers = Vec::with_capacity(crate::db::DB_READ_POOL_SIZE);
         for _ in 0..crate::db::DB_READ_POOL_SIZE {
@@ -143,6 +193,8 @@ impl Database {
             read_idx: AtomicUsize::new(0),
             interactive_waiting: AtomicUsize::new(0),
             bulk_closed: AtomicBool::new(false),
+            orphan_epg_gens: Mutex::new(orphans),
+            checkpointer: Mutex::new(Some(checkpointer)),
         })
     }
 
@@ -159,6 +211,8 @@ impl Database {
             read_idx: AtomicUsize::new(0),
             interactive_waiting: AtomicUsize::new(0),
             bulk_closed: AtomicBool::new(false),
+            orphan_epg_gens: Mutex::new(Vec::new()),
+            checkpointer: Mutex::new(None),
         })
     }
 
@@ -201,6 +255,11 @@ impl Database {
     /// of a transaction finishes it and stops at its next one.
     pub fn close_bulk_lane(&self) {
         self.bulk_closed.store(true, Ordering::SeqCst);
+    }
+
+    /// Stops the background checkpoints (before the teardown's own TRUNCATE checkpoint).
+    pub fn stop_checkpointer(&self) {
+        drop(self.checkpointer.lock().take());
     }
 
     /// A reader for searches, lists and other longer reads: the first free one of readers 1..,
@@ -1413,7 +1472,11 @@ impl Database {
         let vod_movie_count = m3u_movie_count + xtream_movie_count;
         let vod_series_count = m3u_series_count + xtream_series_count;
         let epg_program_count: i64 =
-            conn.query_row("SELECT COUNT(*) FROM epg_programs", [], |r| r.get(0))?;
+            conn.query_row(
+                "SELECT COUNT(*) FROM epg_programs p JOIN sources s ON s.id = p.source_id AND p.gen = s.active_epg_gen",
+                [],
+                |r| r.get(0),
+            )?;
         let data_dir = crate::db::app_data_dir()
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_default();
@@ -1810,84 +1873,135 @@ impl Database {
     pub fn replace_epg_for_source(&self, source_id: &str, programs: &[EpgProgram]) -> AppResult<()> {
         let mut conn = self.write_bulk()?;
         let tx = conn.transaction()?;
-        tx.execute("DELETE FROM epg_fts WHERE source_id = ?1", params![source_id])?;
+        let gen: i64 =
+            tx.query_row("SELECT active_epg_gen FROM sources WHERE id = ?1", params![source_id], |r| r.get(0))?;
         tx.execute(
-            "DELETE FROM epg_programs WHERE source_id = ?1",
+            "DELETE FROM epg_fts WHERE rowid IN (SELECT rowid FROM epg_programs WHERE source_id = ?1)",
             params![source_id],
         )?;
-        insert_epg_programs_tx(&tx, programs)?;
-        tx.commit()?;
-        Ok(())
-    }
-
-    /// Starts staging a new guide for `source_id` in a TEMP table on the writer connection. The
-    /// live guide is untouched until `commit_epg_stage`, so a failed download keeps it (P1-01).
-    pub fn begin_epg_stage(&self, source_id: &str) -> AppResult<()> {
-        let conn = self.write_bulk()?;
-        conn.execute_batch(
-            "CREATE TEMP TABLE IF NOT EXISTS epg_programs_stage (
-                id, source_id, channel_tvg_id, title, description,
-                start_utc_ms, stop_utc_ms, category, episode, poster_url)",
-        )?;
-        conn.execute("DELETE FROM temp.epg_programs_stage WHERE source_id = ?1", params![source_id])?;
-        Ok(())
-    }
-
-    pub fn stage_epg_batch(&self, programs: &[EpgProgram]) -> AppResult<()> {
-        if programs.is_empty() {
-            return Ok(());
-        }
-        let mut conn = self.write_bulk()?;
-        let tx = conn.transaction()?;
-        {
-            let mut stmt = tx.prepare_cached(
-                "INSERT INTO temp.epg_programs_stage
-                 (id, source_id, channel_tvg_id, title, description, start_utc_ms, stop_utc_ms, category, episode, poster_url)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-            )?;
-            for p in programs {
-                stmt.execute(params![
-                    p.id, p.source_id, p.channel_tvg_id, p.title, p.description,
-                    p.start_utc_ms, p.stop_utc_ms, p.category, p.episode, p.poster_url,
-                ])?;
-            }
-        }
-        tx.commit()?;
-        Ok(())
-    }
-
-    /// Replaces the live guide of `source_id` with the staged one in one transaction.
-    pub fn commit_epg_stage(&self, source_id: &str) -> AppResult<usize> {
-        let mut conn = self.write_bulk()?;
-        let tx = conn.transaction()?;
-        tx.execute("DELETE FROM epg_fts WHERE source_id = ?1", params![source_id])?;
         tx.execute("DELETE FROM epg_programs WHERE source_id = ?1", params![source_id])?;
-        let n = tx.execute(
-            "INSERT OR REPLACE INTO epg_programs
-             (id, source_id, channel_tvg_id, title, description, start_utc_ms, stop_utc_ms, category, episode, poster_url)
-             SELECT id, source_id, channel_tvg_id, title, description, start_utc_ms, stop_utc_ms, category, episode, poster_url
-             FROM temp.epg_programs_stage WHERE source_id = ?1",
-            params![source_id],
-        )?;
-        tx.execute(
-            "INSERT INTO epg_fts (program_id, source_id, channel_tvg_id, title, description)
-             SELECT id, source_id, channel_tvg_id, title, description FROM epg_programs WHERE source_id = ?1",
-            params![source_id],
-        )?;
-        tx.execute("DELETE FROM temp.epg_programs_stage WHERE source_id = ?1", params![source_id])?;
+        insert_epg_programs_tx(&tx, gen, programs)?;
         tx.commit()?;
-        Ok(n)
+        Ok(())
     }
 
-    pub fn discard_epg_stage(&self, source_id: &str) -> AppResult<()> {
+    /// Starts a guide import for `source_id` and returns its generation. Rows go straight into
+    /// `epg_programs` under that generation while every read keeps showing the active one, so
+    /// the guide never empties and a failed download keeps it (P1-01, P2-08). The number is
+    /// above every generation on disk, so a leftover from a crash is never written to again.
+    pub fn begin_epg_stage(&self, source_id: &str) -> AppResult<i64> {
         let conn = self.write_bulk()?;
-        conn.execute_batch(
-            "CREATE TEMP TABLE IF NOT EXISTS epg_programs_stage (
-                id, source_id, channel_tvg_id, title, description,
-                start_utc_ms, stop_utc_ms, category, episode, poster_url)",
-        )?;
-        conn.execute("DELETE FROM temp.epg_programs_stage WHERE source_id = ?1", params![source_id])?;
+        let active: i64 = conn
+            .query_row("SELECT active_epg_gen FROM sources WHERE id = ?1", params![source_id], |r| r.get(0))
+            .optional()?
+            .ok_or_else(|| crate::error::AppError::Invalid(format!("unknown source {source_id}")))?;
+        let max: Option<i64> = conn.query_row(
+            "SELECT gen FROM epg_programs WHERE source_id = ?1 ORDER BY gen DESC LIMIT 1",
+            params![source_id],
+            |r| r.get(0),
+        ).optional()?;
+        Ok(active.max(max.unwrap_or(active)) + 1)
+    }
+
+    /// Writes one batch of the import begun by `begin_epg_stage` (one transaction, P2-10).
+    pub fn stage_epg_batch(&self, gen: i64, programs: &[EpgProgram]) -> AppResult<()> {
+        for chunk in programs.chunks(EPG_WRITE_CHUNK) {
+            let mut conn = self.write_bulk()?;
+            let tx = conn.transaction()?;
+            insert_epg_programs_tx(&tx, gen, chunk)?;
+            tx.commit()?;
+        }
         Ok(())
+    }
+
+    /// `flip_epg_stage`, then `delete_epg_gen` of the previous generation. Returns the
+    /// programmes now shown (0: the import had none and the previous guide stays).
+    pub fn commit_epg_stage(&self, source_id: &str, gen: i64) -> AppResult<usize> {
+        let Some(old) = self.flip_epg_stage(source_id, gen)? else {
+            return Ok(0);
+        };
+        self.delete_epg_gen(source_id, old)?;
+        let conn = self.write_bulk()?;
+        let n: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM epg_programs WHERE source_id = ?1 AND gen = ?2",
+            params![source_id, gen],
+            |r| r.get(0),
+        )?;
+        Ok(n.max(0) as usize)
+    }
+
+    /// Makes generation `gen` the guide of `source_id` in one small transaction and returns the
+    /// previous generation, for `delete_epg_gen`. An import with no programmes is discarded
+    /// instead and the previous guide kept (None).
+    pub fn flip_epg_stage(&self, source_id: &str, gen: i64) -> AppResult<Option<i64>> {
+        let old = {
+            let mut conn = self.write_bulk()?;
+            let any: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM epg_programs WHERE source_id = ?1 AND gen = ?2)",
+                params![source_id, gen],
+                |r| r.get(0),
+            )?;
+            if !any {
+                None
+            } else {
+                let tx = conn.transaction()?;
+                let old: i64 = tx.query_row(
+                    "SELECT active_epg_gen FROM sources WHERE id = ?1",
+                    params![source_id],
+                    |r| r.get(0),
+                )?;
+                tx.execute("UPDATE sources SET active_epg_gen = ?2 WHERE id = ?1", params![source_id, gen])?;
+                tx.commit()?;
+                Some(old)
+            }
+        };
+        if old.is_none() {
+            self.delete_epg_gen(source_id, gen)?;
+        }
+        Ok(old)
+    }
+
+    /// Drops an import that failed or was cancelled; the active guide is untouched.
+    pub fn discard_epg_stage(&self, source_id: &str, gen: i64) -> AppResult<()> {
+        self.delete_epg_gen(source_id, gen).map(|_| ())
+    }
+
+    /// Deletes one guide generation of a source, `EPG_DELETE_CHUNK` rows per transaction, so
+    /// interactive writes and other imports get the writer between chunks (P2-08, P2-11).
+    pub fn delete_epg_gen(&self, source_id: &str, gen: i64) -> AppResult<usize> {
+        let mut total = 0;
+        loop {
+            let mut conn = self.write_bulk()?;
+            let tx = conn.transaction()?;
+            let rowids: Vec<i64> = tx
+                .prepare_cached("SELECT rowid FROM epg_programs WHERE source_id = ?1 AND gen = ?2 LIMIT ?3")?
+                .query_map(params![source_id, gen, EPG_DELETE_CHUNK as i64], |r| r.get(0))?
+                .collect::<Result<_, _>>()?;
+            if rowids.is_empty() {
+                return Ok(total);
+            }
+            {
+                let mut del_fts = tx.prepare_cached("DELETE FROM epg_fts WHERE rowid = ?1")?;
+                let mut del = tx.prepare_cached("DELETE FROM epg_programs WHERE rowid = ?1")?;
+                for id in &rowids {
+                    del_fts.execute(params![id])?;
+                    del.execute(params![id])?;
+                }
+            }
+            tx.commit()?;
+            total += rowids.len();
+        }
+    }
+
+    /// Deletes the guide generations a crash or a teardown mid-import left behind (listed when
+    /// the database opened). Returns the rows deleted.
+    pub fn purge_orphan_epg_gens(&self) -> AppResult<usize> {
+        let orphans = std::mem::take(&mut *self.orphan_epg_gens.lock());
+        let mut total = 0;
+        for (source_id, gen) in orphans {
+            total += self.delete_epg_gen(&source_id, gen)?;
+        }
+        Ok(total)
     }
 
     /// Starts staging Xtream VOD titles in a TEMP table on the writer connection. The live
@@ -2172,10 +2286,12 @@ impl Database {
         for chunk in deduped.chunks(400) {
             let placeholders = vec!["?"; chunk.len()].join(",");
             let sql = format!(
-                "SELECT id, source_id, channel_tvg_id, title, description, start_utc_ms, stop_utc_ms, category, episode, poster_url
-                 FROM epg_programs
-                 WHERE LOWER(channel_tvg_id) IN ({placeholders}) AND stop_utc_ms > ? AND start_utc_ms < ?
-                 ORDER BY start_utc_ms ASC"
+                "SELECT p.id, p.source_id, p.channel_tvg_id, p.title, p.description, p.start_utc_ms, p.stop_utc_ms,
+                        p.category, p.episode, p.poster_url
+                 FROM epg_programs p
+                 WHERE LOWER(p.channel_tvg_id) IN ({placeholders}) AND p.stop_utc_ms > ? AND p.start_utc_ms < ?
+                   AND p.gen = (SELECT s.active_epg_gen FROM sources s WHERE s.id = p.source_id)
+                 ORDER BY p.start_utc_ms ASC"
             );
             let mut stmt = conn.prepare(&sql)?;
             let mut param_vals: Vec<rusqlite::types::Value> = chunk
@@ -2209,10 +2325,12 @@ impl Database {
         let conn = self.read_conn();
         let pat = format!("%{}%", query.trim());
         let mut stmt = conn.prepare_cached(
-            "SELECT id, source_id, channel_tvg_id, title, description, start_utc_ms, stop_utc_ms, category, episode, poster_url
-             FROM epg_programs
-             WHERE title LIKE ?1 OR description LIKE ?1
-             ORDER BY start_utc_ms ASC
+            "SELECT p.id, p.source_id, p.channel_tvg_id, p.title, p.description, p.start_utc_ms, p.stop_utc_ms,
+                    p.category, p.episode, p.poster_url
+             FROM epg_programs p
+             WHERE (p.title LIKE ?1 OR p.description LIKE ?1)
+               AND p.gen = (SELECT s.active_epg_gen FROM sources s WHERE s.id = p.source_id)
+             ORDER BY p.start_utc_ms ASC
              LIMIT ?2",
         )?;
         let rows = stmt.query_map(params![pat, limit as i64], |r| {
@@ -3438,9 +3556,9 @@ impl Database {
                 "SELECT p.id, p.source_id, p.channel_tvg_id, p.title, p.description,
                         p.start_utc_ms, p.stop_utc_ms, p.category, p.episode, p.poster_url
                  FROM epg_fts f
-                 JOIN epg_programs p ON p.id = f.program_id
+                 JOIN epg_programs p ON p.rowid = f.rowid
                  JOIN sources s ON s.id = p.source_id
-                 WHERE epg_fts MATCH ?1 AND s.is_active = 1
+                 WHERE epg_fts MATCH ?1 AND s.is_active = 1 AND p.gen = s.active_epg_gen
                    AND p.stop_utc_ms >= ?2 AND p.start_utc_ms <= ?3
                  LIMIT 500",
             )?;
@@ -3456,7 +3574,7 @@ impl Database {
                         p.start_utc_ms, p.stop_utc_ms, p.category, p.episode, p.poster_url
                  FROM epg_programs p
                  JOIN sources s ON s.id = p.source_id
-                 WHERE s.is_active = 1
+                 WHERE s.is_active = 1 AND p.gen = s.active_epg_gen
                    AND (p.title LIKE ?1 OR p.description LIKE ?1)
                    AND p.stop_utc_ms >= ?2 AND p.start_utc_ms <= ?3
                  LIMIT 500",
@@ -3757,6 +3875,7 @@ impl Database {
     /// For the app's teardown (P1-21): a TRUNCATE checkpoint if the writer frees up within
     /// `wait`; false if it did not (the WAL is replayed at the next open).
     pub fn checkpoint_wal_within(&self, wait: std::time::Duration) -> bool {
+        self.stop_checkpointer();
         match self.writer.try_lock_for(wait) {
             Some(conn) => conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);").is_ok(),
             None => false,
@@ -3764,6 +3883,7 @@ impl Database {
     }
 
     pub fn checkpoint_wal(&self) -> AppResult<()> {
+        self.stop_checkpointer();
         let conn = self.writer.lock();
         conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
         Ok(())
@@ -3848,7 +3968,8 @@ fn migrate_conn(conn: &mut Connection) -> AppResult<()> {
             has_epg_url INTEGER NOT NULL DEFAULT 0,
             allow_insecure_tls INTEGER NOT NULL DEFAULT 0,
             ch_count INTEGER NOT NULL DEFAULT 0,
-            vod_count INTEGER NOT NULL DEFAULT 0
+            vod_count INTEGER NOT NULL DEFAULT 0,
+            active_epg_gen INTEGER NOT NULL DEFAULT 0
         );
 
         CREATE TABLE IF NOT EXISTS groups (
@@ -3895,7 +4016,8 @@ fn migrate_conn(conn: &mut Connection) -> AppResult<()> {
         );
 
         CREATE TABLE IF NOT EXISTS epg_programs (
-            id TEXT PRIMARY KEY,
+            id TEXT NOT NULL,
+            gen INTEGER NOT NULL DEFAULT 0,
             source_id TEXT NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
             channel_tvg_id TEXT NOT NULL,
             title TEXT NOT NULL,
@@ -3904,7 +4026,8 @@ fn migrate_conn(conn: &mut Connection) -> AppResult<()> {
             stop_utc_ms INTEGER NOT NULL,
             category TEXT NOT NULL DEFAULT '',
             episode TEXT NOT NULL DEFAULT '',
-            poster_url TEXT NOT NULL DEFAULT ''
+            poster_url TEXT NOT NULL DEFAULT '',
+            PRIMARY KEY (id, gen)
         );
 
         CREATE INDEX IF NOT EXISTS idx_epg_lookup_lower
@@ -4213,10 +4336,91 @@ fn migrate_conn(conn: &mut Connection) -> AppResult<()> {
         tx.execute_batch("PRAGMA user_version = 7;")?;
         tx.commit()?;
     }
+    if user_version < 8 {
+        // P2-08: guide generations. `epg_programs` gets `gen` and an (id, gen) key so an
+        // import can write beside the guide it replaces; each search row takes its
+        // programme's rowid.
+        let has_col = |table: &str, col: &str| -> AppResult<bool> {
+            Ok(conn
+                .prepare(&format!("PRAGMA table_info({table})"))?
+                .query_map([], |r| r.get::<_, String>(1))?
+                .filter_map(Result::ok)
+                .any(|c| c == col))
+        };
+        let rebuild = !has_col("epg_programs", "gen")?;
+        let add_active = !has_col("sources", "active_epg_gen")?;
+        let tx = conn.transaction()?;
+        if add_active {
+            tx.execute_batch("ALTER TABLE sources ADD COLUMN active_epg_gen INTEGER NOT NULL DEFAULT 0;")?;
+        }
+        if rebuild {
+            tx.execute_batch(
+                "CREATE TABLE epg_programs_gen (
+                    id TEXT NOT NULL,
+                    gen INTEGER NOT NULL DEFAULT 0,
+                    source_id TEXT NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+                    channel_tvg_id TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    description TEXT NOT NULL DEFAULT '',
+                    start_utc_ms INTEGER NOT NULL,
+                    stop_utc_ms INTEGER NOT NULL,
+                    category TEXT NOT NULL DEFAULT '',
+                    episode TEXT NOT NULL DEFAULT '',
+                    poster_url TEXT NOT NULL DEFAULT '',
+                    PRIMARY KEY (id, gen)
+                );
+                 INSERT INTO epg_programs_gen
+                    (id, gen, source_id, channel_tvg_id, title, description, start_utc_ms, stop_utc_ms, category, episode, poster_url)
+                 SELECT id, 0, source_id, channel_tvg_id, title, description, start_utc_ms, stop_utc_ms, category, episode, poster_url
+                 FROM epg_programs;
+                 DROP TABLE epg_programs;
+                 ALTER TABLE epg_programs_gen RENAME TO epg_programs;
+                 CREATE INDEX IF NOT EXISTS idx_epg_lookup_lower
+                    ON epg_programs(LOWER(channel_tvg_id), start_utc_ms, stop_utc_ms);
+                 CREATE INDEX IF NOT EXISTS idx_epg_lower_stop
+                    ON epg_programs(LOWER(channel_tvg_id), stop_utc_ms, start_utc_ms);",
+            )?;
+        }
+        tx.execute_batch(
+            "DROP INDEX IF EXISTS idx_epg_source;
+             CREATE INDEX IF NOT EXISTS idx_epg_source_gen ON epg_programs(source_id, gen);
+             DELETE FROM epg_fts;
+             INSERT INTO epg_fts (rowid, program_id, source_id, channel_tvg_id, title, description)
+             SELECT rowid, id, source_id, channel_tvg_id, title, description FROM epg_programs;
+             PRAGMA user_version = 8;",
+        )?;
+        tx.commit()?;
+    }
     // Needs the vault key, so it is not part of a versioned step: a key that cannot be read
     // leaves the plain text in place until the next start instead of failing the open.
     let _ = encrypt_plaintext_recording_urls(conn);
     Ok(())
+}
+
+/// Guide generations other than each source's active one: left by a crash or a teardown in
+/// the middle of an import or a cleanup. Index seeks only, so it is cheap on every start.
+fn find_orphan_epg_gens(conn: &Connection) -> AppResult<Vec<(String, i64)>> {
+    let sources: Vec<(String, i64)> = conn
+        .prepare("SELECT id, active_epg_gen FROM sources")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    let mut above = conn.prepare("SELECT gen FROM epg_programs WHERE source_id = ?1 AND gen > ?2 ORDER BY gen LIMIT 1")?;
+    let mut below =
+        conn.prepare("SELECT gen FROM epg_programs WHERE source_id = ?1 AND gen < ?2 ORDER BY gen DESC LIMIT 1")?;
+    let mut out = Vec::new();
+    for (sid, active) in sources {
+        let mut g = active;
+        while let Some(next) = above.query_row(params![sid, g], |r| r.get::<_, i64>(0)).optional()? {
+            out.push((sid.clone(), next));
+            g = next;
+        }
+        let mut g = active;
+        while let Some(next) = below.query_row(params![sid, g], |r| r.get::<_, i64>(0)).optional()? {
+            out.push((sid.clone(), next));
+            g = next;
+        }
+    }
+    Ok(out)
 }
 
 /// Moves plain-text recording stream URLs (before P1-23) into `stream_url_enc` and blanks them.
@@ -5046,38 +5250,42 @@ const XTREAM_VOD_STAGE_DDL: &str = "CREATE TEMP TABLE IF NOT EXISTS xtream_vod_t
     source_id, is_series, category_id, id, name, poster,
     rating, year, ext, plot, added, order_index)";
 
-fn insert_epg_programs_tx(tx: &rusqlite::Transaction<'_>, programs: &[EpgProgram]) -> AppResult<()> {
-    let mut stmt = tx.prepare_cached(
-        r#"
-        INSERT OR REPLACE INTO epg_programs
-        (id, source_id, channel_tvg_id, title, description, start_utc_ms, stop_utc_ms, category, episode, poster_url)
-        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
-        "#,
+/// Inserts programmes under generation `gen`. Each search row shares its programme's rowid,
+/// so one generation can be deleted chunk by chunk and search joins by rowid (P2-08). The same
+/// programme twice in one import keeps the last copy, as `INSERT OR REPLACE` did.
+fn insert_epg_programs_tx(tx: &rusqlite::Transaction<'_>, gen: i64, programs: &[EpgProgram]) -> AppResult<()> {
+    let mut ins = tx.prepare_cached(
+        "INSERT OR IGNORE INTO epg_programs
+         (id, gen, source_id, channel_tvg_id, title, description, start_utc_ms, stop_utc_ms, category, episode, poster_url)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
     )?;
-    let mut fts_stmt = tx.prepare_cached(
-        "INSERT INTO epg_fts (program_id, source_id, channel_tvg_id, title, description)
-         VALUES (?1, ?2, ?3, ?4, ?5)",
+    let mut fts_ins = tx.prepare_cached(
+        "INSERT INTO epg_fts (rowid, program_id, source_id, channel_tvg_id, title, description)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
     )?;
+    let mut find = tx.prepare_cached("SELECT rowid FROM epg_programs WHERE id = ?1 AND gen = ?2")?;
+    let mut upd = tx.prepare_cached(
+        "UPDATE epg_programs SET channel_tvg_id = ?2, title = ?3, description = ?4, start_utc_ms = ?5,
+         stop_utc_ms = ?6, category = ?7, episode = ?8, poster_url = ?9 WHERE rowid = ?1",
+    )?;
+    let mut fts_upd =
+        tx.prepare_cached("UPDATE epg_fts SET channel_tvg_id = ?2, title = ?3, description = ?4 WHERE rowid = ?1")?;
     for p in programs {
-        stmt.execute(params![
-            p.id,
-            p.source_id,
-            p.channel_tvg_id,
-            p.title,
-            p.description,
-            p.start_utc_ms,
-            p.stop_utc_ms,
-            p.category,
-            p.episode,
-            p.poster_url,
+        let inserted = ins.execute(params![
+            p.id, gen, p.source_id, p.channel_tvg_id, p.title, p.description,
+            p.start_utc_ms, p.stop_utc_ms, p.category, p.episode, p.poster_url,
         ])?;
-        fts_stmt.execute(params![
-            p.id,
-            p.source_id,
-            p.channel_tvg_id,
-            p.title,
-            p.description,
-        ])?;
+        if inserted == 1 {
+            let rowid = tx.last_insert_rowid();
+            fts_ins.execute(params![rowid, p.id, p.source_id, p.channel_tvg_id, p.title, p.description])?;
+        } else {
+            let rowid: i64 = find.query_row(params![p.id, gen], |r| r.get(0))?;
+            upd.execute(params![
+                rowid, p.channel_tvg_id, p.title, p.description, p.start_utc_ms, p.stop_utc_ms,
+                p.category, p.episode, p.poster_url,
+            ])?;
+            fts_upd.execute(params![rowid, p.channel_tvg_id, p.title, p.description])?;
+        }
     }
     Ok(())
 }
@@ -5125,6 +5333,146 @@ mod tests {
         }
     }
 
+    fn prog(id: &str, title: &str) -> EpgProgram {
+        EpgProgram { title: title.into(), start_utc_ms: 1_000, stop_utc_ms: 2_000, ..program(id) }
+    }
+
+    fn window_titles(db: &Database) -> Vec<String> {
+        let mut v: Vec<String> =
+            db.query_epg_window(&["ch".into()], 0, 10_000).unwrap().into_iter().map(|p| p.title).collect();
+        v.sort();
+        v
+    }
+
+    /// Titles a search finds through the FTS table, active generation only.
+    fn fts_titles(db: &Database, q: &str) -> Vec<String> {
+        let conn = db.writer.lock();
+        let mut st = conn
+            .prepare(
+                "SELECT p.title FROM epg_fts f JOIN epg_programs p ON p.rowid = f.rowid
+                 JOIN sources s ON s.id = p.source_id
+                 WHERE epg_fts MATCH ?1 AND p.gen = s.active_epg_gen ORDER BY p.title",
+            )
+            .unwrap();
+        st.query_map([q], |r| r.get(0)).unwrap().map(Result::unwrap).collect()
+    }
+
+    #[test]
+    fn a_guide_import_writes_a_new_generation_and_shows_it_only_after_the_flip() {
+        let db = Database::open_in_memory().unwrap();
+        db.upsert_source(&make_test_source("s1")).unwrap();
+        let g1 = db.begin_epg_stage("s1").unwrap();
+        db.stage_epg_batch(g1, &[prog("a", "alpha"), prog("b", "bravo")]).unwrap();
+        assert_eq!(db.commit_epg_stage("s1", g1).unwrap(), 2);
+        assert_eq!(window_titles(&db), ["alpha", "bravo"]);
+
+        // a second import: the same ids, new titles, and one more programme
+        let g2 = db.begin_epg_stage("s1").unwrap();
+        assert!(g2 > g1);
+        db.stage_epg_batch(g2, &[prog("a", "alpha two"), prog("c", "charlie")]).unwrap();
+        // the same programme twice in one import keeps the last copy, in search too
+        db.stage_epg_batch(g2, &[prog("b", "bravo old"), prog("b", "bravo two")]).unwrap();
+        // until the flip, reads and search show the old guide only
+        assert_eq!(window_titles(&db), ["alpha", "bravo"]);
+        assert!(fts_titles(&db, "charlie").is_empty());
+        assert_eq!(count(&db, "SELECT COUNT(*) FROM epg_programs"), 5);
+        assert_eq!(db.commit_epg_stage("s1", g2).unwrap(), 3);
+        assert_eq!(window_titles(&db), ["alpha two", "bravo two", "charlie"]);
+        assert_eq!(fts_titles(&db, "charlie"), ["charlie"]);
+        assert_eq!(fts_titles(&db, "two"), ["alpha two", "bravo two"]);
+        assert!(fts_titles(&db, "old").is_empty());
+        // the old generation and its search rows are gone; every search row has its programme
+        assert_eq!(count(&db, "SELECT COUNT(*) FROM epg_programs"), 3);
+        assert_eq!(count(&db, "SELECT COUNT(*) FROM epg_fts"), 3);
+        assert_eq!(
+            count(&db, "SELECT COUNT(*) FROM epg_fts f JOIN epg_programs p ON p.rowid = f.rowid AND p.id = f.program_id"),
+            3
+        );
+
+        // an import with no programmes, or a discarded one, leaves the guide as it was
+        let g3 = db.begin_epg_stage("s1").unwrap();
+        assert_eq!(db.commit_epg_stage("s1", g3).unwrap(), 0);
+        let g4 = db.begin_epg_stage("s1").unwrap();
+        db.stage_epg_batch(g4, &[prog("z", "zulu")]).unwrap();
+        db.discard_epg_stage("s1", g4).unwrap();
+        assert_eq!(window_titles(&db), ["alpha two", "bravo two", "charlie"]);
+        assert_eq!((count(&db, "SELECT COUNT(*) FROM epg_programs"), count(&db, "SELECT COUNT(*) FROM epg_fts")), (3, 3));
+    }
+
+    #[test]
+    fn an_import_cut_off_by_a_crash_is_listed_at_the_next_open_and_purged() {
+        let dir = std::env::temp_dir().join(format!("echostream_epg_gen_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("gen.db");
+        {
+            let db = Database::open(&path).unwrap();
+            db.upsert_source(&make_test_source("s1")).unwrap();
+            let g = db.begin_epg_stage("s1").unwrap();
+            db.stage_epg_batch(g, &[prog("a", "alpha"), prog("b", "bravo")]).unwrap();
+            db.commit_epg_stage("s1", g).unwrap();
+            // the next import stops after one batch (process killed)
+            let g = db.begin_epg_stage("s1").unwrap();
+            db.stage_epg_batch(g, &[prog("c", "charlie"), prog("d", "delta")]).unwrap();
+        }
+        let db = Database::open(&path).unwrap();
+        assert_eq!(db.orphan_epg_gens.lock().len(), 1);
+        assert_eq!(window_titles(&db), ["alpha", "bravo"]);
+        // a new import starts above the leftover, so the purge cannot touch it
+        let g = db.begin_epg_stage("s1").unwrap();
+        db.stage_epg_batch(g, &[prog("e", "echo")]).unwrap();
+        assert_eq!(db.purge_orphan_epg_gens().unwrap(), 2);
+        assert_eq!(db.commit_epg_stage("s1", g).unwrap(), 1);
+        assert_eq!(window_titles(&db), ["echo"]);
+        assert_eq!((count(&db, "SELECT COUNT(*) FROM epg_programs"), count(&db, "SELECT COUNT(*) FROM epg_fts")), (1, 1));
+        drop(db);
+        assert!(Database::open(&path).unwrap().orphan_epg_gens.lock().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migration_8_keeps_an_old_guide_and_links_its_search_rows() {
+        let dir = std::env::temp_dir().join(format!("echostream_epg_mig8_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("mig8.db");
+        {
+            let db = Database::open(&path).unwrap();
+            db.upsert_source(&make_test_source("s1")).unwrap();
+            let conn = db.writer.lock();
+            // the guide table and search rows as version 7 had them
+            conn.execute_batch(
+                "DROP TABLE epg_programs;
+                 CREATE TABLE epg_programs (
+                    id TEXT PRIMARY KEY,
+                    source_id TEXT NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+                    channel_tvg_id TEXT NOT NULL, title TEXT NOT NULL, description TEXT NOT NULL DEFAULT '',
+                    start_utc_ms INTEGER NOT NULL, stop_utc_ms INTEGER NOT NULL, category TEXT NOT NULL DEFAULT '',
+                    episode TEXT NOT NULL DEFAULT '', poster_url TEXT NOT NULL DEFAULT '');
+                 CREATE INDEX idx_epg_source ON epg_programs(source_id);
+                 INSERT INTO epg_programs (id, source_id, channel_tvg_id, title, start_utc_ms, stop_utc_ms)
+                    VALUES ('x', 's1', 'ch', 'xray', 1000, 2000), ('y', 's1', 'ch', 'yankee', 1000, 2000);
+                 DELETE FROM epg_fts;
+                 INSERT INTO epg_fts (program_id, source_id, channel_tvg_id, title, description)
+                    VALUES ('y', 's1', 'ch', 'yankee', ''), ('x', 's1', 'ch', 'xray', '');
+                 PRAGMA user_version = 7;",
+            )
+            .unwrap();
+        }
+        let db = Database::open(&path).unwrap();
+        assert_eq!(window_titles(&db), ["xray", "yankee"]);
+        assert_eq!(fts_titles(&db, "yankee"), ["yankee"]);
+        assert_eq!(
+            count(&db, "SELECT COUNT(*) FROM epg_fts f JOIN epg_programs p ON p.rowid = f.rowid AND p.id = f.program_id"),
+            2
+        );
+        // and the next import replaces it
+        let g = db.begin_epg_stage("s1").unwrap();
+        db.stage_epg_batch(g, &[prog("x", "xray two")]).unwrap();
+        db.commit_epg_stage("s1", g).unwrap();
+        assert_eq!(window_titles(&db), ["xray two"]);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn staged_vod_and_epg_replace_live_rows_only_on_commit() {
         let db = Database::open_in_memory().unwrap();
@@ -5134,9 +5482,9 @@ mod tests {
         db.begin_xtream_vod_stage("s1", false).unwrap();
         db.stage_xtream_vod_title_batch("s1", false, &[vod_title("1"), vod_title("2"), vod_title("3")], 0).unwrap();
         db.commit_xtream_vod_stage("s1", false, &cats, 1).unwrap();
-        db.begin_epg_stage("s1").unwrap();
-        db.stage_epg_batch(&[program("a"), program("b")]).unwrap();
-        assert_eq!(db.commit_epg_stage("s1").unwrap(), 2);
+        let g = db.begin_epg_stage("s1").unwrap();
+        db.stage_epg_batch(g, &[program("a"), program("b")]).unwrap();
+        assert_eq!(db.commit_epg_stage("s1", g).unwrap(), 2);
         let titles = "SELECT COUNT(*) FROM xtream_vod_titles";
         let fts = "SELECT COUNT(*) FROM vod_fts WHERE category_name = 'Cat'";
         let progs = "SELECT COUNT(*) FROM epg_programs";
@@ -5146,9 +5494,9 @@ mod tests {
         db.begin_xtream_vod_stage("s1", false).unwrap();
         db.stage_xtream_vod_title_batch("s1", false, &[vod_title("9")], 0).unwrap();
         db.discard_xtream_vod_stage("s1", false).unwrap();
-        db.begin_epg_stage("s1").unwrap();
-        db.stage_epg_batch(&[program("z")]).unwrap();
-        db.discard_epg_stage("s1").unwrap();
+        let g = db.begin_epg_stage("s1").unwrap();
+        db.stage_epg_batch(g, &[program("z")]).unwrap();
+        db.discard_epg_stage("s1", g).unwrap();
         assert_eq!((count(&db, titles), count(&db, fts), count(&db, progs)), (3, 3, 2));
 
         // a clean sync replaces them
@@ -5305,7 +5653,7 @@ mod tests {
         {
             let conn = db.read_conn();
             let uv: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-            assert_eq!(uv, 7);
+            assert_eq!(uv, 8);
             let mut tbl_stmt = conn
                 .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
                 .unwrap();
@@ -5328,7 +5676,7 @@ mod tests {
                 .unwrap()
                 .map(|r| r.unwrap())
                 .collect();
-            assert!(idxs.contains("idx_epg_source"));
+            assert!(idxs.contains("idx_epg_source_gen"));
             assert!(idxs.contains("idx_groups_source"));
             assert!(idxs.contains("idx_epg_lower_stop"));
             assert!(idxs.contains("idx_xtream_vod_cat"));

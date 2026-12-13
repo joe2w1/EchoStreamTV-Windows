@@ -156,7 +156,7 @@ fn main() {
             let mut batches = 0u32;
             let allowed: std::collections::HashSet<String> = gen::tvg_ids(gen::S).into_iter().collect();
             while !stop.load(Ordering::Relaxed) {
-                db.begin_epg_stage(SID).expect("begin");
+                let g = db.begin_epg_stage(SID).expect("begin");
                 let _ = echostream_tv_lib::parsers::xmltv::parse_xmltv_stream(
                     SID,
                     std::io::BufReader::new(std::fs::File::open(&xml).expect("xml")),
@@ -168,12 +168,12 @@ fn main() {
                         if stop.load(Ordering::Relaxed) {
                             return Err(echostream_tv_lib::error::AppError::Invalid("stop".into()));
                         }
-                        db.stage_epg_batch(progs)?;
+                        db.stage_epg_batch(g, progs)?;
                         batches += 1;
                         Ok(())
                     },
                 );
-                db.discard_epg_stage(SID).expect("discard");
+                db.discard_epg_stage(SID, g).expect("discard");
             }
             batches
         })

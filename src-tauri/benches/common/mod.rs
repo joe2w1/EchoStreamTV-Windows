@@ -89,11 +89,11 @@ pub fn xmltv_file(dir: &PathBuf, size: gen::Size) -> PathBuf {
     path
 }
 
-/// The app's import path: stage in batches of 5,000, then swap in (P1-01).
+/// The app's import path: batches of 5,000 into a new generation, then the flip (P1-01, P2-08).
 pub fn import_epg(db: &Database, xml: &PathBuf, size: gen::Size) -> usize {
     let allowed: HashSet<String> = gen::tvg_ids(size).into_iter().collect();
     let reader = BufReader::new(std::fs::File::open(xml).expect("open guide"));
-    db.begin_epg_stage(SID).expect("stage");
+    let g = db.begin_epg_stage(SID).expect("stage");
     xmltv::parse_xmltv_stream(
         SID,
         reader,
@@ -101,8 +101,8 @@ pub fn import_epg(db: &Database, xml: &PathBuf, size: gen::Size) -> usize {
         gen::T0_MS - 7 * 86_400_000,
         gen::T0_MS + 30 * 86_400_000,
         5000,
-        |batch| db.stage_epg_batch(batch),
+        |batch| db.stage_epg_batch(g, batch),
     )
     .expect("parse guide");
-    db.commit_epg_stage(SID).expect("commit guide")
+    db.commit_epg_stage(SID, g).expect("commit guide")
 }
