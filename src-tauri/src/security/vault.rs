@@ -273,6 +273,21 @@ fn get_db_aes_key() -> AppResult<&'static [u8; 32]> {
     if let Some(k) = DB_AES_KEY.get() {
         return Ok(k);
     }
+    // Benchmark builds (feature `perf-fixtures`, P2-01) never touch the Credential Manager: they
+    // use a random key that is never stored, and refuse to run without the opt-in variable.
+    #[cfg(feature = "perf-fixtures")]
+    {
+        if std::env::var_os("ECHOSTREAM_EPHEMERAL_DB_KEY").is_none() {
+            return Err(AppError::Security(
+                "perf-fixtures build: set ECHOSTREAM_EPHEMERAL_DB_KEY=1 (the Credential Manager is never used)".into(),
+            ));
+        }
+        let mut arr = [0u8; 32];
+        rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut arr);
+        let _ = DB_AES_KEY.set(arr);
+        return Ok(DB_AES_KEY.get().expect("DB_AES_KEY initialized"));
+    }
+    #[allow(unreachable_code)]
     let key = resolve_db_key(
         || load_secret(&db_key_name()),
         |key| store_secret(&db_key_name(), key),

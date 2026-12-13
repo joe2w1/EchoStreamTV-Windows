@@ -4,6 +4,7 @@ pub mod db;
 pub mod error;
 pub mod models;
 pub mod parsers;
+pub mod perf;
 pub mod player;
 pub mod recording;
 pub mod relay;
@@ -65,6 +66,7 @@ fn spawn_deadlock_detector() {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     crash::install_panic_hook();
+    perf::init();
 
     #[cfg(feature = "deadlock_detection")]
     spawn_deadlock_detector();
@@ -76,6 +78,7 @@ pub fn run() {
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_opener::init())
         .setup(move |app| {
+            let _perf_launch = tracing::info_span!("perf.launch", phase = "setup").entered();
             let db_path = app_data_dir()?.join("echostream.db");
             let db = Arc::new(Database::open(&db_path)?);
             crate::crash::set_crash_db(&db);

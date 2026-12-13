@@ -1,0 +1,28 @@
+﻿{
+    "created":  "2026-12-12T23:20:21",
+    "rig":  "AMD Ryzen AI 9 HX 370 w/ Radeon 890M, 12 cores / 24 threads, 31 GB RAM, Microsoft Windows 11 Home",
+    "unit":  "milliseconds, Criterion median",
+    "profile":  "bench (opt-level 3, no LTO, 16 codegen units)",
+    "runSeconds":  297,
+    "results":  {
+                    "epg_import/M":  7152.0260,
+                    "epg_import/S":  1168.6711,
+                    "epg_window_L/30ch_4h":  0.2136,
+                    "m3u_parse/M":  979.3602,
+                    "m3u_parse/S":  97.3568,
+                    "replace_catalog/M":  2938.5628,
+                    "replace_catalog/S":  244.444,
+                    "toggle_watchlist/add_remove_during_epg_import":  0.0583,
+                    "unified_search_L/1char":  140.0540,
+                    "unified_search_L/2char":  130.2552,
+                    "unified_search_L/multibyte":  132.2501,
+                    "unified_search_L/multiword":  123.8764,
+                    "unified_search_L/nohit":  255.5458,
+                    "unified_search_L/word":  130.3785,
+                    "vod_page_M/page1":  305.4042,
+                    "vod_page_M/page50":  302.1308,
+                    "xmltv_parse/M":  1248.1104,
+                    "xmltv_parse/S":  237.0449,
+                    "zap_db_M/play_channel_db_part":  4.6924
+                }
+}

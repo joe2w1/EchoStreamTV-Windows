@@ -656,6 +656,8 @@ async fn run_epg_sync_for_source(
         player.push_log(&format!("EPG sync skipped for '{}': empty XMLTV URL", source_name));
         return;
     }
+    // Wall time of the whole sync, download included (closed when this function returns).
+    let _perf = tracing::info_span!("perf.epg_import");
 
     let allowed = match run_blocking({
         let db = Arc::clone(&db);
@@ -761,6 +763,51 @@ async fn run_epg_sync_for_source(
             ));
         }
     }
+}
+
+/// The groups and channels an M3U playlist stores (shared with the benchmarks, P2-01).
+pub fn m3u_catalog_inserts(
+    sid: &str,
+    parsed_channels: &[m3u::ParsedM3uChannel],
+    src_ua: &str,
+    src_ref: &str,
+) -> (Vec<GroupInsert>, Vec<ChannelInsert>) {
+    let group_names = m3u::build_group_order(parsed_channels);
+    let groups: Vec<GroupInsert> = group_names
+        .iter()
+        .enumerate()
+        .map(|(idx, gname)| GroupInsert {
+            id: m3u::m3u_group_id(sid, gname),
+            source_id: sid.to_string(),
+            raw_id: String::new(),
+            name: gname.clone(),
+            order_index: idx as i32,
+        })
+        .collect();
+    let channels: Vec<ChannelInsert> = parsed_channels
+        .iter()
+        .enumerate()
+        .map(|(idx, ch)| ChannelInsert {
+            id: format!("{sid}:{}:{}", ch.stream_id, idx),
+            source_id: sid.to_string(),
+            group_id: m3u::m3u_group_id(sid, &ch.group),
+            group_title: ch.group.clone(),
+            provider_name: ch.name.clone(),
+            stream_id: ch.stream_id.clone(),
+            raw_m3u_url: Some(m3u::with_header_suffix(&ch.url, &ch.header_suffix)),
+            logo_url: ch.logo.clone(),
+            tvg_id: ch.tvg_id.clone(),
+            tvg_name: ch.tvg_name.clone(),
+            channel_number: ch.channel_number,
+            user_agent: if ch.user_agent.is_empty() { src_ua.to_string() } else { ch.user_agent.clone() },
+            http_referrer: if ch.referrer.is_empty() { src_ref.to_string() } else { ch.referrer.clone() },
+            catchup_type: ch.catchup_type.clone(),
+            catchup_days: ch.catchup_days,
+            catchup_source: ch.catchup_source.clone(),
+            tvg_shift_minutes: ch.tvg_shift_minutes,
+        })
+        .collect();
+    (groups, channels)
 }
 
 fn spawn_background_epg_sync(
@@ -1000,51 +1047,7 @@ async fn refresh_source_catalog_inner(
 
             let parse_res = run_blocking(move || {
                 let parsed = m3u::parse_m3u_reader(reader)?;
-                let group_names = m3u::build_group_order(&parsed.channels);
-                let groups: Vec<GroupInsert> = group_names
-                    .iter()
-                    .enumerate()
-                    .map(|(idx, gname)| GroupInsert {
-                        id: m3u::m3u_group_id(&sid, gname),
-                        source_id: sid.clone(),
-                        raw_id: String::new(),
-                        name: gname.clone(),
-                        order_index: idx as i32,
-                    })
-                    .collect();
-
-                let channels: Vec<ChannelInsert> = parsed
-                    .channels
-                    .iter()
-                    .enumerate()
-                    .map(|(idx, ch)| ChannelInsert {
-                        id: format!("{sid}:{}:{}", ch.stream_id, idx),
-                        source_id: sid.clone(),
-                        group_id: m3u::m3u_group_id(&sid, &ch.group),
-                        group_title: ch.group.clone(),
-                        provider_name: ch.name.clone(),
-                        stream_id: ch.stream_id.clone(),
-                        raw_m3u_url: Some(m3u::with_header_suffix(&ch.url, &ch.header_suffix)),
-                        logo_url: ch.logo.clone(),
-                        tvg_id: ch.tvg_id.clone(),
-                        tvg_name: ch.tvg_name.clone(),
-                        channel_number: ch.channel_number,
-                        user_agent: if ch.user_agent.is_empty() {
-                            src_ua.clone()
-                        } else {
-                            ch.user_agent.clone()
-                        },
-                        http_referrer: if ch.referrer.is_empty() {
-                            src_ref.clone()
-                        } else {
-                            ch.referrer.clone()
-                        },
-                        catchup_type: ch.catchup_type.clone(),
-                        catchup_days: ch.catchup_days,
-                        catchup_source: ch.catchup_source.clone(),
-                        tvg_shift_minutes: ch.tvg_shift_minutes,
-                    })
-                    .collect();
+                let (groups, channels) = m3u_catalog_inserts(&sid, &parsed.channels, &src_ua, &src_ref);
 
                 let found_epg = if !mc_epg.is_empty() {
                     mc_epg
@@ -1253,6 +1256,7 @@ pub async fn query_epg_window(
 ) -> AppResult<Vec<EpgProgram>> {
     let db = Arc::clone(&state.db);
     run_blocking(move || {
+        let _perf = tracing::info_span!("perf.epg_window", channels = tvg_ids.len() as u64);
         let margin = match margin_ms {
             Some(m) => m,
             None => db.max_guide_shift_margin_ms().unwrap_or(0),
@@ -1566,6 +1570,7 @@ pub async fn play_channel(state: State<'_, AppState>, channel_id: String) -> App
     let dvr = Arc::clone(&state.dvr);
 
     let res = run_blocking(move || {
+        let perf_zap = tracing::info_span!("perf.zap");
         player.push_log(&format!("play_channel requested: {}", channel_id));
         let ch = db
             .get_channel_by_id(&channel_id)?
@@ -1594,6 +1599,7 @@ pub async fn play_channel(state: State<'_, AppState>, channel_id: String) -> App
                 )
             };
 
+        drop(perf_zap);
         player.play_primary(PlayTarget {
             channel_id: Some(ch.id),
             channel_ref: Some(ch.channel_ref),
@@ -3306,7 +3312,11 @@ pub async fn unified_search(
     let langs = vod_languages.unwrap_or_default();
     let limit = limit_per_kind.unwrap_or(40);
     let now_ms = Utc::now().timestamp_millis();
-    run_blocking(move || db.unified_search(&query, &langs, now_ms, limit)).await
+    run_blocking(move || {
+        let _perf = tracing::info_span!("perf.search", q_chars = query.chars().count() as u64);
+        db.unified_search(&query, &langs, now_ms, limit)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -3378,6 +3388,7 @@ pub async fn fetch_vod_titles_filtered_cmd(
 
             let db = Arc::clone(&state.db);
             run_blocking(move || {
+                let _perf = tracing::info_span!("perf.vod_page", kind = "xtream", offset = off as u64);
                 db.list_xtream_vod_titles_filtered(
                     &source_id,
                     &category_id,
@@ -3393,6 +3404,7 @@ pub async fn fetch_vod_titles_filtered_cmd(
         SourceCredentials::M3u(_) => {
             let db = Arc::clone(&state.db);
             run_blocking(move || {
+                let _perf = tracing::info_span!("perf.vod_page", kind = "m3u", offset = off as u64);
                 db.list_m3u_vod_titles_filtered(
                     &source_id,
                     &category_id,
