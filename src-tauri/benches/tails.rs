@@ -101,6 +101,8 @@ fn main() {
     book.flush();
 
     // 50 threads toggling the watchlist while an S guide import loops (P2-11 target: p99 <= 30 ms).
+    // Each thread toggles every 25 ms for about 2.5 s, so the toggles span whole imports,
+    // including the final commit, not just the staging batches.
     let xml = common::xmltv_file(&b.dir.path().to_path_buf(), gen::S);
     let stop = Arc::new(AtomicBool::new(false));
     let importer = {
@@ -129,11 +131,12 @@ fn main() {
                     rating: String::new(),
                     added_at_ms: gen::T0_MS,
                 };
-                let mut ms = Vec::with_capacity(40);
-                for _ in 0..40 {
+                let mut ms = Vec::with_capacity(100);
+                for _ in 0..100 {
                     let t0 = Instant::now();
                     db.toggle_watchlist(&entry).expect("toggle");
                     ms.push(t0.elapsed().as_secs_f64() * 1e3);
+                    std::thread::sleep(Duration::from_millis(25));
                 }
                 ms
             })
@@ -142,7 +145,69 @@ fn main() {
     let ms: Vec<f64> = workers.into_iter().flat_map(|w| w.join().expect("worker")).collect();
     stop.store(true, Ordering::Relaxed);
     let runs = importer.join().expect("importer");
-    report(&mut out, "toggle_50_parallel_during_import", ms, format!("{runs} S guide imports alongside"));
+    report(&mut out, "toggle_50_parallel_during_import", ms, format!("{runs} S guide imports alongside, commits included"));
+
+    // The same toggles while the importer only stages batches (no final commit): what the
+    // writer lanes bound (P2-11). The commit's single transaction is P2-08's.
+    let stop = Arc::new(AtomicBool::new(false));
+    let stager = {
+        let (db, stop, xml) = (Arc::clone(&db), Arc::clone(&stop), xml.clone());
+        std::thread::spawn(move || {
+            let mut batches = 0u32;
+            let allowed: std::collections::HashSet<String> = gen::tvg_ids(gen::S).into_iter().collect();
+            while !stop.load(Ordering::Relaxed) {
+                db.begin_epg_stage(SID).expect("begin");
+                let _ = echostream_tv_lib::parsers::xmltv::parse_xmltv_stream(
+                    SID,
+                    std::io::BufReader::new(std::fs::File::open(&xml).expect("xml")),
+                    &allowed,
+                    gen::T0_MS - 7 * 86_400_000,
+                    gen::T0_MS + 30 * 86_400_000,
+                    5000,
+                    |progs| {
+                        if stop.load(Ordering::Relaxed) {
+                            return Err(echostream_tv_lib::error::AppError::Invalid("stop".into()));
+                        }
+                        db.stage_epg_batch(progs)?;
+                        batches += 1;
+                        Ok(())
+                    },
+                );
+                db.discard_epg_stage(SID).expect("discard");
+            }
+            batches
+        })
+    };
+    std::thread::sleep(Duration::from_millis(300));
+    let workers: Vec<_> = (0..50)
+        .map(|w| {
+            let db = Arc::clone(&db);
+            std::thread::spawn(move || {
+                let entry = VodWatchlistEntry {
+                    item_key: format!("m3u:stage:{w}"),
+                    source_id: SID.into(),
+                    kind: "movie".into(),
+                    title: format!("Stage Movie {w}"),
+                    poster_url: String::new(),
+                    year: "2020".into(),
+                    rating: String::new(),
+                    added_at_ms: gen::T0_MS,
+                };
+                let mut ms = Vec::with_capacity(100);
+                for _ in 0..100 {
+                    let t0 = Instant::now();
+                    db.toggle_watchlist(&entry).expect("toggle");
+                    ms.push(t0.elapsed().as_secs_f64() * 1e3);
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                ms
+            })
+        })
+        .collect();
+    let ms: Vec<f64> = workers.into_iter().flat_map(|w| w.join().expect("worker")).collect();
+    stop.store(true, Ordering::Relaxed);
+    let batches = stager.join().expect("stager");
+    report(&mut out, "toggle_50_parallel_during_staging", ms, format!("{batches} 5,000-row staging batches alongside"));
 
     // The guide window while searches run back to back (P2-04 target: p99 <= 20 ms).
     let tvg: Vec<String> = gen::tvg_ids(gen::M).into_iter().skip(1000).take(30).collect();

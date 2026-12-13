@@ -64,7 +64,9 @@ impl Teardown {
 
     fn run(&self, cap: Duration) {
         let t0 = Instant::now();
-        // The writer drain (P2-11) joins here when it lands.
+        // Imports stop at their next transaction, so the checkpoint below finds the writer free
+        // (P2-11). Interactive writes (bookkeeping, recording states) still go through.
+        self.db.close_bulk_lane();
         self.player.shutdown_cores();
         let player_ms = t0.elapsed().as_millis();
 
