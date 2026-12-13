@@ -7,13 +7,19 @@
 //! app teardown (P1-21) flushes what is left. Readers of these values (`get_settings_bundle`,
 //! `list_recent_channel_ids`) overlay the unwritten changes, so nothing reads a stale value while
 //! a write is pending.
+//!
+//! Watch-progress changes (`save_vod_resume`, `delete_watch_progress`) take the same route
+//! (P2-10): a catalogue replace is one long write transaction, and a resume save used to wait
+//! behind it for its whole length. Readers apply the unwritten changes on top of the stored rows
+//! while holding the bookkeeper's lock ([`ZapBookkeeper::read_progress`]), so they never see a
+//! row older than one the app has already accepted.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use parking_lot::{Condvar, Mutex};
 
-use crate::db::sqlite::Database;
+use crate::db::sqlite::{Database, WatchProgressOp};
 
 /// Longest time a zap waits in memory before it is written.
 pub const FLUSH_EVERY: Duration = Duration::from_millis(500);
@@ -24,11 +30,13 @@ struct Batch {
     prev: Option<String>,
     /// One entry per channel with its latest zap time, in first-zap order.
     recents: Vec<(String, i64)>,
+    /// Watch-progress changes, oldest first; written in this order.
+    progress: Vec<WatchProgressOp>,
 }
 
 impl Batch {
     fn is_empty(&self) -> bool {
-        self.last.is_none() && self.prev.is_none() && self.recents.is_empty()
+        self.last.is_none() && self.prev.is_none() && self.recents.is_empty() && self.progress.is_empty()
     }
 
     fn add_recent(&mut self, channel_id: &str, at_ms: i64) {
@@ -49,6 +57,8 @@ impl Batch {
         for (c, t) in older.recents {
             self.add_recent(&c, t);
         }
+        let newer = std::mem::replace(&mut self.progress, older.progress);
+        self.progress.extend(newer);
     }
 }
 
@@ -163,12 +173,46 @@ impl ZapBookkeeper {
         out
     }
 
+    /// Records a watch-progress change in memory; the worker writes it.
+    pub fn note_progress(&self, op: WatchProgressOp) {
+        let mut st = self.inner.state.lock();
+        st.pending.progress.push(op);
+        if st.pending_since.is_none() {
+            st.pending_since = Some(Instant::now());
+        }
+        let stopped = st.stopped;
+        drop(st);
+        if stopped {
+            self.inner.write_pending();
+        } else {
+            self.inner.wake.notify_one();
+        }
+    }
+
+    /// Calls `f` with the unwritten watch-progress changes (oldest first) while holding the
+    /// bookkeeper's lock. A batch can commit while `f` reads the stored rows, but it is not
+    /// cleared from the list until `f` returns, so `f` may apply a change twice (harmless: the
+    /// changes are idempotent in order) but never misses one or applies an old one over a newer
+    /// stored row.
+    pub fn read_progress<R>(&self, f: impl FnOnce(&[WatchProgressOp]) -> R) -> R {
+        let st = self.inner.state.lock();
+        let ops: Vec<WatchProgressOp> = st
+            .in_flight
+            .iter()
+            .flat_map(|b| b.progress.iter())
+            .chain(st.pending.progress.iter())
+            .cloned()
+            .collect();
+        f(&ops)
+    }
+
     /// Stops the worker and writes whatever is left. Called by the app teardown; returns true
     /// when nothing is left unwritten.
     pub fn flush(&self) -> bool {
         self.inner.state.lock().stopped = true;
         self.inner.wake.notify_all();
-        if let Some(h) = self.worker.lock().take() {
+        let worker = self.worker.lock().take(); // not held across the join
+        if let Some(h) = worker {
             let _ = h.join();
         }
         self.inner.write_pending()
@@ -220,7 +264,12 @@ impl Inner {
             st.in_flight = Some(b.clone());
             b
         };
-        let res = self.db.apply_zap_bookkeeping(batch.last.as_deref(), batch.prev.as_deref(), &batch.recents);
+        let res = self.db.apply_zap_bookkeeping(
+            batch.last.as_deref(),
+            batch.prev.as_deref(),
+            &batch.recents,
+            &batch.progress,
+        );
         let mut st = self.state.lock();
         st.in_flight = None;
         match res {
@@ -243,6 +292,7 @@ impl Inner {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::models::VodResumeEntry;
 
     fn stored(db: &Database) -> (Option<String>, Option<String>, Vec<String>) {
         (
@@ -305,11 +355,84 @@ mod tests {
 
     #[test]
     fn a_failed_write_is_kept_under_newer_changes() {
-        let mut newer = Batch { last: Some("c".into()), prev: None, recents: vec![("c".into(), 30)] };
-        let older = Batch { last: Some("b".into()), prev: Some("a".into()), recents: vec![("b".into(), 20), ("c".into(), 10)] };
+        let mut newer = Batch {
+            last: Some("c".into()),
+            prev: None,
+            recents: vec![("c".into(), 30)],
+            progress: vec![WatchProgressOp::Delete("k2".into())],
+        };
+        let older = Batch {
+            last: Some("b".into()),
+            prev: Some("a".into()),
+            recents: vec![("b".into(), 20), ("c".into(), 10)],
+            progress: vec![WatchProgressOp::Delete("k1".into())],
+        };
         newer.absorb_older(older);
         assert_eq!(newer.last.as_deref(), Some("c"));
         assert_eq!(newer.prev.as_deref(), Some("a"));
         assert_eq!(newer.recents, vec![("c".to_string(), 30), ("b".to_string(), 20)]);
+        assert_eq!(
+            newer.progress,
+            vec![WatchProgressOp::Delete("k1".into()), WatchProgressOp::Delete("k2".into())],
+            "older changes are written first"
+        );
+    }
+
+    fn entry(key: &str, pos: f64, title: &str, series: &str) -> VodResumeEntry {
+        VodResumeEntry {
+            item_key: key.into(),
+            source_id: "s1".into(),
+            kind: if series.is_empty() { String::new() } else { "episode".into() },
+            title: title.into(),
+            series_id: series.into(),
+            position_sec: pos,
+            duration_sec: 3600.0,
+            updated_at_ms: pos as i64,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn the_in_memory_merge_matches_the_stored_upsert() {
+        let db = Database::open_in_memory().unwrap();
+        let ops = vec![
+            WatchProgressOp::Save(entry("k", 10.0, "Title", "")),
+            WatchProgressOp::Save(VodResumeEntry { season: 2, episode: 3, ..entry("k", 20.0, "", "ser") }),
+            WatchProgressOp::Save(entry("k", 30.0, "", "")), // empty fields keep the stored ones
+            WatchProgressOp::Delete("other".into()),
+        ];
+        let mut mem = None;
+        for (i, op) in ops.iter().enumerate() {
+            match op {
+                WatchProgressOp::Save(e) => db.save_vod_resume(e).unwrap(),
+                WatchProgressOp::Delete(k) => db.delete_watch_progress(k).unwrap(),
+            }
+            mem = crate::db::sqlite::apply_watch_progress_ops(mem, "k", &ops[i..=i]);
+            assert_eq!(db.get_vod_resume("k").unwrap(), mem, "after op {i}");
+        }
+        assert_eq!(mem.as_ref().map(|e| (e.title.as_str(), e.series_id.as_str(), e.season)), Some(("Title", "ser", 2)));
+        assert_eq!(mem.as_ref().map(|e| e.kind.as_str()), Some("movie"), "an empty kind is stored as movie");
+    }
+
+    #[test]
+    fn progress_is_written_behind_and_readers_see_it_first() {
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        db.save_vod_resume(&entry("gone", 50.0, "Old", "")).unwrap();
+        let book = ZapBookkeeper::start(Arc::clone(&db));
+        book.note_progress(WatchProgressOp::Save(entry("k", 40.0, "Film", "")));
+        book.note_progress(WatchProgressOp::Delete("gone".into()));
+        assert!(db.get_vod_resume("k").unwrap().is_none(), "not written yet");
+        let (k, gone) = book.read_progress(|ops| {
+            (
+                crate::db::sqlite::apply_watch_progress_ops(db.get_vod_resume("k").unwrap(), "k", ops),
+                crate::db::sqlite::apply_watch_progress_ops(db.get_vod_resume("gone").unwrap(), "gone", ops),
+            )
+        });
+        assert_eq!(k.map(|e| e.position_sec), Some(40.0));
+        assert!(gone.is_none(), "a pending delete hides the stored row");
+        assert!(book.flush());
+        assert_eq!(db.get_vod_resume("k").unwrap().map(|e| e.position_sec), Some(40.0));
+        assert!(db.get_vod_resume("gone").unwrap().is_none());
+        assert_eq!(book.read_progress(|ops| ops.len()), 0);
     }
 }
