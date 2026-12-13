@@ -35,7 +35,7 @@ use crate::security::{
     vault::{self, ZeroizingSourceCredentials},
 };
 
-const VOD_CACHE_TTL_MS: i64 = 86_400_000;
+pub(crate) const VOD_CACHE_TTL_MS: i64 = 86_400_000;
 const VOD_DETAILS_CACHE_TTL_MS: i64 = 7 * 86_400_000;
 const EPG_FALLBACK_CACHE_TTL_MS: i64 = 15 * 60_000;
 const MULTIVIEW_STATE_SETTINGS_KEY: &str = "multiview_state_v1";
@@ -126,7 +126,7 @@ impl AppState {
     }
 }
 
-async fn run_blocking<F, T>(f: F) -> AppResult<T>
+pub(crate) async fn run_blocking<F, T>(f: F) -> AppResult<T>
 where
     F: FnOnce() -> AppResult<T> + Send + 'static,
     T: Send + 'static,
@@ -688,10 +688,12 @@ async fn run_epg_sync_for_source(
     };
     let res = crate::jobs::scope(
         guard.job().clone(),
-        epg_sync_job(http, db, player, source_id, source_name, xmltv_url, user_agent, referrer, now_ms),
+        epg_sync_job(http, db, player, source_id.clone(), source_name, xmltv_url, user_agent, referrer, now_ms),
     )
     .await;
-    let _ = guard.finish(res);
+    if guard.finish(res).is_ok() {
+        jobs.catalog_updated(&source_id, &["guide"]);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -934,7 +936,11 @@ pub(crate) async fn sync_vod_single(
                 xtream::sync_xtream_vod_cache(http, db, source_id, creds, user_agent, referrer, is_series, now_ms),
             )
             .await;
-            guard.finish(res).map(|(cats, titles)| VodSyncRun::Synced(cats, titles))
+            let res = guard.finish(res);
+            if res.is_ok() {
+                jobs.catalog_updated(source_id, &[variant]);
+            }
+            res.map(|(cats, titles)| VodSyncRun::Synced(cats, titles))
         }
     }
 }
@@ -1040,7 +1046,7 @@ fn spawn_background_xtream_post_sync(
     });
 }
 
-async fn refresh_source_catalog_inner(
+pub(crate) async fn refresh_source_catalog_inner(
     state: &AppState,
     source_id: &str,
 ) -> AppResult<SourceSummary> {
@@ -1095,7 +1101,11 @@ async fn refresh_source_catalog_inner(
     if matches!(res, Err(AppError::Cancelled)) || guard.job().is_cancelled() {
         state.player.push_log(&format!("Source refresh cancelled for {source_id}; kept the previous catalog"));
     }
-    guard.finish(res)
+    let res = guard.finish(res);
+    if res.is_ok() {
+        state.jobs.catalog_updated(source_id, &["channels"]);
+    }
+    res
 }
 
 async fn refresh_catalog_job(

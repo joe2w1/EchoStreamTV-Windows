@@ -110,12 +110,24 @@ pub struct JobEvent {
 
 type Sink = Arc<dyn Fn(&JobEvent) -> bool + Send + Sync>;
 
+/// Sent as `catalog-updated` after a refresh, guide import or VOD sync commits (P2-06).
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct CatalogUpdated {
+    pub source_id: String,
+    /// "channels" (catalogue, M3U VOD included), "guide", "movies" or "series".
+    pub kinds: Vec<String>,
+}
+
+type UpdatedSink = Arc<dyn Fn(&CatalogUpdated) + Send + Sync>;
+
 pub struct JobManager {
     next_id: AtomicU64,
     jobs: Mutex<HashMap<u64, Job>>,
     /// Single-flight jobs by key; an entry is removed when its job ends.
     flights: Mutex<HashMap<String, Job>>,
     sinks: Mutex<Vec<Sink>>,
+    updated: Mutex<Option<UpdatedSink>>,
     /// Set when the app starts closing: jobs started afterwards begin cancelled.
     closing: AtomicBool,
     me: Weak<JobManager>,
@@ -160,6 +172,7 @@ impl JobManager {
             jobs: Mutex::new(HashMap::new()),
             flights: Mutex::new(HashMap::new()),
             sinks: Mutex::new(Vec::new()),
+            updated: Mutex::new(None),
             closing: AtomicBool::new(false),
             me: me.clone(),
         })
@@ -279,6 +292,24 @@ impl JobManager {
 
     pub fn running(&self) -> usize {
         self.jobs.lock().len()
+    }
+
+    /// True once the teardown has begun.
+    pub fn is_closing(&self) -> bool {
+        self.closing.load(Ordering::Acquire)
+    }
+
+    /// Where `catalog-updated` goes (the app sets an emitter at start-up).
+    pub fn on_catalog_updated(&self, sink: impl Fn(&CatalogUpdated) + Send + Sync + 'static) {
+        *self.updated.lock() = Some(Arc::new(sink));
+    }
+
+    /// Announces that a source's data changed in a commit (P2-06).
+    pub fn catalog_updated(&self, source_id: &str, kinds: &[&str]) {
+        let sink = self.updated.lock().clone();
+        if let Some(s) = sink {
+            s(&CatalogUpdated { source_id: source_id.to_string(), kinds: kinds.iter().map(|k| k.to_string()).collect() });
+        }
     }
 
     fn emit(&self, ev: &JobEvent) {
