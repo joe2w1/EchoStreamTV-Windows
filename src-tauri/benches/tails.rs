@@ -158,7 +158,7 @@ fn main() {
             },
             2000,
             Duration::from_secs(15),
-            Duration::ZERO,
+            Duration::from_millis(5), // spans many search rounds
             move |_| {
                 db.query_epg_window_shifted(&tvg, now, now + 4 * 3_600_000, 0).expect("window");
             },

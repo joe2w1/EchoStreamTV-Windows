@@ -22,8 +22,45 @@ use crate::security::vault;
 
 pub struct Database {
     writer: Mutex<Connection>,
+    /// Reader 0 is kept for short interactive lookups (`read_conn_interactive`); searches and
+    /// lists use readers 1.. (`read_conn`), so a slow search never queues a zap or the guide
+    /// window behind it (P2-04).
     readers: Vec<Mutex<Connection>>,
     read_idx: AtomicUsize,
+}
+
+thread_local! {
+    /// Readers this thread holds right now (bit i = reader i), so a nested read never blocks on
+    /// a reader its own thread already has.
+    static HELD_READERS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// A read connection. Dereferences to `Connection`; dropping it releases the reader.
+pub(crate) struct ReadGuard<'a> {
+    guard: MutexGuard<'a, Connection>,
+    bit: u32,
+}
+
+impl<'a> ReadGuard<'a> {
+    fn held(i: usize, guard: MutexGuard<'a, Connection>) -> Self {
+        let bit = 1u32 << i;
+        HELD_READERS.with(|h| h.set(h.get() | bit));
+        ReadGuard { guard, bit }
+    }
+}
+
+impl std::ops::Deref for ReadGuard<'_> {
+    type Target = Connection;
+    fn deref(&self) -> &Connection {
+        &self.guard
+    }
+}
+
+impl Drop for ReadGuard<'_> {
+    fn drop(&mut self) {
+        let bit = self.bit;
+        HELD_READERS.with(|h| h.set(h.get() & !bit));
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -80,14 +117,18 @@ impl Database {
                 path,
                 OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
             )?;
-            rconn.execute_batch(
+            // 16 MB page cache per reader: with the writer's 64 MB the ceiling is 128 MB. The
+            // interactive reader keeps temporary b-trees in memory (tiny); the search readers put
+            // their sorts and DISTINCTs in temporary files instead of the heap (P2-04).
+            let temp_store = if readers.is_empty() { "MEMORY" } else { "FILE" };
+            rconn.execute_batch(&format!(
                 "PRAGMA query_only = ON;
-                 PRAGMA cache_size = -64000;
-                 PRAGMA temp_store = MEMORY;
+                 PRAGMA cache_size = -16000;
+                 PRAGMA temp_store = {temp_store};
                  PRAGMA mmap_size = 268435456;
                  PRAGMA busy_timeout = 5000;
-                 PRAGMA foreign_keys = ON;",
-            )?;
+                 PRAGMA foreign_keys = ON;"
+            ))?;
             readers.push(Mutex::new(rconn));
         }
 
@@ -112,12 +153,48 @@ impl Database {
         })
     }
 
-    fn read_conn(&self) -> MutexGuard<'_, Connection> {
+    /// A reader for searches, lists and other longer reads: the first free one of readers 1..,
+    /// starting at a round-robin index. Blocks only when all of them are busy (P2-04).
+    pub(crate) fn read_conn(&self) -> ReadGuard<'_> {
+        let n = self.readers.len();
+        if n <= 1 {
+            return self.acquire_reader(&[0]);
+        }
+        let start = self.read_idx.fetch_add(1, Ordering::Relaxed);
+        let order: Vec<usize> = (0..n - 1).map(|k| 1 + (start + k) % (n - 1)).collect();
+        self.acquire_reader(&order)
+    }
+
+    /// A reader for short lookups on interactive paths (play, PIN checks, guide window,
+    /// settings): reader 0, or any free search reader if reader 0 is busy (P2-04).
+    pub(crate) fn read_conn_interactive(&self) -> ReadGuard<'_> {
+        let order: Vec<usize> = (0..self.readers.len()).collect();
+        self.acquire_reader(&order)
+    }
+
+    /// Takes the first free reader in `order`; if all are busy, waits for the first one this
+    /// thread does not already hold. Without readers (in-memory databases) reads use the writer.
+    fn acquire_reader(&self, order: &[usize]) -> ReadGuard<'_> {
         if self.readers.is_empty() {
-            self.writer.lock()
-        } else {
-            let idx = self.read_idx.fetch_add(1, Ordering::Relaxed) % self.readers.len();
-            self.readers[idx].lock()
+            return ReadGuard { guard: self.writer.lock(), bit: 0 };
+        }
+        let held = HELD_READERS.with(|h| h.get());
+        for &i in order {
+            if held & (1 << i) == 0 {
+                if let Some(g) = self.readers[i].try_lock() {
+                    return ReadGuard::held(i, g);
+                }
+            }
+        }
+        let wait_on = order
+            .iter()
+            .copied()
+            .chain(0..self.readers.len())
+            .find(|&i| held & (1 << i) == 0);
+        match wait_on {
+            Some(i) => ReadGuard::held(i, self.readers[i].lock()),
+            // This thread holds every reader (deep nesting): read through the writer.
+            None => ReadGuard { guard: self.writer.lock(), bit: 0 },
         }
     }
 
@@ -182,7 +259,7 @@ impl Database {
     /// Source rows only, with the channel and VOD counts stored at the end of each refresh: no
     /// scan of `channels`, `vod_items` or `xtream_vod_titles` (P2-03).
     pub fn list_sources(&self) -> AppResult<Vec<SourceSummary>> {
-        let conn = self.read_conn();
+        let conn = self.read_conn_interactive();
         let mut stmt = conn.prepare_cached(SOURCE_META_LIST_SQL)?;
         let rows = stmt.query_map([], map_source_summary_row)?;
         let mut out = Vec::new();
@@ -260,7 +337,7 @@ impl Database {
 
     /// One source row with its stored counts (P2-03): the zap path's only source lookup.
     pub fn get_source_by_id(&self, source_id: &str) -> AppResult<Option<SourceSummary>> {
-        let conn = self.read_conn();
+        let conn = self.read_conn_interactive();
         let mut stmt = conn.prepare_cached(SOURCE_META_BY_ID_SQL)?;
         let res = stmt.query_row(params![source_id], map_source_summary_row).optional()?;
         Ok(res)
@@ -724,7 +801,7 @@ impl Database {
 
     pub fn get_channel_by_id(&self, channel_id: &str) -> AppResult<Option<ChannelItem>> {
         let name_cleanup = self.get_setting::<NameCleanupConfig>("name_cleanup")?.unwrap_or_default();
-        let conn = self.read_conn();
+        let conn = self.read_conn_interactive();
         let mut stmt = conn.prepare_cached(
             r#"
             SELECT c.id, c.source_id, c.group_id, c.group_title, c.provider_name, c.stream_id,
@@ -847,7 +924,7 @@ impl Database {
     }
 
     pub fn get_channel_raw_m3u_url(&self, channel_id: &str) -> AppResult<Option<String>> {
-        let conn = self.read_conn();
+        let conn = self.read_conn_interactive();
         let blob: Option<Option<Vec<u8>>> = conn
             .query_row(
                 "SELECT stream_url_dpapi FROM channels WHERE id = ?1",
@@ -865,7 +942,7 @@ impl Database {
     }
 
     pub fn get_channel_headers(&self, channel_id: &str) -> AppResult<(String, String)> {
-        let conn = self.read_conn();
+        let conn = self.read_conn_interactive();
         let row: Option<(String, String)> = conn
             .query_row(
                 "SELECT user_agent, http_referrer FROM channels WHERE id = ?1",
@@ -1216,7 +1293,7 @@ impl Database {
     }
 
     pub fn get_m3u_vod_stream_url(&self, item_id: &str) -> AppResult<Option<(String, String, String)>> {
-        let conn = self.read_conn();
+        let conn = self.read_conn_interactive();
         let row: Option<(Vec<u8>, String, String)> = conn
             .query_row(
                 "SELECT stream_url_enc, user_agent, http_referrer FROM vod_items WHERE id = ?1",
@@ -1524,7 +1601,7 @@ impl Database {
 
     /// Whether any series of this source is locked.
     pub fn source_has_locked_series(&self, source_id: &str) -> AppResult<bool> {
-        let conn = self.read_conn();
+        let conn = self.read_conn_interactive();
         let prefix = format!("series:{source_id}:");
         Ok(conn
             .query_row(
@@ -1537,7 +1614,7 @@ impl Database {
     }
 
     pub fn is_vod_locked(&self, item_key: &str) -> AppResult<bool> {
-        let conn = self.read_conn();
+        let conn = self.read_conn_interactive();
         let exists: bool = conn
             .query_row(
                 "SELECT 1 FROM vod_locks WHERE item_key = ?1",
@@ -1570,7 +1647,7 @@ impl Database {
     }
 
     pub fn get_channel_id_by_ref(&self, target_ref: &str) -> AppResult<Option<String>> {
-        let conn = self.read_conn();
+        let conn = self.read_conn_interactive();
         let mut stmt = conn.prepare_cached(
             "SELECT c.id, c.provider_name, c.stream_id, c.tvg_id, s.source_type, s.display_host
              FROM channels c
@@ -1992,7 +2069,7 @@ impl Database {
 
     pub fn max_guide_shift_margin_ms(&self) -> AppResult<i64> {
         let global_min = self.get_display_settings()?.global_epg_offset_minutes as i64;
-        let conn = self.read_conn();
+        let conn = self.read_conn_interactive();
         let mut stmt = conn.prepare_cached(
             "SELECT s.epg_offset_minutes,
                     COALESCE(MAX(c.tvg_shift_minutes), 0),
@@ -2039,7 +2116,7 @@ impl Database {
         let m = margin_ms.abs();
         let lo = from_ms.saturating_sub(m);
         let hi = to_ms.saturating_add(m);
-        let conn = self.read_conn();
+        let conn = self.read_conn_interactive();
         let mut out = Vec::new();
         // Query in chunks to respect SQLite variable limit
         for chunk in deduped.chunks(400) {
@@ -2180,7 +2257,7 @@ impl Database {
     }
 
     pub fn list_recent_channel_ids(&self, limit: usize) -> AppResult<Vec<String>> {
-        let conn = self.read_conn();
+        let conn = self.read_conn_interactive();
         let mut stmt = conn.prepare_cached(
             "SELECT channel_id FROM recents ORDER BY played_at_ms DESC LIMIT ?1",
         )?;
@@ -2238,7 +2315,7 @@ impl Database {
     }
 
     pub fn get_vod_resume(&self, item_key: &str) -> AppResult<Option<VodResumeEntry>> {
-        let conn = self.read_conn();
+        let conn = self.read_conn_interactive();
         let res = conn
             .query_row(
                 "SELECT item_key, source_id, kind, stream_id, ext, title, subtitle, poster_url,
@@ -3581,7 +3658,7 @@ impl Database {
     }
 
     pub fn get_recording(&self, id: &str) -> AppResult<Option<crate::recording::RecordingItem>> {
-        let conn = self.read_conn();
+        let conn = self.read_conn_interactive();
         let res = conn
             .query_row(
                 "SELECT id, channel_id, source_id, channel_name, title, start_utc_ms, stop_utc_ms,
@@ -3629,7 +3706,7 @@ impl Database {
     }
 
     pub fn get_setting<T: serde::de::DeserializeOwned>(&self, key: &str) -> AppResult<Option<T>> {
-        let conn = self.read_conn();
+        let conn = self.read_conn_interactive();
         let raw: Option<String> = conn
             .query_row(
                 "SELECT value_json FROM app_settings WHERE key = ?1",
@@ -6388,6 +6465,119 @@ mod source_meta_tests {
         assert_eq!(stored(&db, "m1"), (7, 3));
         let v: i64 = db.read_conn().query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
         assert!(v >= 7);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod reader_pool_tests {
+    //! P2-04: interactive lookups never queue behind a long read, and nested reads never wait
+    //! on a reader their own thread holds.
+    use super::*;
+    use std::sync::{Arc, Barrier};
+    use std::time::Duration;
+
+    fn file_db(tag: &str) -> (std::path::PathBuf, Arc<Database>) {
+        let dir = std::env::temp_dir().join(format!("echostream-p204-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Arc::new(Database::open(&dir.join("t.db")).unwrap());
+        (dir, db)
+    }
+
+    fn reader_index(g: &ReadGuard<'_>) -> Option<u32> {
+        (g.bit != 0).then(|| g.bit.trailing_zeros())
+    }
+
+    #[test]
+    fn readers_are_configured_per_role() {
+        let (dir, db) = file_db("pragma");
+        assert_eq!(db.readers.len(), crate::db::DB_READ_POOL_SIZE);
+        for (i, r) in db.readers.iter().enumerate() {
+            let c = r.lock();
+            let cache: i64 = c.query_row("PRAGMA cache_size", [], |r| r.get(0)).unwrap();
+            let temp: i64 = c.query_row("PRAGMA temp_store", [], |r| r.get(0)).unwrap();
+            assert_eq!(cache, -16000, "reader {i} cache");
+            assert_eq!(temp, if i == 0 { 2 } else { 1 }, "reader {i} temp_store (2 = MEMORY, 1 = FILE)");
+        }
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn search_reads_skip_reader_zero_and_busy_readers() {
+        let (dir, db) = file_db("pick");
+        let a = db.read_conn();
+        let b = db.read_conn();
+        let c = db.read_conn();
+        let mut got: Vec<u32> = [&a, &b, &c].iter().map(|g| reader_index(g).unwrap()).collect();
+        got.sort();
+        assert_eq!(got, vec![1, 2, 3], "three search reads take the three search readers");
+        let i = db.read_conn_interactive();
+        assert_eq!(reader_index(&i), Some(0));
+        drop((a, b, c, i));
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn interactive_lookups_do_not_wait_for_long_reads() {
+        let (dir, db) = file_db("hol");
+        // Three threads each hold a search reader for 1.5 s, like three slow searches.
+        let start = Arc::new(Barrier::new(4));
+        let holders: Vec<_> = (0..3)
+            .map(|_| {
+                let (db, start) = (Arc::clone(&db), Arc::clone(&start));
+                std::thread::spawn(move || {
+                    let g = db.read_conn();
+                    start.wait();
+                    std::thread::sleep(Duration::from_millis(1500));
+                    drop(g);
+                })
+            })
+            .collect();
+        start.wait();
+        let t0 = Instant::now();
+        for _ in 0..50 {
+            db.query_epg_window_shifted(&["ch1".to_string()], 0, 3_600_000, 0).unwrap();
+            db.get_setting::<String>("last_channel_id").unwrap();
+        }
+        let took = t0.elapsed();
+        assert!(took < Duration::from_millis(500), "50 interactive lookups took {took:?} with all search readers busy");
+        // A second interactive caller while reader 0 is busy takes a free search reader if any;
+        // here all are busy, so it waits for reader 0 only, not behind a search.
+        for h in holders {
+            h.join().unwrap();
+        }
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nested_reads_never_wait_on_their_own_reader() {
+        let (dir, db) = file_db("nest");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let db2 = Arc::clone(&db);
+        std::thread::spawn(move || {
+            // Hold every reader on this thread, then read again: falls back to the writer.
+            let g0 = db2.read_conn_interactive();
+            let g1 = db2.read_conn();
+            let g2 = db2.read_conn();
+            let g3 = db2.read_conn();
+            let inner = db2.get_setting::<String>("nothing").unwrap();
+            let again = db2.read_conn();
+            let fell_back = again.bit == 0;
+            drop((g0, g1, g2, g3, again));
+            let _ = tx.send((inner, fell_back));
+        });
+        let (inner, fell_back) = rx.recv_timeout(Duration::from_secs(5)).expect("nested reads deadlocked");
+        assert_eq!(inner, None);
+        assert!(fell_back);
+        // All readers were released: four fresh reads succeed at once.
+        let all: Vec<_> = (0..3).map(|_| db.read_conn()).collect();
+        assert!(all.iter().all(|g| g.bit != 0));
+        drop(all);
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }
