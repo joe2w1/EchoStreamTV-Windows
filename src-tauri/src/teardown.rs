@@ -22,6 +22,7 @@ pub struct Teardown {
     dvr: Arc<DvrManager>,
     db: Arc<Database>,
     zap_book: Arc<ZapBookkeeper>,
+    jobs: Arc<crate::jobs::JobManager>,
 }
 
 impl Teardown {
@@ -30,8 +31,9 @@ impl Teardown {
         dvr: Arc<DvrManager>,
         db: Arc<Database>,
         zap_book: Arc<ZapBookkeeper>,
+        jobs: Arc<crate::jobs::JobManager>,
     ) -> Arc<Self> {
-        Arc::new(Self { started: AtomicBool::new(false), player, dvr, db, zap_book })
+        Arc::new(Self { started: AtomicBool::new(false), player, dvr, db, zap_book, jobs })
     }
 
     pub fn player(&self) -> &Arc<PlayerManager> {
@@ -66,6 +68,9 @@ impl Teardown {
         let t0 = Instant::now();
         // Imports stop at their next transaction, so the checkpoint below finds the writer free
         // (P2-11). Interactive writes (bookkeeping, recording states) still go through.
+        // Running refreshes and syncs are cancelled too, so they stop at their next batch
+        // instead of failing on the closed lane (P2-12).
+        let jobs_cancelled = self.jobs.shutdown();
         self.db.close_bulk_lane();
         self.player.shutdown_cores();
         let player_ms = t0.elapsed().as_millis();
@@ -84,7 +89,7 @@ impl Teardown {
         let checkpointed = self.db.checkpoint_wal_within(left);
 
         self.player.push_log(&format!(
-            "Teardown: player {player_ms} ms; zap bookkeeping {} in {book_ms} ms; recordings {}/{} stopped in {} ms; WAL checkpoint {} in {} ms; total {} ms",
+            "Teardown: jobs {jobs_cancelled} cancelled; player {player_ms} ms; zap bookkeeping {} in {book_ms} ms; recordings {}/{} stopped in {} ms; WAL checkpoint {} in {} ms; total {} ms",
             if book_ok { "written" } else { "NOT written" },
             dvr.finished,
             dvr.jobs,

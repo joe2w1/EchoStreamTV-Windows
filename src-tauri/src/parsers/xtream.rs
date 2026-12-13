@@ -376,12 +376,32 @@ pub fn spawn_response_reader(
     mut resp: reqwest::Response,
 ) -> (ChannelReader, tokio::task::JoinHandle<Result<(), String>>) {
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Vec<u8>, String>>(16);
+    // Inside a job (P2-12) the pump reports downloaded bytes against Content-Length and stops
+    // the download as soon as the job is cancelled; the reader then fails like a cut-off body.
+    let job = crate::jobs::current();
+    let total = resp.content_length().unwrap_or(0);
     let handle = tokio::spawn(async move {
+        let mut got: u64 = 0;
         loop {
-            match resp.chunk().await {
+            let next = match &job {
+                Some(j) => tokio::select! {
+                    biased;
+                    _ = j.cancelled() => {
+                        let _ = tx.send(Err("cancelled".into())).await;
+                        return Err("cancelled".into());
+                    }
+                    r = resp.chunk() => r,
+                },
+                None => resp.chunk().await,
+            };
+            match next {
                 Ok(Some(chunk)) => {
                     if chunk.is_empty() {
                         continue;
+                    }
+                    got += chunk.len() as u64;
+                    if let Some(j) = &job {
+                        j.progress(got, total);
                     }
                     if tx.send(Ok(chunk.to_vec())).await.is_err() {
                         return Ok(());
@@ -786,7 +806,9 @@ pub async fn sync_xtream_vod_cache(
     // New titles go to a staging table; the live tables change only in one transaction after
     // the whole body arrived and parsed (P1-01).
     let db_for_parse = Arc::clone(&db);
+    let job = crate::jobs::current();
     let parse_handle = tokio::task::spawn_blocking(move || {
+        let _job = job.map(crate::jobs::enter);
         let db = db_for_parse;
         db.begin_xtream_vod_stage(&source_id_owned, is_series)?;
         let mut batch: Vec<VodTitle> = Vec::with_capacity(5000);
@@ -797,6 +819,7 @@ pub async fn sync_xtream_vod_cache(
             if let Some(title) = parse_vod_title_from_value(&item, is_series) {
                 batch.push(title);
                 if batch.len() >= 5000 {
+                    crate::jobs::check()?; // Cancel lands between batches (P2-12)
                     db.stage_xtream_vod_title_batch(&source_id_owned, is_series, &batch, start_order)?;
                     start_order += batch.len();
                     total_titles += batch.len();
@@ -825,9 +848,14 @@ pub async fn sync_xtream_vod_cache(
         (Err(e), _) | (Ok(Err(e)), _) => Err(e),
         (Ok(Ok(counts)), Ok(Ok(()))) => Ok(counts),
     };
+    // Cancelled after the last batch: discard rather than commit.
+    let outcome = outcome.and_then(|c| crate::jobs::check().map(|_| c));
     let db_for_commit = Arc::clone(&db);
     match outcome {
         Ok(counts) => {
+            if let Some(j) = crate::jobs::current() {
+                j.phase("Saving titles", 0);
+            }
             tokio::task::spawn_blocking(move || {
                 db_for_commit.commit_xtream_vod_stage(&source_id_owned, is_series, &categories_for_commit, now_ms)
             })

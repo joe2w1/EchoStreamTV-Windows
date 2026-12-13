@@ -1,4 +1,4 @@
-import { invoke } from "@tauri-apps/api/core";
+import { Channel, invoke } from "@tauri-apps/api/core";
 import { listen, UnlistenFn } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import type {
@@ -8,6 +8,7 @@ import type {
   ChannelItem,
   ConnectionTestResult,
   DisplaySettings,
+  JobEvent,
   EditSessionInfo,
   EpgProgram,
   MultiViewPersistedState,
@@ -263,6 +264,15 @@ export const api = {
   /** Opens the native save dialog in Rust and writes there; false if the user cancelled. */
   exportFile: (kind: "diagnostics" | "backup", suggestedName: string, contents: string) =>
     invoke<boolean>("export_file", { kind, suggestedName, contents }),
+
+  /** Streams job progress (P2-12) and resolves with the jobs running now. */
+  subscribeJobs: (cb: (ev: JobEvent) => void): Promise<JobEvent[]> => {
+    const onEvent = new Channel<JobEvent>();
+    onEvent.onmessage = cb;
+    return invoke<JobEvent[]>("subscribe_jobs", { onEvent });
+  },
+  /** Asks a running job to stop; false when it already ended. */
+  cancelJob: (jobId: number) => invoke<boolean>("cancel_job", { jobId }),
 
   onTelemetry: (cb: (t: PlayerTelemetry) => void): Promise<UnlistenFn> =>
     listen<PlayerTelemetry>("player-telemetry", (ev) => cb(ev.payload)),

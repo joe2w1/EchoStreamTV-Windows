@@ -5,6 +5,7 @@ import { SettingsTab, store } from "../state/store";
 import type { CatalogStats, ChannelItem } from "../types";
 import { expiryBadgeText, shouldWarnExpiry } from "../utils/accountExpiry";
 import { clear, el, formatTime, showToast } from "../utils/dom";
+import { isCancelledError, renderJobsPanel } from "../state/jobs";
 import { openAddAccountModal, openEditSourceModal } from "./AccountModal";
 import { promptParentalPin, promptPinEntryModal } from "./PinModal";
 import { openRemoteEditModal } from "./RemoteEditModal";
@@ -135,14 +136,17 @@ export function createSettingsDrawer(): HTMLElement {
       btn.textContent = "Syncing all...";
     }
     let okCount = 0;
+    let cancelled = 0;
     for (const src of active) {
       try {
         await api.refreshSourceCatalog(src.id);
         okCount++;
       } catch (err) {
-        showToast(`Failed to refresh ${src.name}: ${err}`, "error");
+        if (isCancelledError(err)) cancelled++;
+        else showToast(`Failed to refresh ${src.name}: ${err}`, "error");
       }
     }
+    if (cancelled) showToast(`${cancelled} refresh(es) cancelled; previous data kept`, "warn");
     await store.reloadCatalogData();
     showToast(`Refreshed ${okCount}/${active.length} active source(s)`, okCount > 0 ? "ok" : "warn");
   };
@@ -163,6 +167,8 @@ export function createSettingsDrawer(): HTMLElement {
 
     topActions.append(addXc, addM3u, addQr, refreshAllBtn);
     body.appendChild(topActions);
+    // Running refreshes and syncs, with progress and Cancel (P2-12).
+    body.appendChild(renderJobsPanel());
 
     if (!s.sources.length) {
       body.appendChild(el("p", "panel-subtitle", "No accounts configured yet."));
@@ -245,7 +251,8 @@ export function createSettingsDrawer(): HTMLElement {
           await store.reloadCatalogData();
           showToast(`Refreshed ${src.name}: ${updated.channelCount} live, ${updated.vodCount} VOD`, "ok");
         } catch (err) {
-          showToast(`Refresh failed: ${err}`, "error");
+          if (isCancelledError(err)) showToast(`Refresh of ${src.name} cancelled; previous data kept`, "warn");
+          else showToast(`Refresh failed: ${err}`, "error");
           refreshBtn.disabled = false;
           refreshBtn.textContent = "↻ Refresh";
         }

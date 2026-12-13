@@ -4761,7 +4761,15 @@ fn insert_groups_and_channels_tx(
         // Only the last row per id, in order: the same rows and rowid order as INSERT OR REPLACE,
         // without its per-row replace and foreign-key work (P2-10).
         let keep = last_occurrence_mask(channels.iter().map(|c| c.id.as_str()));
+        let total = keep.iter().filter(|k| **k).count() as u64;
+        let mut done = 0u64;
         for ((ch, enc), _) in channels.iter().zip(encrypted_urls.iter()).zip(keep.iter()).filter(|(_, k)| **k) {
+            // Progress and Cancel for a running refresh (P2-12); the caller's transaction
+            // rolls back on Cancelled, so the previous catalogue stays.
+            if done % JOB_CHECK_ROWS == 0 {
+                crate::jobs::checkpoint("Saving channels", done, total)?;
+            }
+            done += 1;
             let hls = prev_hls_fallback.contains(&ch.id);
             c_stmt.execute(params![
                 ch.id,
@@ -4917,6 +4925,9 @@ fn upsert_watch_progress(conn: &Connection, entry: &VodResumeEntry) -> AppResult
     Ok(())
 }
 
+/// Rows between progress reports and cancellation checks in a catalogue write (P2-12).
+const JOB_CHECK_ROWS: u64 = 500;
+
 /// For each item, whether it is the last one with its id. Inserting only those, in order, leaves
 /// the same rows in the same rowid order as `INSERT OR REPLACE` over all of them (a replace
 /// deletes the earlier row and appends the new one), without the per-row replace and
@@ -4958,7 +4969,13 @@ fn insert_m3u_vod_items_tx(
     let mut seen_series: HashSet<String> = HashSet::new();
     let ids: Vec<String> = items.iter().map(|it| make_m3u_vod_id(source_id, &it.stream_id, &it.url)).collect();
     let keep = last_occurrence_mask(ids.iter().map(|s| s.as_str()));
+    let total = keep.iter().filter(|k| **k).count() as u64;
+    let mut done = 0u64;
     for (((item, enc), id), _) in items.iter().zip(encrypted_urls.iter()).zip(ids.iter()).zip(keep.iter()).filter(|(_, k)| **k) {
+        if done % JOB_CHECK_ROWS == 0 {
+            crate::jobs::checkpoint("Saving VOD", done, total)?;
+        }
+        done += 1;
         let kind = match item.kind {
             M3uMediaKind::Series => "series",
             _ => "movie",
