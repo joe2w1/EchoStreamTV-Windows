@@ -1062,6 +1062,86 @@ async fn sync_stale_vod_for_command(
     }
 }
 
+/// When an Xtream VOD list can be shown (P2-07): a fresh list at once; a stale list that has
+/// titles at once too, while a background sync refreshes it (its `catalog-updated` reloads the
+/// open page); a list never synced, or empty, waits for the sync. Returns whether the titles
+/// served are stale.
+async fn serve_xtream_vod(
+    state: &AppState,
+    source_id: &str,
+    creds: &XtreamCredentials,
+    is_series: bool,
+) -> AppResult<bool> {
+    let now_ms = Utc::now().timestamp_millis();
+    let db = Arc::clone(&state.db);
+    let sid = source_id.to_string();
+    let (synced_at, has_titles) = run_blocking(move || {
+        Ok((db.get_xtream_vod_cache_synced_at(&sid, is_series)?, db.has_xtream_vod_titles(&sid, is_series)?))
+    })
+    .await?;
+    if synced_at.is_some_and(|ts| now_ms - ts < VOD_CACHE_TTL_MS) {
+        return Ok(false);
+    }
+    if !has_titles {
+        sync_stale_vod_for_command(state, source_id, creds, is_series, now_ms).await?;
+        return Ok(false);
+    }
+    spawn_background_vod_sync(state, source_id, creds, is_series);
+    Ok(true)
+}
+
+/// Starts the sync of a stale VOD list behind a page already shown (P2-07), through P2-05's single
+/// flight (a running sync is joined, not repeated). A list tried in the last
+/// [`crate::scheduler::RETRY_BACKOFF`] is not tried again from here: a provider that is down, or
+/// a sync the user cancelled, is not retried on every page; the scheduler keeps its own backoff.
+fn spawn_background_vod_sync(state: &AppState, source_id: &str, creds: &XtreamCredentials, is_series: bool) {
+    static TRIED: std::sync::OnceLock<parking_lot::Mutex<HashMap<(String, bool), std::time::Instant>>> =
+        std::sync::OnceLock::new();
+    {
+        let mut tried = TRIED.get_or_init(Default::default).lock();
+        let key = (source_id.to_string(), is_series);
+        if tried.get(&key).is_some_and(|t| t.elapsed() < crate::scheduler::RETRY_BACKOFF) {
+            return;
+        }
+        tried.insert(key, std::time::Instant::now());
+    }
+    let (jobs, http, db, player) =
+        (Arc::clone(&state.jobs), state.http.clone(), Arc::clone(&state.db), Arc::clone(&state.player));
+    let (source_id, creds) = (source_id.to_string(), creds.clone());
+    tauri::async_runtime::spawn(async move {
+        let db2 = Arc::clone(&db);
+        let sid = source_id.clone();
+        let src = run_blocking(move || db2.get_source_by_id(&sid)).await.ok().flatten();
+        let (name, ua, rf) = src
+            .map(|s| (s.name, s.user_agent, s.referrer))
+            .unwrap_or_else(|| (source_id.clone(), String::new(), String::new()));
+        let label = if is_series { "series" } else { "movies" };
+        let res = sync_vod_single(
+            &jobs,
+            &http,
+            db,
+            &player,
+            &source_id,
+            &name,
+            &creds,
+            &ua,
+            &rf,
+            is_series,
+            Utc::now().timestamp_millis(),
+        )
+        .await;
+        match res {
+            Ok(VodSyncRun::Synced(cats, titles)) => player.push_log(&format!(
+                "VOD {label} list for '{name}' was stale and was shown; refreshed in the background: {cats} categories, {titles} titles"
+            )),
+            Ok(VodSyncRun::Joined(_)) => {}
+            Err(e) => player.push_log(&format!(
+                "VOD {label} list for '{name}' was stale and was shown; its background refresh failed: {e}"
+            )),
+        }
+    });
+}
+
 fn spawn_background_xtream_post_sync(
     jobs: Arc<crate::jobs::JobManager>,
     http: Client,
@@ -2668,16 +2748,7 @@ pub async fn fetch_vod_categories_cmd(
     let creds = state.get_credentials_async(&source_id).await?;
     match creds {
         SourceCredentials::Xtream(xc) => {
-            let now_ms = Utc::now().timestamp_millis();
-            let db = Arc::clone(&state.db);
-            let sid = source_id.clone();
-            let synced_at =
-                run_blocking(move || db.get_xtream_vod_cache_synced_at(&sid, is_series)).await?;
-            let is_fresh = synced_at.is_some_and(|ts| now_ms - ts < VOD_CACHE_TTL_MS);
-
-            if !is_fresh {
-                sync_stale_vod_for_command(&state, &source_id, &xc, is_series, now_ms).await?;
-            }
+            serve_xtream_vod(&state, &source_id, &xc, is_series).await?;
 
             let db = Arc::clone(&state.db);
             run_blocking(move || db.list_xtream_vod_categories(&source_id, is_series)).await
@@ -2699,16 +2770,7 @@ pub async fn fetch_vod_titles_cmd(
     let creds = state.get_credentials_async(&source_id).await?;
     match creds {
         SourceCredentials::Xtream(xc) => {
-            let now_ms = Utc::now().timestamp_millis();
-            let db = Arc::clone(&state.db);
-            let sid = source_id.clone();
-            let synced_at =
-                run_blocking(move || db.get_xtream_vod_cache_synced_at(&sid, is_series)).await?;
-            let is_fresh = synced_at.is_some_and(|ts| now_ms - ts < VOD_CACHE_TTL_MS);
-
-            if !is_fresh {
-                sync_stale_vod_for_command(&state, &source_id, &xc, is_series, now_ms).await?;
-            }
+            serve_xtream_vod(&state, &source_id, &xc, is_series).await?;
 
             let db = Arc::clone(&state.db);
             run_blocking(move || db.list_xtream_vod_titles(&source_id, &category_id, is_series))
@@ -3659,16 +3721,7 @@ pub async fn fetch_vod_titles_filtered_cmd(
     let creds = state.get_credentials_async(&source_id).await?;
     match creds {
         SourceCredentials::Xtream(xc) => {
-            let now_ms = Utc::now().timestamp_millis();
-            let db = Arc::clone(&state.db);
-            let sid = source_id.clone();
-            let synced_at =
-                run_blocking(move || db.get_xtream_vod_cache_synced_at(&sid, is_series)).await?;
-            let is_fresh = synced_at.is_some_and(|ts| now_ms - ts < VOD_CACHE_TTL_MS);
-
-            if !is_fresh {
-                sync_stale_vod_for_command(&state, &source_id, &xc, is_series, now_ms).await?;
-            }
+            let stale = serve_xtream_vod(&state, &source_id, &xc, is_series).await?;
 
             let db = Arc::clone(&state.db);
             run_blocking(move || {
@@ -3684,6 +3737,7 @@ pub async fn fetch_vod_titles_filtered_cmd(
                 )
             })
             .await
+            .map(|page| VodTitlePage { stale, ..page })
         }
         SourceCredentials::M3u(_) => {
             let db = Arc::clone(&state.db);
