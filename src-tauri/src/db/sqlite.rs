@@ -179,7 +179,22 @@ impl Database {
         Ok(max_slot.map(|v| v + 1).unwrap_or(0))
     }
 
+    /// Source rows only, with the channel and VOD counts stored at the end of each refresh: no
+    /// scan of `channels`, `vod_items` or `xtream_vod_titles` (P2-03).
     pub fn list_sources(&self) -> AppResult<Vec<SourceSummary>> {
+        let conn = self.read_conn();
+        let mut stmt = conn.prepare_cached(SOURCE_META_LIST_SQL)?;
+        let rows = stmt.query_map([], map_source_summary_row)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// Settings only: counts every source's channels and VOD titles live. Playback and search
+    /// use `list_sources`, which reads the counts stored at the end of each refresh (P2-03).
+    pub fn list_sources_with_counts(&self) -> AppResult<Vec<SourceSummary>> {
         let conn = self.read_conn();
         let mut stmt = conn.prepare_cached(
             r#"
@@ -243,27 +258,10 @@ impl Database {
         Ok(n > 0)
     }
 
+    /// One source row with its stored counts (P2-03): the zap path's only source lookup.
     pub fn get_source_by_id(&self, source_id: &str) -> AppResult<Option<SourceSummary>> {
         let conn = self.read_conn();
-        let mut stmt = conn.prepare_cached(
-            r#"
-            SELECT s.id, s.name, s.source_type, s.display_host, s.slot, s.is_active,
-                   s.is_primary, s.epg_offset_minutes, s.user_agent, s.referrer,
-                   s.last_sync_ms, s.expiry_epoch, s.max_connections, s.server_offset_sec,
-                   s.has_epg_url,
-                   COALESCE(cc.cnt, 0) AS ch_count,
-                   COALESCE(vc.cnt, 0) + COALESCE(xc.cnt, 0) AS vod_count,
-                   s.allow_insecure_tls
-            FROM sources s
-            LEFT JOIN (SELECT source_id, COUNT(*) AS cnt FROM channels GROUP BY source_id) cc
-                ON cc.source_id = s.id
-            LEFT JOIN (SELECT source_id, COUNT(*) AS cnt FROM vod_items GROUP BY source_id) vc
-                ON vc.source_id = s.id
-            LEFT JOIN (SELECT source_id, COUNT(DISTINCT is_series || ':' || id) AS cnt FROM xtream_vod_titles GROUP BY source_id) xc
-                ON xc.source_id = s.id
-            WHERE s.id = ?1
-            "#,
-        )?;
+        let mut stmt = conn.prepare_cached(SOURCE_META_BY_ID_SQL)?;
         let res = stmt.query_row(params![source_id], map_source_summary_row).optional()?;
         Ok(res)
     }
@@ -369,6 +367,7 @@ impl Database {
             "UPDATE sources SET last_sync_ms = ?2 WHERE id = ?1",
             params![source_id, sync_ms],
         )?;
+        store_source_counts_tx(&tx, source_id)?;
         tx.commit()?;
         Ok(())
     }
@@ -406,6 +405,7 @@ impl Database {
             "UPDATE sources SET last_sync_ms = ?2, has_epg_url = ?3 WHERE id = ?1",
             params![source_id, sync_ms, has_epg as i32],
         )?;
+        store_source_counts_tx(&tx, source_id)?;
         tx.commit()?;
         Ok(())
     }
@@ -891,6 +891,7 @@ impl Database {
         let mut conn = self.writer.lock();
         let tx = conn.transaction()?;
         insert_m3u_vod_items_tx(&tx, source_id, items, &encrypted_urls)?;
+        store_source_counts_tx(&tx, source_id)?;
         tx.commit()?;
         Ok(())
     }
@@ -903,6 +904,7 @@ impl Database {
             params![source_id],
         )?;
         tx.execute("DELETE FROM vod_items WHERE source_id = ?1", params![source_id])?;
+        store_source_counts_tx(&tx, source_id)?;
         tx.commit()?;
         Ok(())
     }
@@ -1874,6 +1876,7 @@ impl Database {
             "DELETE FROM temp.xtream_vod_titles_stage WHERE source_id = ?1 AND is_series = ?2",
             params![source_id, is_series_i],
         )?;
+        store_source_counts_tx(&tx, source_id)?;
         tx.commit()?;
         Ok(())
     }
@@ -3715,7 +3718,9 @@ fn migrate_conn(conn: &mut Connection) -> AppResult<()> {
             max_connections INTEGER,
             server_offset_sec INTEGER NOT NULL DEFAULT 0,
             has_epg_url INTEGER NOT NULL DEFAULT 0,
-            allow_insecure_tls INTEGER NOT NULL DEFAULT 0
+            allow_insecure_tls INTEGER NOT NULL DEFAULT 0,
+            ch_count INTEGER NOT NULL DEFAULT 0,
+            vod_count INTEGER NOT NULL DEFAULT 0
         );
 
         CREATE TABLE IF NOT EXISTS groups (
@@ -4055,6 +4060,31 @@ fn migrate_conn(conn: &mut Connection) -> AppResult<()> {
         }
         conn.execute_batch("PRAGMA user_version = 6;")?;
     }
+    if user_version < 7 {
+        // P2-03: stored per-source counts, so source lookups stop scanning the catalogue.
+        let cols: Vec<String> = conn
+            .prepare("PRAGMA table_info(sources)")?
+            .query_map([], |r| r.get::<_, String>(1))?
+            .filter_map(Result::ok)
+            .collect();
+        let tx = conn.transaction()?;
+        if !cols.iter().any(|c| c == "ch_count") {
+            tx.execute_batch("ALTER TABLE sources ADD COLUMN ch_count INTEGER NOT NULL DEFAULT 0;")?;
+        }
+        if !cols.iter().any(|c| c == "vod_count") {
+            tx.execute_batch("ALTER TABLE sources ADD COLUMN vod_count INTEGER NOT NULL DEFAULT 0;")?;
+        }
+        let ids: Vec<String> = tx
+            .prepare("SELECT id FROM sources")?
+            .query_map([], |r| r.get(0))?
+            .filter_map(Result::ok)
+            .collect();
+        for id in &ids {
+            store_source_counts_tx(&tx, id)?;
+        }
+        tx.execute_batch("PRAGMA user_version = 7;")?;
+        tx.commit()?;
+    }
     // Needs the vault key, so it is not part of a versioned step: a key that cannot be read
     // leaves the plain text in place until the next start instead of failing the open.
     let _ = encrypt_plaintext_recording_urls(conn);
@@ -4257,6 +4287,34 @@ fn migrate_legacy_m3u_vod_from_channels(conn: &mut Connection) -> AppResult<()> 
         }
     }
     tx.commit()?;
+    Ok(())
+}
+
+macro_rules! source_meta_select {
+    () => {
+        "SELECT s.id, s.name, s.source_type, s.display_host, s.slot, s.is_active, \
+                s.is_primary, s.epg_offset_minutes, s.user_agent, s.referrer, \
+                s.last_sync_ms, s.expiry_epoch, s.max_connections, s.server_offset_sec, \
+                s.has_epg_url, s.ch_count, s.vod_count, s.allow_insecure_tls \
+         FROM sources s"
+    };
+}
+/// Source lookups for playback and search read stored counts, never the catalogue (P2-03).
+const SOURCE_META_BY_ID_SQL: &str = concat!(source_meta_select!(), " WHERE s.id = ?1");
+const SOURCE_META_LIST_SQL: &str = concat!(source_meta_select!(), " ORDER BY s.is_primary DESC, s.slot ASC");
+
+/// Stores a source's channel and VOD counts. Called inside every transaction that replaces or
+/// clears a source's channels, M3U VOD items or Xtream VOD titles, so the stored counts change
+/// in the same commit as the rows they count.
+fn store_source_counts_tx(conn: &Connection, source_id: &str) -> AppResult<()> {
+    conn.prepare_cached(
+        "UPDATE sources SET
+             ch_count = (SELECT COUNT(*) FROM channels WHERE source_id = ?1),
+             vod_count = (SELECT COUNT(*) FROM vod_items WHERE source_id = ?1)
+                       + (SELECT COUNT(DISTINCT is_series || ':' || id) FROM xtream_vod_titles WHERE source_id = ?1)
+         WHERE id = ?1",
+    )?
+    .execute(params![source_id])?;
     Ok(())
 }
 
@@ -4977,7 +5035,7 @@ mod tests {
         {
             let conn = db.read_conn();
             let uv: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-            assert_eq!(uv, 6);
+            assert_eq!(uv, 7);
             let mut tbl_stmt = conn
                 .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
                 .unwrap();
@@ -6110,5 +6168,195 @@ mod tests {
         let stats_after = db.get_catalog_stats().unwrap();
         assert_eq!(stats_after.vod_movie_count, 1);
         assert_eq!(stats_after.vod_series_count, 1);
+    }
+}
+
+#[cfg(test)]
+mod source_meta_tests {
+    //! P2-03: source lookups read stored counts instead of scanning the catalogue.
+    use super::*;
+    use crate::models::{SourceSummary, SourceType, VodCategory, VodTitle};
+    use crate::parsers::m3u::{M3uMediaKind, ParsedM3uVodItem};
+
+    fn source(id: &str, kind: SourceType) -> SourceSummary {
+        SourceSummary {
+            id: id.into(),
+            name: id.into(),
+            source_type: kind,
+            display_host: "fixture.test".into(),
+            slot: 1,
+            is_active: true,
+            is_primary: false,
+            epg_offset_minutes: 0,
+            user_agent: String::new(),
+            referrer: String::new(),
+            last_sync_ms: 0,
+            expiry_epoch: None,
+            max_connections: None,
+            server_offset_sec: 0,
+            has_epg_url: false,
+            channel_count: 0,
+            vod_count: 0,
+            allow_insecure_tls: false,
+        }
+    }
+
+    fn catalog(sid: &str, n: usize, m3u: bool) -> (Vec<GroupInsert>, Vec<ChannelInsert>) {
+        let groups = vec![GroupInsert {
+            id: format!("{sid}|g"),
+            source_id: sid.into(),
+            raw_id: "g".into(),
+            name: "G".into(),
+            order_index: 0,
+        }];
+        let channels = (0..n)
+            .map(|i| ChannelInsert {
+                id: format!("{sid}:{i}"),
+                source_id: sid.into(),
+                group_id: format!("{sid}|g"),
+                group_title: "G".into(),
+                provider_name: format!("Channel {i}"),
+                stream_id: i.to_string(),
+                raw_m3u_url: m3u.then(|| format!("http://fixture.test/live/{i}.ts")),
+                logo_url: String::new(),
+                tvg_id: String::new(),
+                tvg_name: String::new(),
+                channel_number: i as i32,
+                user_agent: String::new(),
+                http_referrer: String::new(),
+                catchup_type: String::new(),
+                catchup_days: 0,
+                catchup_source: String::new(),
+                tvg_shift_minutes: 0,
+            })
+            .collect();
+        (groups, channels)
+    }
+
+    fn m3u_vod(n: usize) -> Vec<ParsedM3uVodItem> {
+        (0..n)
+            .map(|i| ParsedM3uVodItem {
+                title: format!("Movie {i}"),
+                clean_title: format!("Movie {i}"),
+                group: "Movies".into(),
+                logo: String::new(),
+                url: format!("http://fixture.test/movie/{i}.mp4"),
+                stream_id: format!("v{i}"),
+                kind: M3uMediaKind::Movie,
+                series_name: String::new(),
+                season_num: 0,
+                episode_num: 0,
+                year: String::new(),
+                quality: String::new(),
+                codec: String::new(),
+                language: String::new(),
+                ext: "mp4".into(),
+                user_agent: String::new(),
+                referrer: String::new(),
+                header_suffix: String::new(),
+            })
+            .collect()
+    }
+
+    fn title(id: &str, cat: &str) -> VodTitle {
+        VodTitle { id: id.into(), name: format!("Movie {id}"), category_id: cat.into(), ..Default::default() }
+    }
+
+    fn plan(db: &Database, sql: &str, args: &[&dyn rusqlite::ToSql]) -> String {
+        let conn = db.read_conn();
+        let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+        let rows = stmt.query_map(args, |r| r.get::<_, String>(3)).unwrap();
+        rows.filter_map(Result::ok).collect::<Vec<_>>().join(" | ")
+    }
+
+    fn stored(db: &Database, id: &str) -> (usize, usize) {
+        let s = db.get_source_by_id(id).unwrap().unwrap();
+        let listed = db.list_sources().unwrap().into_iter().find(|s| s.id == id).unwrap();
+        assert_eq!((s.channel_count, s.vod_count), (listed.channel_count, listed.vod_count));
+        (s.channel_count, s.vod_count)
+    }
+
+    fn live(db: &Database, id: &str) -> (usize, usize) {
+        let s = db.list_sources_with_counts().unwrap().into_iter().find(|s| s.id == id).unwrap();
+        (s.channel_count, s.vod_count)
+    }
+
+    #[test]
+    fn source_lookups_never_touch_the_catalogue() {
+        let db = Database::open_in_memory().unwrap();
+        for (sql, with_arg) in [(SOURCE_META_BY_ID_SQL, true), (SOURCE_META_LIST_SQL, false)] {
+            let p = if with_arg { plan(&db, sql, &[&"s1"]) } else { plan(&db, sql, &[]) };
+            for table in ["channels", "vod_items", "xtream_vod_titles"] {
+                assert!(!p.contains(table), "{table} appears in the plan: {p}");
+            }
+        }
+        // The channel lookup on the zap path is a primary-key search on both tables.
+        let p = plan(
+            &db,
+            "SELECT c.id, s.source_type FROM channels c JOIN sources s ON s.id = c.source_id WHERE c.id = ?1",
+            &[&"s1:1"],
+        );
+        assert!(!p.contains("SCAN"), "zap channel lookup scans: {p}");
+    }
+
+    #[test]
+    fn stored_counts_follow_every_catalogue_change() {
+        let db = Database::open_in_memory().unwrap();
+        db.upsert_source(&source("x1", SourceType::Xtream)).unwrap();
+        db.upsert_source(&source("m1", SourceType::M3u)).unwrap();
+
+        // Xtream live catalogue, then VOD titles through the stage (title 10 sits in two categories).
+        let (groups, channels) = catalog("x1", 3, false);
+        db.replace_catalog("x1", &groups, &channels, 1).unwrap();
+        assert_eq!(stored(&db, "x1"), (3, 0));
+        db.begin_xtream_vod_stage("x1", false).unwrap();
+        db.stage_xtream_vod_title_batch("x1", false, &[title("10", "c1"), title("10", "c2"), title("11", "c1")], 0)
+            .unwrap();
+        let cats = vec![
+            VodCategory { id: "c1".into(), name: "A".into() },
+            VodCategory { id: "c2".into(), name: "B".into() },
+        ];
+        db.commit_xtream_vod_stage("x1", false, &cats, 2).unwrap();
+        assert_eq!(stored(&db, "x1"), live(&db, "x1"));
+        assert_eq!(stored(&db, "x1").0, 3);
+        assert!(stored(&db, "x1").1 >= 2);
+
+        // M3U catalogue with VOD, then a VOD-only replace, then a clear.
+        let (groups, channels) = catalog("m1", 5, true);
+        db.replace_m3u_catalog_and_vod("m1", &groups, &channels, &m3u_vod(4), 3, true).unwrap();
+        assert_eq!(stored(&db, "m1"), (5, 4));
+        db.replace_m3u_vod_items("m1", &m3u_vod(2)).unwrap();
+        assert_eq!(stored(&db, "m1"), (5, 2));
+        db.clear_m3u_vod_items("m1").unwrap();
+        assert_eq!(stored(&db, "m1"), (5, 0));
+        assert_eq!(stored(&db, "m1"), live(&db, "m1"));
+
+        // Saving the source again keeps its stored counts; the other source is untouched.
+        db.upsert_source(&source("m1", SourceType::M3u)).unwrap();
+        assert_eq!(stored(&db, "m1"), (5, 0));
+        assert_eq!(stored(&db, "x1"), live(&db, "x1"));
+    }
+
+    #[test]
+    fn migration_v7_backfills_counts() {
+        let dir = std::env::temp_dir().join(format!("echostream-p203-mig-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("t.db");
+        {
+            let db = Database::open(&path).unwrap();
+            db.upsert_source(&source("m1", SourceType::M3u)).unwrap();
+            let (groups, channels) = catalog("m1", 7, true);
+            db.replace_m3u_catalog_and_vod("m1", &groups, &channels, &m3u_vod(3), 1, true).unwrap();
+            // Look like a v6 database whose counts were never stored.
+            let conn = db.writer.lock();
+            conn.execute_batch("UPDATE sources SET ch_count = 0, vod_count = 0; PRAGMA user_version = 6;").unwrap();
+        }
+        let db = Database::open(&path).unwrap();
+        assert_eq!(stored(&db, "m1"), (7, 3));
+        let v: i64 = db.read_conn().query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert!(v >= 7);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
