@@ -2197,6 +2197,13 @@ impl PlayerManager {
         self.queue_start(gen, Duration::from_secs(delay_sec), hwnd, target, settings);
     }
 
+    /// Whether the primary player is on this URL or file path (P1-20: a recording file it has open
+    /// cannot be deleted on Windows).
+    pub fn primary_is_on(&self, url: &str) -> bool {
+        let st = self.state.lock();
+        st.active_url == url || st.target.as_ref().is_some_and(|t| t.url == url)
+    }
+
     pub fn stop_primary(&self) {
         self.generation.fetch_add(1, Ordering::SeqCst);
         self.stop_timeshift_internal(true);
@@ -3214,11 +3221,26 @@ impl PlayerManager {
         }
     }
 
-    pub fn shutdown(&self) {
+    /// The thread-agnostic half of shutting down (P1-21): stops timeshift and every mpv core and
+    /// reaps their event loops. Safe on any thread; the video windows are left to
+    /// `destroy_host_windows`, which must run on the UI thread.
+    pub fn shutdown_cores(&self) {
         self.shutting_down.store(true, Ordering::SeqCst);
         self.stop_timeshift_internal(true);
         self.shutdown_mpv_instances();
+    }
+
+    /// UI thread only: `DestroyWindow` must run on the thread that created the window.
+    pub fn destroy_host_windows(&self) {
         self.host_pool.destroy_all_host_windows();
+    }
+
+    /// UI thread only: hides the video windows (unowned popups) when the main window is hidden.
+    pub fn hide_host_windows(&self) {
+        self.host_pool.hide_all_host_windows();
+    }
+
+    pub fn flush_logs(&self) {
         self.logs.flush();
     }
 }

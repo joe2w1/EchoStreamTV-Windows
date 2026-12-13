@@ -47,6 +47,17 @@ pub struct RecordingItem {
 struct ActiveJob {
     channel_id: String,
     stop_flag: Arc<AtomicBool>,
+    /// Turns true once the job has flushed its file and written its final state (P1-20).
+    done: tokio::sync::watch::Receiver<bool>,
+}
+
+/// What `DvrManager::shutdown` did (P1-20).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DvrShutdownReport {
+    pub jobs: usize,
+    pub finished: usize,
+    pub elapsed_ms: u64,
 }
 
 pub struct DvrManager {
@@ -54,6 +65,8 @@ pub struct DvrManager {
     recordings_dir: PathBuf,
     live_share: Arc<LiveShare>,
     active: Arc<Mutex<HashMap<String, ActiveJob>>>,
+    /// Set by `shutdown`: no job starts after it (P1-20).
+    shutting_down: AtomicBool,
 }
 
 impl DvrManager {
@@ -64,6 +77,7 @@ impl DvrManager {
             recordings_dir,
             live_share,
             active: Arc::new(Mutex::new(HashMap::new())),
+            shutting_down: AtomicBool::new(false),
         })
     }
 
@@ -89,6 +103,57 @@ impl DvrManager {
         }
     }
 
+    /// Rows left in `recording` by a crash or a killed process (P1-19). Each becomes `partial` if
+    /// its file holds data, else `failed`, with bytesWritten set to the file's real size. If the
+    /// recording's window is still open, a continuation row (`<id>-part2`, `-part3`, ...) is
+    /// scheduled from now to the same end, and the scheduler's first tick starts it. Call before
+    /// `spawn_scheduler`. Returns (rows reconciled, continuations scheduled).
+    pub fn reconcile_interrupted(&self) -> (usize, usize) {
+        let Ok(items) = self.db.list_recordings() else {
+            return (0, 0);
+        };
+        let mut taken: std::collections::HashSet<String> = items.iter().map(|i| i.id.clone()).collect();
+        let now = now_ms();
+        let (mut reconciled, mut continued) = (0, 0);
+        for item in items.iter().filter(|i| i.state == "recording") {
+            let size = if item.file_path.trim().is_empty() {
+                0
+            } else {
+                std::fs::metadata(&item.file_path).map(|m| m.len()).unwrap_or(0)
+            };
+            let state = if size > 0 { "partial" } else { "failed" };
+            if self
+                .db
+                .update_recording_progress(&item.id, state, size, "app closed during recording")
+                .is_ok()
+            {
+                reconciled += 1;
+            }
+            if now >= item.stop_utc_ms || item.stream_url.is_empty() {
+                continue;
+            }
+            let (base, part) = split_part_suffix(&item.id);
+            let mut next_part = part + 1;
+            while taken.contains(&format!("{base}-part{next_part}")) {
+                next_part += 1;
+            }
+            let mut next = item.clone();
+            next.id = format!("{base}-part{next_part}");
+            next.title = format!("{} (part {next_part})", strip_part_title(&item.title));
+            next.start_utc_ms = now;
+            next.state = "scheduled".into();
+            next.file_path = String::new();
+            next.bytes_written = 0;
+            next.position_ms = 0;
+            next.note = format!("continues an interrupted recording ({})", item.id);
+            if self.db.upsert_recording(&next).is_ok() {
+                taken.insert(next.id);
+                continued += 1;
+            }
+        }
+        (reconciled, continued)
+    }
+
     pub fn spawn_scheduler(self: &Arc<Self>) -> tauri::async_runtime::JoinHandle<()> {
         let mgr = Arc::clone(self);
         tauri::async_runtime::spawn(async move {
@@ -101,6 +166,9 @@ impl DvrManager {
     }
 
     async fn tick_scheduler(self: &Arc<Self>) {
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return;
+        }
         let Ok(items) = self.db.list_recordings() else {
             return;
         };
@@ -126,6 +194,9 @@ impl DvrManager {
     }
 
     pub fn start_recording_job(self: &Arc<Self>, mut item: RecordingItem) {
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return;
+        }
         if free_space_bytes(&self.recordings_dir) < MIN_START_FREE_BYTES {
             item.state = "failed".to_string();
             item.note = "not enough free disk space (need at least 400 MB)".to_string();
@@ -141,6 +212,7 @@ impl DvrManager {
         let _ = self.db.upsert_recording(&item);
 
         let stop_flag = Arc::new(AtomicBool::new(false));
+        let (done_tx, done_rx) = tokio::sync::watch::channel(false);
         {
             let mut g = self.active.lock();
             if g.contains_key(&item.id) {
@@ -151,6 +223,7 @@ impl DvrManager {
                 ActiveJob {
                     channel_id: item.channel_id.clone(),
                     stop_flag: Arc::clone(&stop_flag),
+                    done: done_rx,
                 },
             );
         }
@@ -190,8 +263,6 @@ impl DvrManager {
             )
             .await;
 
-            mgr.active.lock().remove(&rec_id);
-
             let final_state = if res.bytes == 0 {
                 "failed"
             } else if res.stopped_early || res.gap_ms > GAP_TOLERANCE_MS {
@@ -206,18 +277,77 @@ impl DvrManager {
                 res.bytes,
                 &res.note,
             );
+            // Only now is the job finished: the file is flushed and closed and the final state
+            // written, so a waiting stop/delete/shutdown can rely on both (P1-20).
+            mgr.active.lock().remove(&rec_id);
+            let _ = done_tx.send(true);
         });
     }
 
-    pub async fn stop_recording(&self, id: &str) -> AppResult<()> {
-        let was_active = {
+    /// Asks an active job to stop and waits until it has finished (file closed, final state
+    /// written). `None` if the job is not active; `Some(false)` if it did not finish in time.
+    async fn stop_and_wait(&self, id: &str, timeout: Duration) -> Option<bool> {
+        let mut done = {
             let g = self.active.lock();
-            if let Some(job) = g.get(id) {
-                job.stop_flag.store(true, Ordering::Relaxed);
-                true
-            } else {
-                false
+            let job = g.get(id)?;
+            job.stop_flag.store(true, Ordering::Relaxed);
+            job.done.clone()
+        };
+        // A dropped sender (the task ended without signalling) also means it is gone.
+        let finished = tokio::time::timeout(timeout, done.wait_for(|d| *d)).await;
+        Some(!matches!(finished, Err(_)))
+    }
+
+    /// Stops every active job and waits up to `timeout` for all of them; a job that does not
+    /// finish in time gets its final state written here. No job starts afterwards. Called by the
+    /// app's teardown (P1-21).
+    pub async fn shutdown(&self, timeout: Duration) -> DvrShutdownReport {
+        let t0 = std::time::Instant::now();
+        self.shutting_down.store(true, Ordering::SeqCst);
+        let jobs: Vec<(String, tokio::sync::watch::Receiver<bool>)> = {
+            let g = self.active.lock();
+            g.iter()
+                .map(|(id, job)| {
+                    job.stop_flag.store(true, Ordering::Relaxed);
+                    (id.clone(), job.done.clone())
+                })
+                .collect()
+        };
+        let deadline = tokio::time::Instant::now() + timeout;
+        let mut finished = 0;
+        for (id, mut done) in jobs.iter().cloned() {
+            match tokio::time::timeout_at(deadline, done.wait_for(|d| *d)).await {
+                Err(_) => {
+                    if let Ok(Some(item)) = self.db.get_recording(&id) {
+                        let state = if item.bytes_written > 0 { "partial" } else { "failed" };
+                        let _ = self.db.update_recording_progress(
+                            &id,
+                            state,
+                            item.bytes_written,
+                            "app closed during recording",
+                        );
+                    }
+                }
+                Ok(_) => finished += 1,
             }
+        }
+        DvrShutdownReport {
+            jobs: jobs.len(),
+            finished,
+            elapsed_ms: t0.elapsed().as_millis() as u64,
+        }
+    }
+
+    /// Returns once the job has finished: its file is closed and its final state written (P1-20).
+    pub async fn stop_recording(&self, id: &str) -> AppResult<()> {
+        let was_active = match self.stop_and_wait(id, Duration::from_secs(5)).await {
+            Some(true) => true,
+            Some(false) => {
+                return Err(crate::error::AppError::Invalid(
+                    "The recording did not stop within 5 seconds.".into(),
+                ))
+            }
+            None => false,
         };
 
         if !was_active {
@@ -240,19 +370,63 @@ impl DvrManager {
         Ok(())
     }
 
+    /// Stops the job (waiting for it), deletes the file, then the row. If the file cannot be
+    /// deleted the row is kept and an error returned, so no file is left without its entry
+    /// (P1-20).
     pub async fn delete_recording(&self, id: &str) -> AppResult<()> {
         self.stop_recording(id).await?;
         if let Some(item) = self.db.get_recording(id)? {
             if !item.file_path.trim().is_empty() {
-                let p = PathBuf::from(&item.file_path);
-                if p.exists() {
-                    let _ = std::fs::remove_file(&p);
-                }
+                remove_file_with_retry(&PathBuf::from(&item.file_path)).await?;
             }
         }
         self.db.delete_recording(id)?;
         Ok(())
     }
+}
+
+/// Deletes a file, retrying up to 5 × 200 ms while another process has it open (Windows error 32,
+/// for example a player still reading it). A missing file counts as deleted.
+async fn remove_file_with_retry(p: &std::path::Path) -> AppResult<()> {
+    const SHARING_VIOLATION: i32 = 32;
+    let mut attempt = 0;
+    loop {
+        match std::fs::remove_file(p) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) if e.raw_os_error() == Some(SHARING_VIOLATION) && attempt < 5 => {
+                attempt += 1;
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            Err(e) => {
+                return Err(crate::error::AppError::Invalid(format!(
+                    "The recording file could not be deleted ({}). Close any player using it and try again.",
+                    if e.raw_os_error() == Some(SHARING_VIOLATION) { "it is open in another program".to_string() } else { e.to_string() }
+                )))
+            }
+        }
+    }
+}
+
+/// `rec-part3` -> (`rec`, 3); `rec` -> (`rec`, 1).
+fn split_part_suffix(id: &str) -> (&str, u32) {
+    if let Some(pos) = id.rfind("-part") {
+        if let Ok(n) = id[pos + 5..].parse::<u32>() {
+            return (&id[..pos], n);
+        }
+    }
+    (id, 1)
+}
+
+/// `News (part 2)` -> `News`.
+fn strip_part_title(title: &str) -> &str {
+    if let Some(pos) = title.rfind(" (part ") {
+        let tail = &title[pos + 7..];
+        if tail.ends_with(')') && tail[..tail.len() - 1].parse::<u32>().is_ok() {
+            return &title[..pos];
+        }
+    }
+    title
 }
 
 fn now_ms() -> i64 {
@@ -285,4 +459,87 @@ pub fn safe_recording_filename(title: &str, channel_name: &str, start_utc_ms: i6
     }
     let trimmed = safe.trim_end_matches(['.', ' ']);
     format!("{trimmed}.ts")
+}
+
+
+#[cfg(test)]
+mod reconcile_tests {
+    use super::*;
+
+    fn rec(id: &str, title: &str, state: &str, file: &str, start: i64, stop: i64) -> RecordingItem {
+        RecordingItem {
+            id: id.into(),
+            channel_id: "s1:1".into(),
+            source_id: "s1".into(),
+            channel_name: "News 24".into(),
+            title: title.into(),
+            start_utc_ms: start,
+            stop_utc_ms: stop,
+            state: state.into(),
+            file_path: file.into(),
+            bytes_written: 1,
+            note: String::new(),
+            position_ms: 0,
+            stream_url: "http://tv.test/live/a.ts".into(),
+            has_stream: true,
+            user_agent: String::new(),
+            referrer: String::new(),
+        }
+    }
+
+    #[test]
+    fn interrupted_rows_are_settled_and_open_windows_continue() {
+        let dir = std::env::temp_dir().join(format!("echo-p119-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let with_data = dir.join("with-data.ts");
+        std::fs::write(&with_data, vec![0u8; 4096]).unwrap();
+        let empty = dir.join("empty.ts");
+        std::fs::write(&empty, b"").unwrap();
+
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let now = now_ms();
+        // Open window, file has data: partial + continuation.
+        db.upsert_recording(&rec("r1", "Match", "recording", with_data.to_str().unwrap(), now - 60_000, now + 600_000)).unwrap();
+        // Open window, empty file, already a part 2: failed + part 3 (part 3 already taken -> part 4).
+        db.upsert_recording(&rec("r2-part2", "Talk (part 2)", "recording", empty.to_str().unwrap(), now - 60_000, now + 600_000)).unwrap();
+        db.upsert_recording(&rec("r2-part3", "Talk (part 3)", "done", "", now - 60_000, now + 600_000)).unwrap();
+        // Window over, no file: failed, no continuation.
+        db.upsert_recording(&rec("r3", "Old", "recording", "", now - 600_000, now - 60_000)).unwrap();
+        // Untouched states.
+        db.upsert_recording(&rec("r4", "Done", "done", "", now - 600_000, now - 60_000)).unwrap();
+
+        let dvr = DvrManager::new(Arc::clone(&db), dir.clone(), LiveShare::new());
+        assert_eq!(dvr.reconcile_interrupted(), (3, 2));
+
+        let all = db.list_recordings().unwrap();
+        let get = |id: &str| all.iter().find(|r| r.id == id).cloned();
+        let r1 = get("r1").unwrap();
+        assert_eq!((r1.state.as_str(), r1.bytes_written), ("partial", 4096));
+        assert_eq!(r1.note, "app closed during recording");
+        assert_eq!(get("r2-part2").unwrap().state, "failed");
+        assert_eq!(get("r3").unwrap().state, "failed");
+        assert_eq!(get("r4").unwrap().state, "done");
+        assert!(all.iter().all(|r| r.state != "recording"));
+
+        let c1 = get("r1-part2").expect("continuation of r1");
+        assert_eq!((c1.state.as_str(), c1.title.as_str()), ("scheduled", "Match (part 2)"));
+        assert_eq!(c1.stop_utc_ms, r1.stop_utc_ms);
+        assert!(c1.start_utc_ms >= now && c1.file_path.is_empty() && c1.stream_url == r1.stream_url);
+        let c2 = get("r2-part4").expect("continuation of r2-part2 skips the taken part 3");
+        assert_eq!(c2.title, "Talk (part 4)");
+        assert!(get("r3-part2").is_none());
+
+        // A second run finds nothing left to do.
+        assert_eq!(dvr.reconcile_interrupted(), (0, 0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn part_suffixes_parse() {
+        assert_eq!(split_part_suffix("rec_1-part3"), ("rec_1", 3));
+        assert_eq!(split_part_suffix("rec_1"), ("rec_1", 1));
+        assert_eq!(split_part_suffix("rec-partx"), ("rec-partx", 1));
+        assert_eq!(strip_part_title("News (part 2)"), "News");
+        assert_eq!(strip_part_title("News (part two)"), "News (part two)");
+    }
 }

@@ -38,12 +38,46 @@ uuid = { version = "1", features = ["v4"] }
 regex = "1"
 thiserror = "2"
 tracing = "0.1"
+# ECHO_PERF=1 JSON-lines span log (P2-01).
+tracing-subscriber = { version = "0.3", default-features = false, features = ["registry", "std"] }
 parking_lot = "0.12"
+
+[dev-dependencies]
+# Fuzz tests over random Unicode input (P1-18).
+proptest = "1"
+# Benchmarks and seeded fixtures (P2-01).
+criterion = { version = "0.5", default-features = false, features = ["cargo_bench_support"] }
+rand_chacha = "0.3"
+tempfile = "3"
+
+# Benchmarks (P2-01): run with scripts/bench.ps1. They need the perf-fixtures feature, which
+# swaps the Credential Manager database key for a throwaway one.
+[[bench]]
+name = "parse"
+harness = false
+required-features = ["perf-fixtures"]
+
+[[bench]]
+name = "db"
+harness = false
+required-features = ["perf-fixtures"]
+
+[[bench]]
+name = "search"
+harness = false
+required-features = ["perf-fixtures"]
+
+[[example]]
+name = "gen_fixtures"
+required-features = ["perf-fixtures"]
 
 [features]
 # Debug aid (P1-17): parking_lot's deadlock detector plus a thread that logs any lock cycle
 # every 10 s. Adds bookkeeping to every lock, so never enable it in release builds.
 deadlock_detection = ["parking_lot/deadlock_detection"]
+# Benchmarks only (P2-01): the database key is a random one that is never stored, and only with
+# ECHOSTREAM_EPHEMERAL_DB_KEY=1. Never enable it in a build that users run.
+perf-fixtures = []
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.58", features = [
@@ -65,3 +99,11 @@ codegen-units = 1
 lto = true
 opt-level = 3
 strip = true
+
+# Benchmarks (P2-01): release optimisation without fat LTO, so a run stays under 10 minutes.
+# Numbers are for comparing runs on one machine, not the shipped binary's absolute speed.
+[profile.bench]
+lto = false
+codegen-units = 16
+strip = false
+debug = false

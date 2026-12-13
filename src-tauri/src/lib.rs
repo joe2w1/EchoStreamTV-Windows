@@ -1,12 +1,15 @@
 pub mod commands;
+pub mod crash;
 pub mod db;
 pub mod error;
 pub mod models;
 pub mod parsers;
+pub mod perf;
 pub mod player;
 pub mod recording;
 pub mod relay;
 pub mod security;
+pub mod teardown;
 
 use parking_lot::RwLock;
 use std::collections::HashMap;
@@ -62,6 +65,9 @@ fn spawn_deadlock_detector() {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    crash::install_panic_hook();
+    perf::init();
+
     #[cfg(feature = "deadlock_detection")]
     spawn_deadlock_detector();
 
@@ -72,8 +78,10 @@ pub fn run() {
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_opener::init())
         .setup(move |app| {
+            let _perf_launch = tracing::info_span!("perf.launch", phase = "setup").entered();
             let db_path = app_data_dir()?.join("echostream.db");
             let db = Arc::new(Database::open(&db_path)?);
+            crate::crash::set_crash_db(&db);
             let http = Client::builder()
                 .connect_timeout(Duration::from_secs(15))
                 .read_timeout(Duration::from_secs(90))
@@ -104,6 +112,11 @@ pub fn run() {
                 app_data_dir()?.join("recordings"),
                 Arc::clone(&live_share),
             );
+            // Rows a crash or a killed process left in `recording` (P1-19), before the first tick.
+            let (reconciled, continued) = dvr.reconcile_interrupted();
+            if reconciled > 0 {
+                eprintln!("DVR: {reconciled} interrupted recording(s) settled, {continued} continued");
+            }
             dvr.spawn_scheduler();
 
             let player = PlayerManager::new(
@@ -119,6 +132,9 @@ pub fn run() {
             let creds_cache = Arc::new(RwLock::new(HashMap::<String, ZeroizingSourceCredentials>::new()));
             let epg_fallback_cache = Arc::new(RwLock::new(HashMap::new()));
 
+            let teardown = crate::teardown::Teardown::new(Arc::clone(&player), Arc::clone(&dvr), Arc::clone(&db));
+            app.manage(Arc::clone(&teardown));
+
             app.manage(AppState {
                 db: Arc::clone(&db),
                 http: http.clone(),
@@ -133,7 +149,8 @@ pub fn run() {
             });
 
             let player_for_events = Arc::clone(&player);
-            let db_for_events = Arc::clone(&db);
+            let teardown_for_events = Arc::clone(&teardown);
+            let app_for_events = app.handle().clone();
             let playback_for_events = Arc::clone(&playback_settings);
             let win_for_events = window.clone();
             window.on_window_event(move |ev| match ev {
@@ -151,13 +168,33 @@ pub fn run() {
                     player_for_events.set_fullscreen(win_for_events.is_fullscreen().unwrap_or(false));
                     player_for_events.sync_video_bounds();
                 }
-                WindowEvent::CloseRequested { .. } => {
-                    player_for_events.shutdown();
-                    let _ = db_for_events.checkpoint_wal();
+                // P1-21: hide at once, tear down on a worker (4 s cap), then destroy the video
+                // windows on the UI thread and exit.
+                WindowEvent::CloseRequested { api, .. } => {
+                    api.prevent_close();
+                    let _ = win_for_events.hide();
+                    player_for_events.hide_host_windows();
+                    let teardown = Arc::clone(&teardown_for_events);
+                    let app = app_for_events.clone();
+                    let spawned = std::thread::Builder::new().name("close-requested".into()).spawn(move || {
+                        teardown.run_bounded(crate::teardown::TEARDOWN_CAP);
+                        let player = Arc::clone(teardown.player());
+                        let app_main = app.clone();
+                        let _ = app.run_on_main_thread(move || {
+                            player.destroy_host_windows();
+                            app_main.exit(0);
+                        });
+                    });
+                    if spawned.is_err() {
+                        teardown_for_events.run_bounded(crate::teardown::TEARDOWN_CAP);
+                        player_for_events.destroy_host_windows();
+                        app_for_events.exit(0);
+                    }
                 }
+                // Already on the UI thread; a no-op if the close button started the teardown.
                 WindowEvent::Destroyed => {
-                    player_for_events.shutdown();
-                    let _ = db_for_events.checkpoint_wal();
+                    teardown_for_events.run_bounded(crate::teardown::TEARDOWN_CAP);
+                    player_for_events.destroy_host_windows();
                 }
                 _ => {}
             });
@@ -304,6 +341,8 @@ pub fn run() {
             commands::get_telemetry,
             commands::get_player_logs,
             commands::debug_force_vo_fallback,
+            commands::debug_panic,
+            commands::debug_dvr_shutdown,
             commands::sync_video_bounds,
             commands::set_multiview_tile,
             commands::update_multiview_rects,
@@ -378,9 +417,9 @@ pub fn run() {
         .expect("error while building EchoStreamTV")
         .run(|app_handle, event| {
             if let tauri::RunEvent::Exit = event {
-                if let Some(state) = app_handle.try_state::<AppState>() {
-                    state.player.shutdown();
-                    let _ = state.db.checkpoint_wal();
+                if let Some(teardown) = app_handle.try_state::<Arc<crate::teardown::Teardown>>() {
+                    teardown.run_bounded(crate::teardown::TEARDOWN_CAP);
+                    teardown.player().destroy_host_windows();
                 }
             }
         });

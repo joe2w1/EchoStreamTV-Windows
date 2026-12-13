@@ -29,14 +29,13 @@ pub fn clean_name(raw: &str, country_tags: bool, prefixes: &[String]) -> String 
             }
         }
 
-        let cur_lower = cur.to_lowercase();
         for p in prefixes {
             let p_trim = p.trim();
             if p_trim.is_empty() {
                 continue;
             }
-            if cur_lower.starts_with(&p_trim.to_lowercase()) {
-                let candidate = cur[p_trim.len()..].trim_start().to_string();
+            if let Some(rest) = strip_prefix_ci(&cur, p_trim) {
+                let candidate = rest.trim_start().to_string();
                 if !candidate.is_empty() {
                     cur = candidate;
                     break;
@@ -54,6 +53,27 @@ pub fn clean_name(raw: &str, country_tags: bool, prefixes: &[String]) -> String 
     } else {
         cur
     }
+}
+
+/// `s` without a leading `prefix`, compared case-insensitively (Unicode lower case). Walks `s` by
+/// characters, so the cut is always on a character boundary even when lower-casing changes a
+/// character's byte length (the Kelvin sign `K` → `k`, `İ` → `i̇`) (P1-18).
+pub fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    let want = prefix.to_lowercase();
+    if want.is_empty() {
+        return Some(s);
+    }
+    let mut acc = String::with_capacity(want.len());
+    for (i, c) in s.char_indices() {
+        acc.extend(c.to_lowercase());
+        if acc == want {
+            return Some(&s[i + c.len_utf8()..]);
+        }
+        if !want.starts_with(acc.as_str()) {
+            return None;
+        }
+    }
+    None
 }
 
 pub fn parse_prefixes(typed: &str) -> Vec<String> {
@@ -141,6 +161,31 @@ pub fn group_preset_includes(preset: &str, name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prefixes_are_cut_on_character_boundaries() {
+        let p = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        // The Kelvin sign lower-cases to a 1-byte "k": the old byte slice split it and aborted.
+        assert_eq!(clean_name("\u{212A}anal 5", false, &p(&["k"])), "anal 5");
+        assert_eq!(clean_name("İstanbul: News", true, &p(&["istanbul:"])), "İstanbul: News", "İ is not i");
+        assert_eq!(clean_name("İstanbul: News", true, &p(&["İstanbul:"])), "News");
+        assert_eq!(clean_name("ÜBER Sport", false, &p(&["über"])), "Sport", "case-insensitive beyond ASCII");
+        assert_eq!(clean_name("🎬 Movies HD", false, &p(&["🎬"])), "Movies HD");
+        assert_eq!(clean_name("🎬", false, &p(&["🎬"])), "🎬", "never empty");
+        assert_eq!(clean_name("UK: BBC One", true, &[]), "BBC One");
+        assert_eq!(strip_prefix_ci("ab", "abc"), None);
+        assert_eq!(strip_prefix_ci("x", ""), Some("x"));
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(10_000))]
+        #[test]
+        fn clean_name_never_panics(raw in "\\PC{0,24}", prefix in "\\PC{0,6}", tags in proptest::bool::ANY) {
+            let out = clean_name(&raw, tags, &[prefix.clone(), "İ".to_string(), "\u{212A}".to_string()]);
+            proptest::prop_assert!(raw.trim().is_empty() || !out.is_empty());
+            let _ = strip_prefix_ci(&raw, &prefix);
+        }
+    }
 
     #[test]
     fn name_cleanup_spec_cases() {
