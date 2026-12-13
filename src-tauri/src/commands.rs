@@ -180,8 +180,9 @@ pub fn finish_installer_setup(app: tauri::AppHandle) {
 
 #[tauri::command]
 pub async fn list_sources(state: State<'_, AppState>) -> AppResult<Vec<SourceSummary>> {
+    // The Settings and account lists show live counts; playback and search use the stored ones.
     let db = Arc::clone(&state.db);
-    run_blocking(move || db.list_sources()).await
+    run_blocking(move || db.list_sources_with_counts()).await
 }
 
 #[tauri::command]
