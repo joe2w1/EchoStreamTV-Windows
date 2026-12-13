@@ -228,10 +228,17 @@ pub fn run() {
             {
                 let db_purge = Arc::clone(&db);
                 let player_purge = Arc::clone(&player);
-                tauri::async_runtime::spawn_blocking(move || match db_purge.purge_orphan_epg_gens() {
-                    Ok(0) => {}
-                    Ok(n) => player_purge.push_log(&format!("Removed {n} guide rows left by an unfinished import")),
-                    Err(e) => player_purge.push_log(&format!("Could not remove an unfinished guide import: {e}")),
+                tauri::async_runtime::spawn_blocking(move || {
+                    match db_purge.purge_orphan_epg_gens() {
+                        Ok(0) => {}
+                        Ok(n) => player_purge.push_log(&format!("Removed {n} guide rows left by an unfinished import")),
+                        Err(e) => player_purge.push_log(&format!("Could not remove an unfinished guide import: {e}")),
+                    }
+                    match db_purge.purge_orphan_vod_gens() {
+                        Ok(0) => {}
+                        Ok(n) => player_purge.push_log(&format!("Removed {n} VOD titles left by an unfinished import or cleanup")),
+                        Err(e) => player_purge.push_log(&format!("Could not remove an unfinished VOD import: {e}")),
+                    }
                 });
             }
 

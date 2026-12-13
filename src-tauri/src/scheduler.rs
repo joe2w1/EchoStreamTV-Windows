@@ -182,6 +182,7 @@ async fn vod_pass(app: &AppHandle, sem: &Arc<Semaphore>, book: &Arc<Mutex<Book>>
                     &state.jobs,
                     &state.http,
                     Arc::clone(&state.db),
+                    &state.player,
                     &src.id,
                     &src.name,
                     &xc,

@@ -960,6 +960,7 @@ pub(crate) async fn sync_vod_single(
     jobs: &Arc<crate::jobs::JobManager>,
     http: &Client,
     db: Arc<Database>,
+    player: &Arc<PlayerManager>,
     source_id: &str,
     source_name: &str,
     creds: &XtreamCredentials,
@@ -972,18 +973,48 @@ pub(crate) async fn sync_vod_single(
     match jobs.start_single("vod", variant, source_id, source_name, phase) {
         crate::jobs::Flight::Follow(f) => Ok(VodSyncRun::Joined(f.outcome().await)),
         crate::jobs::Flight::Lead(guard) => {
-            let res = crate::jobs::scope(
+            let (res, stale_gen) = crate::jobs::scope(
                 guard.job().clone(),
-                xtream::sync_xtream_vod_cache(http, db, source_id, creds, user_agent, referrer, is_series, now_ms),
+                xtream::sync_xtream_vod_cache(http, Arc::clone(&db), source_id, creds, user_agent, referrer, is_series, now_ms),
             )
             .await;
             let res = guard.finish(res);
             if res.is_ok() {
                 jobs.catalog_updated(source_id, &[variant]);
             }
+            if let Some(gen) = stale_gen {
+                spawn_vod_cleanup(db, Arc::clone(player), source_id, source_name, is_series, gen);
+            }
             res.map(|(cats, titles)| VodSyncRun::Synced(cats, titles))
         }
     }
+}
+
+/// Deletes a VOD generation nobody reads any more (the list a sync replaced, or a failed or
+/// cancelled import) after the sync has ended, so nobody waiting for the sync waits for it
+/// too (P2-09). A teardown stops it; the next start finishes it.
+fn spawn_vod_cleanup(
+    db: Arc<Database>,
+    player: Arc<PlayerManager>,
+    source_id: &str,
+    source_name: &str,
+    is_series: bool,
+    gen: i64,
+) {
+    let (source_id, source_name) = (source_id.to_string(), source_name.to_string());
+    let label = if is_series { "Series" } else { "Movies" };
+    tauri::async_runtime::spawn_blocking(move || {
+        let t0 = std::time::Instant::now();
+        match db.delete_xtream_vod_gen(&source_id, is_series, gen) {
+            Ok(n) => player.push_log(&format!(
+                "VOD {label} cleanup for '{source_name}': removed {n} titles in {} ms",
+                t0.elapsed().as_millis()
+            )),
+            Err(e) => player.push_log(&format!(
+                "VOD {label} cleanup for '{source_name}' stopped: {e} (the next start finishes it)"
+            )),
+        }
+    });
 }
 
 /// For the VOD commands: syncs a stale list through [`sync_vod_single`], waiting for a sync
@@ -1001,8 +1032,20 @@ async fn sync_stale_vod_for_command(
     let (name, ua, rf) = src
         .map(|s| (s.name, s.user_agent, s.referrer))
         .unwrap_or_else(|| (source_id.to_string(), String::new(), String::new()));
-    match sync_vod_single(&state.jobs, &state.http, Arc::clone(&state.db), source_id, &name, creds, &ua, &rf, is_series, now_ms)
-        .await?
+    match sync_vod_single(
+        &state.jobs,
+        &state.http,
+        Arc::clone(&state.db),
+        &state.player,
+        source_id,
+        &name,
+        creds,
+        &ua,
+        &rf,
+        is_series,
+        now_ms,
+    )
+    .await?
     {
         VodSyncRun::Synced(..) => Ok(()),
         VodSyncRun::Joined(outcome) => outcome.into_result(),
@@ -1043,6 +1086,7 @@ fn spawn_background_xtream_post_sync(
                 &jobs,
                 &http,
                 Arc::clone(&db),
+                &player,
                 &source_id,
                 &source_name,
                 &creds,
