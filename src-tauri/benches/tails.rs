@@ -27,11 +27,13 @@ fn report(out: &mut serde_json::Map<String, serde_json::Value>, name: &str, mut 
     }
 }
 
-/// Runs `bg` in a loop on its own thread while `fg` is timed `n` times (or for `max_time`).
+/// Runs `bg` in a loop on its own thread while `fg` is timed `n` times (or for `max_time`),
+/// pausing `pace` between calls so a fast operation spans the whole load, not just its start.
 fn under_load(
     bg: impl Fn() + Send + 'static,
     n: usize,
     max_time: Duration,
+    pace: Duration,
     mut fg: impl FnMut(usize),
 ) -> (Vec<f64>, u32) {
     let stop = Arc::new(AtomicBool::new(false));
@@ -56,6 +58,9 @@ fn under_load(
         if Instant::now() > t_end {
             break;
         }
+        if !pace.is_zero() {
+            std::thread::sleep(pace);
+        }
     }
     stop.store(true, Ordering::Relaxed);
     (ms, loader.join().expect("loader"))
@@ -71,29 +76,29 @@ fn main() {
     // p95 <= 5 ms, p99 <= 10 ms).
     let cat = Arc::new(common::catalog(gen::M));
     let ids = [b.channel_ids[b.channel_ids.len() / 2].clone(), b.channel_ids[b.channel_ids.len() / 3].clone()];
+    let book = echostream_tv_lib::bookkeeping::ZapBookkeeper::start(Arc::clone(&db));
     let (ms, runs) = {
         let (db_bg, cat) = (Arc::clone(&db), Arc::clone(&cat));
-        let db = Arc::clone(&db);
+        let (db, book) = (Arc::clone(&db), Arc::clone(&book));
         under_load(
             move || {
                 db_bg.replace_m3u_catalog_and_vod(SID, &cat.groups, &cat.channels, &cat.vod, gen::T0_MS, true).expect("replace");
             },
             3000,
             Duration::from_secs(20),
+            Duration::from_millis(3), // about 10 s of zaps across several replaces
             move |i| {
+                // The same reads as play_channel before play_primary; bookkeeping is in memory.
                 let ch = db.get_channel_by_id(&ids[i % 2]).expect("channel").expect("exists");
                 let _src = db.get_source_by_id(SID).expect("source");
-                if let Some(prev) = db.get_setting::<String>("last_channel_id").expect("setting") {
-                    if prev != ch.id {
-                        db.set_setting("prev_channel_id", &prev).expect("prev");
-                    }
-                }
-                db.set_setting("last_channel_id", &ch.id).expect("last");
-                db.record_recent_channel(&ch.id, gen::T0_MS).expect("recent");
+                let _hdr = db.get_channel_headers(&ch.id).expect("headers");
+                let _url = db.get_channel_raw_m3u_url(&ch.id).expect("url");
+                book.note_zap(&ch.id, gen::T0_MS + i as i64);
             },
         )
     };
-    report(&mut out, "zap_db_during_replace_M", ms, format!("{runs} catalogue replaces alongside"));
+    report(&mut out, "zap_db_during_replace_M", ms, format!("{runs} catalogue replaces alongside; {} bookkeeping writes", book.writes()));
+    book.flush();
 
     // 50 threads toggling the watchlist while an S guide import loops (P2-11 target: p99 <= 30 ms).
     let xml = common::xmltv_file(&b.dir.path().to_path_buf(), gen::S);
@@ -153,6 +158,7 @@ fn main() {
             },
             2000,
             Duration::from_secs(15),
+            Duration::ZERO,
             move |_| {
                 db.query_epg_window_shifted(&tvg, now, now + 4 * 3_600_000, 0).expect("window");
             },

@@ -2147,6 +2147,38 @@ impl Database {
         Ok(())
     }
 
+    /// Writes coalesced zap bookkeeping in one transaction (P2-02, see `bookkeeping`).
+    pub fn apply_zap_bookkeeping(
+        &self,
+        last: Option<&str>,
+        prev: Option<&str>,
+        recents: &[(String, i64)],
+    ) -> AppResult<()> {
+        let mut conn = self.writer.lock();
+        let tx = conn.transaction()?;
+        {
+            let mut set = tx.prepare_cached(
+                "INSERT INTO app_settings (key, value_json) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json",
+            )?;
+            if let Some(p) = prev {
+                set.execute(params!["prev_channel_id", serde_json::to_string(p)?])?;
+            }
+            if let Some(l) = last {
+                set.execute(params!["last_channel_id", serde_json::to_string(l)?])?;
+            }
+            let mut rec = tx.prepare_cached(
+                "INSERT INTO recents (channel_id, played_at_ms) VALUES (?1, ?2)
+                 ON CONFLICT(channel_id) DO UPDATE SET played_at_ms = excluded.played_at_ms",
+            )?;
+            for (c, t) in recents {
+                rec.execute(params![c, t])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn list_recent_channel_ids(&self, limit: usize) -> AppResult<Vec<String>> {
         let conn = self.read_conn();
         let mut stmt = conn.prepare_cached(
