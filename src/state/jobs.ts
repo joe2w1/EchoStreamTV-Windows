@@ -57,6 +57,7 @@ const KIND_LABEL: Record<JobEvent["kind"], string> = {
   catalog: "Refresh",
   epg: "TV guide",
   vod: "VOD library",
+  index: "Search index",
 };
 
 function describe(ev: JobEvent): string {

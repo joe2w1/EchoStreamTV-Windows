@@ -47,6 +47,8 @@ pub struct Database {
     gen_floor: AtomicI64,
     /// Background WAL checkpoints on their own connection (file databases only).
     checkpointer: Mutex<Option<Checkpointer>>,
+    /// A migration left search rows to refill (P2-21); cleared by `run_pending_index`.
+    index_pending: AtomicBool,
 }
 
 /// Copies the WAL back into the database file on its own connection, every
@@ -184,6 +186,7 @@ impl Database {
             .chain(catalog_orphans.iter().map(|o| o.2))
             .max()
             .unwrap_or(0);
+        let index_pending = has_pending_index(&writer)?;
         // Checkpoints run on the checkpointer's connection, not inside commits (P2-08).
         writer.execute_batch("PRAGMA wal_autocheckpoint = 0;")?;
         let checkpointer = Checkpointer::start(path)?;
@@ -220,6 +223,7 @@ impl Database {
             orphan_catalog_gens: Mutex::new(catalog_orphans),
             gen_floor: AtomicI64::new(gen_floor),
             checkpointer: Mutex::new(Some(checkpointer)),
+            index_pending: AtomicBool::new(index_pending),
         })
     }
 
@@ -230,6 +234,7 @@ impl Database {
              PRAGMA foreign_keys = ON;",
         )?;
         migrate_conn(&mut writer)?;
+        let index_pending = has_pending_index(&writer)?;
         Ok(Self {
             writer: Mutex::new(writer),
             readers: Vec::new(),
@@ -241,7 +246,66 @@ impl Database {
             orphan_catalog_gens: Mutex::new(Vec::new()),
             gen_floor: AtomicI64::new(0),
             checkpointer: Mutex::new(None),
+            index_pending: AtomicBool::new(index_pending),
         })
+    }
+
+    /// Whether search rows a migration left are still being refilled (P2-21): search results
+    /// may be incomplete until `run_pending_index` finishes.
+    pub fn index_pending(&self) -> bool {
+        self.index_pending.load(Ordering::SeqCst)
+    }
+
+    /// Refills the search rows migrations left pending (P2-21), `INDEX_CHUNK` rowids per bulk
+    /// transaction with a P2-12 checkpoint before each, recording progress in the same
+    /// transaction so a run stopped by Cancel or the app closing continues at the next start.
+    /// Rows that already have search rows (an import since the migration wrote them) are
+    /// skipped. Returns the rows indexed.
+    pub fn run_pending_index(&self) -> AppResult<u64> {
+        let pending: Vec<(String, i64, i64)> = self
+            .read_conn()
+            .prepare("SELECT name, next_rowid, end_rowid FROM pending_index ORDER BY name")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<Result<_, _>>()?;
+        let mut indexed = 0u64;
+        for (name, next, end) in pending {
+            match name.as_str() {
+                "epg_fts" => indexed += self.refill_epg_fts(next, end)?,
+                _ => {
+                    self.write_bulk()?.execute("DELETE FROM pending_index WHERE name = ?1", params![name])?;
+                }
+            }
+        }
+        self.index_pending.store(false, Ordering::SeqCst);
+        Ok(indexed)
+    }
+
+    fn refill_epg_fts(&self, mut next: i64, end: i64) -> AppResult<u64> {
+        let mut indexed = 0u64;
+        loop {
+            crate::jobs::checkpoint("Indexing", next.max(0) as u64, end.max(0) as u64)?;
+            let hi = (next + INDEX_CHUNK).min(end);
+            let mut conn = self.write_bulk()?;
+            let tx = conn.transaction()?;
+            indexed += tx.execute(
+                "INSERT INTO epg_fts (rowid, program_id, source_id, channel_tvg_id, title, description)
+                 SELECT p.rowid, p.id, p.source_id, p.channel_tvg_id, p.title, p.description
+                 FROM epg_programs p
+                 WHERE p.rowid > ?1 AND p.rowid <= ?2
+                   AND NOT EXISTS (SELECT 1 FROM epg_fts f WHERE f.rowid = p.rowid)",
+                params![next, hi],
+            )? as u64;
+            if hi >= end {
+                tx.execute("DELETE FROM pending_index WHERE name = 'epg_fts'", [])?;
+            } else {
+                tx.execute("UPDATE pending_index SET next_rowid = ?1 WHERE name = 'epg_fts'", params![hi])?;
+            }
+            tx.commit()?;
+            if hi >= end {
+                return Ok(indexed);
+            }
+            next = hi;
+        }
     }
 
     /// The writer for short user-facing writes (watchlist, resume, settings, reminders,
@@ -3311,6 +3375,7 @@ impl Database {
                 movies: Vec::new(),
                 series: Vec::new(),
                 programs: Vec::new(),
+                indexing: self.index_pending(),
             });
         }
 
@@ -4059,6 +4124,7 @@ impl Database {
             movies,
             series,
             programs: epg_hits,
+            indexing: self.index_pending(),
         })
     }
 
@@ -4548,35 +4614,6 @@ fn migrate_conn(conn: &mut Connection) -> AppResult<()> {
             value_json TEXT NOT NULL
         );
 
-        CREATE VIRTUAL TABLE IF NOT EXISTS channels_fts USING fts5(
-            channel_id UNINDEXED,
-            source_id UNINDEXED,
-            display_name,
-            provider_name,
-            group_title,
-            tokenize = 'unicode61 remove_diacritics 2'
-        );
-
-        CREATE VIRTUAL TABLE IF NOT EXISTS vod_fts USING fts5(
-            item_id UNINDEXED,
-            source_id UNINDEXED,
-            kind UNINDEXED,
-            category_id UNINDEXED,
-            origin UNINDEXED,
-            title,
-            category_name,
-            tokenize = 'unicode61 remove_diacritics 2'
-        );
-
-        CREATE VIRTUAL TABLE IF NOT EXISTS epg_fts USING fts5(
-            program_id UNINDEXED,
-            source_id UNINDEXED,
-            channel_tvg_id UNINDEXED,
-            title,
-            description,
-            tokenize = 'unicode61 remove_diacritics 2'
-        );
-
         CREATE TABLE IF NOT EXISTS vod_details_cache (
             cache_key TEXT PRIMARY KEY,
             source_id TEXT NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
@@ -4611,10 +4648,15 @@ fn migrate_conn(conn: &mut Connection) -> AppResult<()> {
 
     // The catalogue tables as migrations 1-9 knew them; migration 10 turns them into views over
     // generation row tables, after which these are no-ops.
+    conn.execute_batch(CHANNELS_FTS_DDL)?;
+    conn.execute_batch(VOD_FTS_DDL)?;
+    conn.execute_batch(EPG_FTS_DDL)?;
+    conn.execute_batch(PENDING_INDEX_DDL)?;
     conn.execute_batch(LEGACY_CATALOG_TABLES_DDL)?;
 
     let user_version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     if user_version < 1 {
+        let _perf = tracing::info_span!("perf.migration", version = 1u64).entered();
         conn.execute_batch(
             "DROP INDEX IF EXISTS idx_epg_lookup;
              DROP INDEX IF EXISTS idx_vod_items_source;
@@ -4626,6 +4668,7 @@ fn migrate_conn(conn: &mut Connection) -> AppResult<()> {
         conn.execute_batch("PRAGMA user_version = 1;")?;
     }
     if user_version < 2 {
+        let _perf = tracing::info_span!("perf.migration", version = 2u64).entered();
         let mut has_added = false;
         {
             let mut stmt = conn.prepare("PRAGMA table_info(xtream_vod_titles)")?;
@@ -4651,6 +4694,7 @@ fn migrate_conn(conn: &mut Connection) -> AppResult<()> {
         conn.execute_batch("PRAGMA user_version = 2;")?;
     }
     if user_version < 3 {
+        let _perf = tracing::info_span!("perf.migration", version = 3u64).entered();
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS recordings (
                 id TEXT PRIMARY KEY,
@@ -4679,6 +4723,7 @@ fn migrate_conn(conn: &mut Connection) -> AppResult<()> {
         )?;
     }
     if user_version < 4 {
+        let _perf = tracing::info_span!("perf.migration", version = 4u64).entered();
         let mut existing_cols = HashSet::new();
         {
             let mut stmt = conn.prepare("PRAGMA table_info(vod_items)")?;
@@ -4703,6 +4748,7 @@ fn migrate_conn(conn: &mut Connection) -> AppResult<()> {
         )?;
     }
     if user_version < 5 {
+        let _perf = tracing::info_span!("perf.migration", version = 5u64).entered();
         let has_col: bool = conn
             .prepare("PRAGMA table_info(recordings)")?
             .query_map([], |r| r.get::<_, String>(1))?
@@ -4714,6 +4760,7 @@ fn migrate_conn(conn: &mut Connection) -> AppResult<()> {
         conn.execute_batch("PRAGMA user_version = 5;")?;
     }
     if user_version < 6 {
+        let _perf = tracing::info_span!("perf.migration", version = 6u64).entered();
         let has_col: bool = conn
             .prepare("PRAGMA table_info(sources)")?
             .query_map([], |r| r.get::<_, String>(1))?
@@ -4725,6 +4772,7 @@ fn migrate_conn(conn: &mut Connection) -> AppResult<()> {
         conn.execute_batch("PRAGMA user_version = 6;")?;
     }
     if user_version < 7 {
+        let _perf = tracing::info_span!("perf.migration", version = 7u64).entered();
         // P2-03: stored per-source counts, so source lookups stop scanning the catalogue.
         let cols: Vec<String> = conn
             .prepare("PRAGMA table_info(sources)")?
@@ -4759,6 +4807,7 @@ fn migrate_conn(conn: &mut Connection) -> AppResult<()> {
         tx.commit()?;
     }
     if user_version < 8 {
+        let _perf = tracing::info_span!("perf.migration", version = 8u64).entered();
         // P2-08: guide generations. `epg_programs` gets `gen` and an (id, gen) key so an
         // import can write beside the guide it replaces; each search row takes its
         // programme's rowid.
@@ -4803,17 +4852,23 @@ fn migrate_conn(conn: &mut Connection) -> AppResult<()> {
                     ON epg_programs(LOWER(channel_tvg_id), stop_utc_ms, start_utc_ms);",
             )?;
         }
+        // The search rows are refilled after launch by `run_pending_index` (P2-21): on a 1M-row
+        // guide the refill took as long as the rebuild above, with the window frozen.
         tx.execute_batch(
             "DROP INDEX IF EXISTS idx_epg_source;
              CREATE INDEX IF NOT EXISTS idx_epg_source_gen ON epg_programs(source_id, gen);
-             DELETE FROM epg_fts;
-             INSERT INTO epg_fts (rowid, program_id, source_id, channel_tvg_id, title, description)
-             SELECT rowid, id, source_id, channel_tvg_id, title, description FROM epg_programs;
+             DROP TABLE IF EXISTS epg_fts;",
+        )?;
+        tx.execute_batch(EPG_FTS_DDL)?;
+        tx.execute_batch(
+            "INSERT OR REPLACE INTO pending_index (name, next_rowid, end_rowid)
+             SELECT 'epg_fts', 0, MAX(rowid) FROM epg_programs HAVING MAX(rowid) IS NOT NULL;
              PRAGMA user_version = 8;",
         )?;
         tx.commit()?;
     }
     if user_version < 9 {
+        let _perf = tracing::info_span!("perf.migration", version = 9u64).entered();
         // P2-09: Xtream VOD generations, as P2-08 for the guide. `xtream_vod_titles` gets `gen`
         // in its key, `sources` the active movie and series generations, and the titles' search
         // rows move from `vod_fts` (shared with M3U items) to `xtream_vod_fts`, keyed by the
@@ -4881,6 +4936,7 @@ fn migrate_conn(conn: &mut Connection) -> AppResult<()> {
         tx.commit()?;
     }
     if user_version < 10 {
+        let _perf = tracing::info_span!("perf.migration", version = 10u64).entered();
         // P2-22: channels, groups and M3U VOD items by generation, as P2-08/P2-09. The rows move to
         // `channel_rows`, `group_rows` and `vod_item_rows` with `gen` in their key; views with the
         // old names show each source's active generation (with the row's rowid), so reads keep
@@ -4936,10 +4992,12 @@ fn migrate_conn(conn: &mut Connection) -> AppResult<()> {
             )?;
         }
         tx.execute_batch(CATALOG_VIEWS_DDL)?;
+        tx.execute_batch("DROP TABLE IF EXISTS channels_fts; DROP TABLE IF EXISTS vod_fts;")?;
+        tx.execute_batch(CHANNELS_FTS_DDL)?;
+        tx.execute_batch(VOD_FTS_DDL)?;
         rebuild_channels_fts_tx(&tx)?;
         tx.execute_batch(
-            "DELETE FROM vod_fts;
-             INSERT INTO vod_fts (rowid, item_id, source_id, kind, category_id, origin, title, category_name)
+            "INSERT INTO vod_fts (rowid, item_id, source_id, kind, category_id, origin, title, category_name)
              SELECT rowid, id, source_id, 'movie', category_id, 'm3u', title, category_name
              FROM vod_item_rows WHERE kind = 'movie';
              INSERT INTO vod_fts (rowid, item_id, source_id, kind, category_id, origin, title, category_name)
@@ -4954,6 +5012,10 @@ fn migrate_conn(conn: &mut Connection) -> AppResult<()> {
     // leaves the plain text in place until the next start instead of failing the open.
     let _ = encrypt_plaintext_recording_urls(conn);
     Ok(())
+}
+
+fn has_pending_index(conn: &Connection) -> AppResult<bool> {
+    Ok(conn.query_row("SELECT EXISTS (SELECT 1 FROM pending_index)", [], |r| r.get(0))?)
 }
 
 /// Catalogue generations other than each source's shown ones (P2-22), as P2-09's.
@@ -5557,6 +5619,45 @@ fn rebuild_channels_fts_tx(tx: &rusqlite::Transaction<'_>) -> AppResult<()> {
 }
 
 /// `groups`, `channels` and `vod_items` as plain tables, before migration 10 (P2-22).
+// Search tables (FTS5; each keeps its own copy of the text, so deleting a rowid it does not hold
+// is a no-op). A migration that changes how their rows map to the catalogue drops and recreates
+// one instead of `DELETE FROM`, which on a 1M-row guide cost as much as refilling it (P2-21).
+const CHANNELS_FTS_DDL: &str = "CREATE VIRTUAL TABLE IF NOT EXISTS channels_fts USING fts5(
+    channel_id UNINDEXED,
+    source_id UNINDEXED,
+    display_name,
+    provider_name,
+    group_title,
+    tokenize = 'unicode61 remove_diacritics 2'
+);";
+const VOD_FTS_DDL: &str = "CREATE VIRTUAL TABLE IF NOT EXISTS vod_fts USING fts5(
+    item_id UNINDEXED,
+    source_id UNINDEXED,
+    kind UNINDEXED,
+    category_id UNINDEXED,
+    origin UNINDEXED,
+    title,
+    category_name,
+    tokenize = 'unicode61 remove_diacritics 2'
+);";
+const EPG_FTS_DDL: &str = "CREATE VIRTUAL TABLE IF NOT EXISTS epg_fts USING fts5(
+    program_id UNINDEXED,
+    source_id UNINDEXED,
+    channel_tvg_id UNINDEXED,
+    title,
+    description,
+    tokenize = 'unicode61 remove_diacritics 2'
+);";
+/// Search tables a migration left to refill after launch (P2-21): rows with rowid in
+/// (`next_rowid`, `end_rowid`] still need their search rows. `run_pending_index` fills them.
+const PENDING_INDEX_DDL: &str = "CREATE TABLE IF NOT EXISTS pending_index (
+    name TEXT PRIMARY KEY,
+    next_rowid INTEGER NOT NULL DEFAULT 0,
+    end_rowid INTEGER NOT NULL DEFAULT 0
+);";
+/// Rowids per transaction when `run_pending_index` refills a search table (P2-21).
+const INDEX_CHUNK: i64 = 1000;
+
 const LEGACY_CATALOG_TABLES_DDL: &str = "
     CREATE TABLE IF NOT EXISTS groups (
         id TEXT PRIMARY KEY,
@@ -6136,6 +6237,74 @@ mod tests {
     }
 
     #[test]
+    fn a_pending_guide_index_is_refilled_in_chunks_resumes_and_skips_indexed_rows() {
+        // P2-21: migration 8 leaves the guide's search rows to a job after launch.
+        assert!(!Database::open_in_memory().unwrap().index_pending(), "a new database has nothing to refill");
+        let dir = std::env::temp_dir().join(format!("echostream_epg_ix_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("ix.db");
+        {
+            let db = Database::open(&path).unwrap();
+            db.upsert_source(&make_test_source("s1")).unwrap();
+            let conn = db.writer.lock();
+            conn.execute_batch(
+                "DROP TABLE epg_programs;
+                 CREATE TABLE epg_programs (
+                    id TEXT PRIMARY KEY,
+                    source_id TEXT NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+                    channel_tvg_id TEXT NOT NULL, title TEXT NOT NULL, description TEXT NOT NULL DEFAULT '',
+                    start_utc_ms INTEGER NOT NULL, stop_utc_ms INTEGER NOT NULL, category TEXT NOT NULL DEFAULT '',
+                    episode TEXT NOT NULL DEFAULT '', poster_url TEXT NOT NULL DEFAULT '');
+                 WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 2500)
+                 INSERT INTO epg_programs (id, source_id, channel_tvg_id, title, start_utc_ms, stop_utc_ms)
+                 SELECT 'p' || i, 's1', 'ch', 'show' || i, 1000, 2000 FROM n;
+                 DELETE FROM epg_fts;
+                 PRAGMA user_version = 7;",
+            )
+            .unwrap();
+        }
+        let db = Database::open(&path).unwrap();
+        assert!(db.index_pending());
+        assert_eq!(count(&db, "SELECT COUNT(*) FROM epg_fts"), 0);
+        assert_eq!(count(&db, "SELECT end_rowid FROM pending_index WHERE name = 'epg_fts'"), 2500);
+
+        // Cancel stops it at the first checkpoint; the marker stays for the next start
+        let mgr = crate::jobs::JobManager::new();
+        let g = mgr.start("index", "", "TV guide", "Indexing");
+        assert!(mgr.cancel(g.job().id()));
+        {
+            let _e = crate::jobs::enter(g.job().clone());
+            assert!(matches!(db.run_pending_index(), Err(crate::error::AppError::Cancelled)));
+        }
+        let _ = g.finish::<()>(Ok(()));
+        assert!(db.index_pending());
+        assert_eq!(count(&db, "SELECT next_rowid FROM pending_index"), 0);
+
+        // as if a run stopped after its first chunk, and two rows already have search rows (an
+        // import that reused their rowids): the next run does the rest without a conflict
+        db.writer
+            .lock()
+            .execute_batch(
+                "INSERT INTO epg_fts (rowid, program_id, source_id, channel_tvg_id, title, description)
+                 SELECT rowid, id, source_id, channel_tvg_id, title, description FROM epg_programs
+                 WHERE rowid <= 1000 OR rowid IN (1500, 2500);
+                 UPDATE pending_index SET next_rowid = 1000;",
+            )
+            .unwrap();
+        assert_eq!(db.run_pending_index().unwrap(), 1498);
+        assert!(!db.index_pending());
+        assert_eq!(count(&db, "SELECT COUNT(*) FROM pending_index"), 0);
+        assert_eq!(
+            count(&db, "SELECT COUNT(*) FROM epg_fts f JOIN epg_programs p ON p.rowid = f.rowid AND p.id = f.program_id"),
+            2500
+        );
+        assert_eq!(fts_titles(&db, "show2500"), ["show2500"]);
+        drop(db);
+        assert!(!Database::open(&path).unwrap().index_pending());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn migration_8_keeps_an_old_guide_and_links_its_search_rows() {
         let dir = std::env::temp_dir().join(format!("echostream_epg_mig8_{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -6165,6 +6334,11 @@ mod tests {
         }
         let db = Database::open(&path).unwrap();
         assert_eq!(window_titles(&db), ["xray", "yankee"]);
+        // the search rows are refilled after launch, not by the migration (P2-21)
+        assert!(db.index_pending());
+        assert!(fts_titles(&db, "yankee").is_empty());
+        assert_eq!(db.run_pending_index().unwrap(), 2);
+        assert!(!db.index_pending());
         assert_eq!(fts_titles(&db, "yankee"), ["yankee"]);
         assert_eq!(
             count(&db, "SELECT COUNT(*) FROM epg_fts f JOIN epg_programs p ON p.rowid = f.rowid AND p.id = f.program_id"),

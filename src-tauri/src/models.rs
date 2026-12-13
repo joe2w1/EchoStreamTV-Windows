@@ -496,6 +496,9 @@ pub struct UnifiedSearchResults {
     pub movies: Vec<VodSearchHit>,
     pub series: Vec<VodSearchHit>,
     pub programs: Vec<EpgSearchHit>,
+    /// The guide's search rows are still being refilled after an update (P2-21).
+    #[serde(default)]
+    pub indexing: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

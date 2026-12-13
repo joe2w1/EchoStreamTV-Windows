@@ -70,6 +70,7 @@ fn spawn_deadlock_detector() {
 pub fn run() {
     crash::install_panic_hook();
     perf::init();
+    perf::launch_started();
 
     #[cfg(feature = "deadlock_detection")]
     spawn_deadlock_detector();
@@ -83,7 +84,10 @@ pub fn run() {
         .setup(move |app| {
             let _perf_launch = tracing::info_span!("perf.launch", phase = "setup").entered();
             let db_path = app_data_dir()?.join("echostream.db");
-            let db = Arc::new(Database::open(&db_path)?);
+            let db = {
+                let _perf = tracing::info_span!("perf.db_open").entered();
+                Arc::new(Database::open(&db_path)?)
+            };
             crate::crash::set_crash_db(&db);
             let http = Client::builder()
                 .connect_timeout(Duration::from_secs(15))
@@ -116,7 +120,10 @@ pub fn run() {
                 Arc::clone(&live_share),
             );
             // Rows a crash or a killed process left in `recording` (P1-19), before the first tick.
-            let (reconciled, continued) = dvr.reconcile_interrupted();
+            let (reconciled, continued) = {
+                let _perf = tracing::info_span!("perf.dvr_reconcile").entered();
+                dvr.reconcile_interrupted()
+            };
             if reconciled > 0 {
                 eprintln!("DVR: {reconciled} interrupted recording(s) settled, {continued} continued");
             }
@@ -223,6 +230,32 @@ pub fn run() {
             if !installer_setup_mode {
                 crate::scheduler::spawn(app.handle().clone());
             }
+            // Search rows a migration left to refill (P2-21), after the first screen so the
+            // channel list does not wait for them: a Search index job with progress and Cancel.
+            if !installer_setup_mode && db.index_pending() {
+                let db_ix = Arc::clone(&db);
+                let jobs_ix = Arc::clone(&jobs);
+                let player_ix = Arc::clone(&player);
+                let _ = std::thread::Builder::new().name("search-index".into()).spawn(move || {
+                    crate::perf::wait_launch_ready(Duration::from_secs(15));
+                    let t0 = std::time::Instant::now();
+                    let guard = jobs_ix.start("index", "", "TV guide", "Indexing");
+                    let res = {
+                        let _job = crate::jobs::enter(guard.job().clone());
+                        let _perf = tracing::info_span!("perf.index_backfill").entered();
+                        db_ix.run_pending_index()
+                    };
+                    match guard.finish(res) {
+                        Ok(n) => player_ix.push_log(&format!(
+                            "Search index rebuilt after the update: {n} TV guide rows in {:.1} s",
+                            t0.elapsed().as_secs_f64()
+                        )),
+                        Err(e) => player_ix.push_log(&format!(
+                            "Search index rebuild stopped ({e}); it continues at the next start"
+                        )),
+                    }
+                });
+            }
             // Guide generations left by a crash or a teardown mid-import (listed when the
             // database opened), deleted in chunks off the start-up path (P2-08).
             {
@@ -251,6 +284,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::is_installer_setup_mode,
+            commands::perf_launch_ready,
             commands::finish_installer_setup,
             commands::list_sources,
             commands::test_xtream_connection_cmd,

@@ -42,6 +42,7 @@ import type {
 
 export const api = {
   isInstallerSetupMode: () => invoke<boolean>("is_installer_setup_mode"),
+  perfLaunchReady: () => invoke<void>("perf_launch_ready"),
   finishInstallerSetup: () => invoke<void>("finish_installer_setup"),
 
   listSources: () => invoke<SourceSummary[]>("list_sources"),

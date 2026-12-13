@@ -183,6 +183,15 @@ fn host_from_url(raw: &str) -> String {
         .unwrap_or_else(|| "source".into())
 }
 
+/// The renderer has shown the channel list for the first time since launch (P2-21). Closes the
+/// `perf.launch` "ready" span and logs the time once; later calls do nothing.
+#[tauri::command]
+pub fn perf_launch_ready(state: State<'_, AppState>) {
+    if let Some(ms) = crate::perf::launch_ready() {
+        state.player.push_log(&format!("Launch: channel list shown {ms:.0} ms after start"));
+    }
+}
+
 #[tauri::command]
 pub fn is_installer_setup_mode(state: State<'_, AppState>) -> bool {
     state.installer_setup_mode
