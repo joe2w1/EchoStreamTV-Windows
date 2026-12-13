@@ -259,6 +259,8 @@ async function boot(): Promise<void> {
   };
 
   await store.reloadCatalogData();
+  // Launch time (P2-21): the backend closes its `perf.launch` span once the list has painted.
+  requestAnimationFrame(() => requestAnimationFrame(() => void api.perfLaunchReady().catch(() => {})));
   maybeWarnAccountExpiry();
 
   // An unreadable database key is reported, never replaced silently (P1-22).

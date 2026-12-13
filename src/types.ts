@@ -307,7 +307,7 @@ export interface CatalogUpdated {
 /** Progress of a long-running job (P2-12): a catalogue refresh, guide sync or VOD sync. */
 export interface JobEvent {
   jobId: number;
-  kind: "catalog" | "epg" | "vod";
+  kind: "catalog" | "epg" | "vod" | "index";
   sourceId: string;
   sourceName: string;
   phase: string;
@@ -446,6 +446,8 @@ export interface UnifiedSearchResults {
   movies: VodSearchHit[];
   series: VodSearchHit[];
   programs: EpgSearchHit[];
+  /** The guide's search rows are still being rebuilt after an update (P2-21). */
+  indexing?: boolean;
 }
 
 export type LiveSortMode = "custom" | "az" | "za" | "num";
