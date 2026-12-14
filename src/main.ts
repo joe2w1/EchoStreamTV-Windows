@@ -263,7 +263,7 @@ async function boot(): Promise<void> {
     openAccountExpiryModal(expiring, () => store.set({ drawerOpen: true, settingsTab: "account" }));
   };
 
-  await store.reloadCatalogData();
+  await store.reloadCatalogData({ firstWindow: true });
   // Launch time (P2-21): the backend closes its `perf.launch` span once the list has painted.
   requestAnimationFrame(() => requestAnimationFrame(() => void api.perfLaunchReady().catch(() => {})));
   maybeWarnAccountExpiry();

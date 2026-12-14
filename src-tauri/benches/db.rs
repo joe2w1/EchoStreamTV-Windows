@@ -70,6 +70,19 @@ fn vod_and_zap(c: &mut Criterion) {
     g.finish();
     vod_xtream_100k(c);
 
+    // The channel list the app loads at launch and after a catalogue change (P3-05): the
+    // database part, the same plus the JSON the IPC layer sends, and one category's own list.
+    let mut g = c.benchmark_group("channel_list_M");
+    g.sample_size(10).warm_up_time(Duration::from_secs(1)).measurement_time(Duration::from_secs(5));
+    g.bench_function("list_channels", |bn| bn.iter(|| b.db.list_channels(false).expect("list")));
+    g.bench_function("list_channels_json", |bn| {
+        bn.iter(|| serde_json::to_vec(&b.db.list_channels(false).expect("list")).expect("json").len())
+    });
+    let group = b.db.list_channels(false).expect("list")[777].group_id.clone();
+    g.bench_function("list_group_channels", |bn| bn.iter(|| b.db.list_group_channels(&group).expect("group")));
+    g.bench_function("list_channels_head_200", |bn| bn.iter(|| b.db.list_channels_head(200).expect("head")));
+    g.finish();
+
     // play_channel's database work before the player is called (P2-02/P2-03 target): the
     // channel, its source row, its headers and stream URL, then the in-memory bookkeeping.
     let ids = [b.channel_ids[b.channel_ids.len() / 2].clone(), b.channel_ids[b.channel_ids.len() / 3].clone()];

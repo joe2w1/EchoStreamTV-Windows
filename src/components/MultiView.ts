@@ -426,6 +426,7 @@ export function createMultiView(onExpandChannel: (channelId: string) => void): M
     restoring = true;
     try {
       const saved = await api.getMultiviewState();
+      await store.whenChannelsComplete(); // tiles are found by id in the full list (P3-05)
       if (!saved) return;
       const savedLayout = VALID_LAYOUTS.includes(saved.layout as MultiViewLayout)
         ? (saved.layout as MultiViewLayout)

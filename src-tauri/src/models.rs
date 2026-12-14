@@ -115,6 +115,12 @@ pub struct ChannelItem {
     pub group_order: Option<i32>,
     pub is_locked: bool,
     pub channel_ref: String,
+    /// Where the channel sits in the full channel list (P3-05): the source's rank in the list
+    /// times 2^40 plus the row id of the list position, after channels are ordered within their
+    /// category. A category's own list (`list_group_channels`) carries the same keys, so it can
+    /// be merged into the full list. 0 where no list position applies.
+    #[serde(default)]
+    pub list_order: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
