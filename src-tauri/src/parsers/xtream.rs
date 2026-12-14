@@ -510,6 +510,94 @@ pub fn stream_json_array<R: Read, F: FnMut(Value) -> AppResult<()>>(
     }
 }
 
+/// Parses a `get_live_streams` body into channels, adding a group for each category the
+/// category list did not name.
+pub fn parse_live_streams<R: Read>(
+    reader: R,
+    source_id: &str,
+    user_agent: &str,
+    referrer: &str,
+    mut groups: Vec<GroupInsert>,
+    mut seen_group_ids: std::collections::HashSet<String>,
+    mut group_names: std::collections::HashMap<String, String>,
+) -> AppResult<(Vec<GroupInsert>, Vec<ChannelInsert>)> {
+    let (source_id_owned, ua_owned, ref_owned) = (source_id.to_string(), user_agent.to_string(), referrer.to_string());
+    let mut channels = Vec::new();
+    let mut seen_stream_ids = std::collections::HashSet::new();
+    let mut idx = 0usize;
+
+    stream_json_array(reader, |item| {
+        let cur_idx = idx;
+        idx += 1;
+        let sid = value_as_str(item.get("stream_id"));
+        let name = value_as_str(item.get("name"));
+        if sid.is_empty() || name.is_empty() {
+            return Ok(());
+        }
+        let cid = value_as_str(item.get("category_id"));
+        let (raw_cid, group_id) = if cid.is_empty() {
+            ("general".to_string(), format!("{source_id_owned}|general"))
+        } else {
+            (cid.clone(), format!("{source_id_owned}|{cid}"))
+        };
+        let group_title = if let Some(existing_name) = group_names.get(&raw_cid) {
+            existing_name.clone()
+        } else {
+            let derived = value_as_str(item.get("category_name"));
+            let fallback_name = if !derived.is_empty() {
+                derived
+            } else if raw_cid == "general" || raw_cid == "0" {
+                "General".to_string()
+            } else {
+                format!("Category {raw_cid}")
+            };
+            group_names.insert(raw_cid.clone(), fallback_name.clone());
+            if seen_group_ids.insert(group_id.clone()) {
+                groups.push(GroupInsert {
+                    id: group_id.clone(),
+                    source_id: source_id_owned.clone(),
+                    raw_id: raw_cid.clone(),
+                    name: fallback_name.clone(),
+                    order_index: groups.len() as i32,
+                });
+            }
+            fallback_name
+        };
+        let tv_archive = value_as_i64(item.get("tv_archive")).unwrap_or(0) as i32;
+        let tv_arch_dur = value_as_i64(item.get("tv_archive_duration")).unwrap_or(0) as i32;
+        let days = archive_days(tv_archive, tv_arch_dur);
+
+        let ch_id = if seen_stream_ids.insert(sid.clone()) {
+            format!("{source_id_owned}:{sid}")
+        } else {
+            format!("{source_id_owned}:{sid}:{cur_idx}")
+        };
+
+        channels.push(ChannelInsert {
+            id: ch_id,
+            source_id: source_id_owned.clone(),
+            group_id,
+            group_title,
+            provider_name: name.clone(),
+            stream_id: sid,
+            raw_m3u_url: None,
+            logo_url: value_as_str(item.get("stream_icon")),
+            tvg_id: value_as_str(item.get("epg_channel_id")),
+            tvg_name: name,
+            channel_number: value_as_i64(item.get("num")).unwrap_or(0) as i32,
+            user_agent: ua_owned.clone(),
+            http_referrer: ref_owned.clone(),
+            catchup_type: if days > 0 { "xc".into() } else { String::new() },
+            catchup_days: days,
+            catchup_source: String::new(),
+            tvg_shift_minutes: 0,
+        });
+        Ok(())
+    })?;
+
+    Ok((groups, channels))
+}
+
 pub async fn fetch_live_catalog(
     client: &Client,
     source_id: &str,
@@ -558,80 +646,7 @@ pub async fn fetch_live_catalog(
     let ref_owned = referrer.to_string();
 
     let parse_handle = tokio::task::spawn_blocking(move || {
-        let mut channels = Vec::new();
-        let mut seen_stream_ids = std::collections::HashSet::new();
-        let mut idx = 0usize;
-
-        stream_json_array(reader, |item| {
-            let cur_idx = idx;
-            idx += 1;
-            let sid = value_as_str(item.get("stream_id"));
-            let name = value_as_str(item.get("name"));
-            if sid.is_empty() || name.is_empty() {
-                return Ok(());
-            }
-            let cid = value_as_str(item.get("category_id"));
-            let (raw_cid, group_id) = if cid.is_empty() {
-                ("general".to_string(), format!("{source_id_owned}|general"))
-            } else {
-                (cid.clone(), format!("{source_id_owned}|{cid}"))
-            };
-            let group_title = if let Some(existing_name) = group_names.get(&raw_cid) {
-                existing_name.clone()
-            } else {
-                let derived = value_as_str(item.get("category_name"));
-                let fallback_name = if !derived.is_empty() {
-                    derived
-                } else if raw_cid == "general" || raw_cid == "0" {
-                    "General".to_string()
-                } else {
-                    format!("Category {raw_cid}")
-                };
-                group_names.insert(raw_cid.clone(), fallback_name.clone());
-                if seen_group_ids.insert(group_id.clone()) {
-                    groups.push(GroupInsert {
-                        id: group_id.clone(),
-                        source_id: source_id_owned.clone(),
-                        raw_id: raw_cid.clone(),
-                        name: fallback_name.clone(),
-                        order_index: groups.len() as i32,
-                    });
-                }
-                fallback_name
-            };
-            let tv_archive = value_as_i64(item.get("tv_archive")).unwrap_or(0) as i32;
-            let tv_arch_dur = value_as_i64(item.get("tv_archive_duration")).unwrap_or(0) as i32;
-            let days = archive_days(tv_archive, tv_arch_dur);
-
-            let ch_id = if seen_stream_ids.insert(sid.clone()) {
-                format!("{source_id_owned}:{sid}")
-            } else {
-                format!("{source_id_owned}:{sid}:{cur_idx}")
-            };
-
-            channels.push(ChannelInsert {
-                id: ch_id,
-                source_id: source_id_owned.clone(),
-                group_id,
-                group_title,
-                provider_name: name.clone(),
-                stream_id: sid,
-                raw_m3u_url: None,
-                logo_url: value_as_str(item.get("stream_icon")),
-                tvg_id: value_as_str(item.get("epg_channel_id")),
-                tvg_name: name,
-                channel_number: value_as_i64(item.get("num")).unwrap_or(0) as i32,
-                user_agent: ua_owned.clone(),
-                http_referrer: ref_owned.clone(),
-                catchup_type: if days > 0 { "xc".into() } else { String::new() },
-                catchup_days: days,
-                catchup_source: String::new(),
-                tvg_shift_minutes: 0,
-            });
-            Ok(())
-        })?;
-
-        Ok::<(Vec<GroupInsert>, Vec<ChannelInsert>), AppError>((groups, channels))
+        parse_live_streams(reader, &source_id_owned, &ua_owned, &ref_owned, groups, seen_group_ids, group_names)
     });
 
     let parse_res = parse_handle
@@ -722,6 +737,18 @@ fn parse_vod_title_from_value(item: &Value, is_series: bool) -> Option<VodTitle>
         category_id: value_as_str(item.get("category_id")),
         added: value_as_str(item.get("added"))
             .if_empty_then(|| value_as_str(item.get("last_modified"))),
+    })
+}
+
+/// Parses a `get_vod_streams` / `get_series` body; items without an id or name are skipped.
+pub fn parse_vod_titles<R: Read>(
+    reader: R,
+    is_series: bool,
+    mut on_title: impl FnMut(VodTitle) -> AppResult<()>,
+) -> AppResult<usize> {
+    stream_json_array(reader, |item| match parse_vod_title_from_value(&item, is_series) {
+        Some(title) => on_title(title),
+        None => Ok(()),
     })
 }
 
@@ -832,8 +859,8 @@ pub async fn sync_xtream_vod_cache(
             let mut batch: Vec<VodTitle> = Vec::with_capacity(5000);
             let mut start_order = 0usize;
             let mut total_titles = 0usize;
-            stream_json_array(reader, |item| {
-                if let Some(title) = parse_vod_title_from_value(&item, is_series) {
+            parse_vod_titles(reader, is_series, |title| {
+                {
                     batch.push(title);
                     if batch.len() >= 5000 {
                         crate::jobs::check()?; // Cancel lands between batches (P2-12)
