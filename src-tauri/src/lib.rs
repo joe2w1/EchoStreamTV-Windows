@@ -2,6 +2,7 @@ pub mod bookkeeping;
 pub mod commands;
 pub mod crash;
 pub mod db;
+pub mod epg_cache;
 pub mod error;
 pub mod jobs;
 pub mod models;
@@ -140,7 +141,10 @@ pub fn run() {
             let initial_playback = db.get_playback_settings().unwrap_or_default();
             let playback_settings = Arc::new(RwLock::new(initial_playback));
             let creds_cache = Arc::new(RwLock::new(HashMap::<String, ZeroizingSourceCredentials>::new()));
-            let epg_fallback_cache = Arc::new(RwLock::new(HashMap::new()));
+            let epg_fallback_cache = Arc::new(parking_lot::Mutex::new(crate::epg_cache::EpgFallbackCache::new(
+                commands::EPG_FALLBACK_CACHE_ENTRIES,
+                commands::EPG_FALLBACK_CACHE_TTL_MS,
+            )));
 
             let zap_book = crate::bookkeeping::ZapBookkeeper::start(Arc::clone(&db));
             let jobs = crate::jobs::JobManager::new();
