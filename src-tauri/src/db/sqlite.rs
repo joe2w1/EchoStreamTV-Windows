@@ -186,6 +186,12 @@ pub struct GroupInsert {
 
 impl Database {
     pub fn open(path: &Path) -> AppResult<Self> {
+        Self::open_with_progress(path, &mut |_, _| {})
+    }
+
+    /// `open`, calling `progress(version, name)` as each schema migration starts (P2-24: the
+    /// start-up screen shows them while this runs on its own thread).
+    pub fn open_with_progress(path: &Path, progress: &mut dyn FnMut(i64, &'static str)) -> AppResult<Self> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -200,7 +206,7 @@ impl Database {
              PRAGMA journal_size_limit = 67108864;
              PRAGMA foreign_keys = ON;",
         )?;
-        migrate_conn(&mut writer)?;
+        migrate_conn_with(&mut writer, progress)?;
         let orphans = find_orphan_epg_gens(&writer)?;
         let vod_orphans = find_orphan_vod_gens(&writer)?;
         let catalog_orphans = find_orphan_catalog_gens(&writer)?;
@@ -4774,7 +4780,50 @@ pub fn make_m3u_vod_id(source_id: &str, stream_id: &str, url: &str) -> String {
     format!("{source_id}:vod:{stream_id}:{hash:08x}")
 }
 
+/// The schema version `migrate_conn` leaves a database at. Raise it with each new migration step.
+pub const SCHEMA_VERSION: i64 = 14;
+
+/// What each migration step updates, for the start-up screen (P2-24).
+pub fn migration_name(version: i64) -> &'static str {
+    match version {
+        1 => "Guide and VOD indexes",
+        2 => "Watch progress",
+        3 => "Recordings",
+        4 => "VOD details",
+        5 => "Recording links",
+        6 => "Source settings",
+        7 => "Source counts",
+        8 => "TV guide",
+        9 => "Xtream movies and series",
+        10 => "Channels and M3U VOD",
+        11 => "TV guide lookup",
+        12 => "Channel edits",
+        13 => "VOD sorting",
+        14 => "Search",
+        _ => "Library",
+    }
+}
+
+/// The version of an existing database file when it is older than `SCHEMA_VERSION`, read on a
+/// connection of its own without migrating; `None` for a new file or a current one (P2-24).
+pub fn pending_migration(path: &Path) -> AppResult<Option<i64>> {
+    if !path.exists() {
+        return Ok(None);
+    }
+    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    Ok((version < SCHEMA_VERSION).then_some(version))
+}
+
 fn migrate_conn(conn: &mut Connection) -> AppResult<()> {
+    migrate_conn_with(conn, &mut |_, _| {})
+}
+
+/// Each versioned step keeps its own transaction (7 and later; 1-6 are single statements or
+/// re-runnable), so a process stopped part-way opens at the last finished version and the next
+/// start carries on from there.
+fn migrate_conn_with(conn: &mut Connection, progress: &mut dyn FnMut(i64, &'static str)) -> AppResult<()> {
     conn.execute_batch(
         r#"
         CREATE TABLE IF NOT EXISTS sources (
@@ -4958,6 +5007,7 @@ fn migrate_conn(conn: &mut Connection) -> AppResult<()> {
     let user_version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     if user_version < 1 {
         let _perf = tracing::info_span!("perf.migration", version = 1u64).entered();
+        progress(1, migration_name(1));
         conn.execute_batch(
             "DROP INDEX IF EXISTS idx_epg_lookup;
              DROP INDEX IF EXISTS idx_vod_items_source;
@@ -4970,6 +5020,7 @@ fn migrate_conn(conn: &mut Connection) -> AppResult<()> {
     }
     if user_version < 2 {
         let _perf = tracing::info_span!("perf.migration", version = 2u64).entered();
+        progress(2, migration_name(2));
         let mut has_added = false;
         {
             let mut stmt = conn.prepare("PRAGMA table_info(xtream_vod_titles)")?;
@@ -4996,6 +5047,7 @@ fn migrate_conn(conn: &mut Connection) -> AppResult<()> {
     }
     if user_version < 3 {
         let _perf = tracing::info_span!("perf.migration", version = 3u64).entered();
+        progress(3, migration_name(3));
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS recordings (
                 id TEXT PRIMARY KEY,
@@ -5025,6 +5077,7 @@ fn migrate_conn(conn: &mut Connection) -> AppResult<()> {
     }
     if user_version < 4 {
         let _perf = tracing::info_span!("perf.migration", version = 4u64).entered();
+        progress(4, migration_name(4));
         let mut existing_cols = HashSet::new();
         {
             let mut stmt = conn.prepare("PRAGMA table_info(vod_items)")?;
@@ -5050,6 +5103,7 @@ fn migrate_conn(conn: &mut Connection) -> AppResult<()> {
     }
     if user_version < 5 {
         let _perf = tracing::info_span!("perf.migration", version = 5u64).entered();
+        progress(5, migration_name(5));
         let has_col: bool = conn
             .prepare("PRAGMA table_info(recordings)")?
             .query_map([], |r| r.get::<_, String>(1))?
@@ -5062,6 +5116,7 @@ fn migrate_conn(conn: &mut Connection) -> AppResult<()> {
     }
     if user_version < 6 {
         let _perf = tracing::info_span!("perf.migration", version = 6u64).entered();
+        progress(6, migration_name(6));
         let has_col: bool = conn
             .prepare("PRAGMA table_info(sources)")?
             .query_map([], |r| r.get::<_, String>(1))?
@@ -5074,6 +5129,7 @@ fn migrate_conn(conn: &mut Connection) -> AppResult<()> {
     }
     if user_version < 7 {
         let _perf = tracing::info_span!("perf.migration", version = 7u64).entered();
+        progress(7, migration_name(7));
         // P2-03: stored per-source counts, so source lookups stop scanning the catalogue.
         let cols: Vec<String> = conn
             .prepare("PRAGMA table_info(sources)")?
@@ -5109,6 +5165,7 @@ fn migrate_conn(conn: &mut Connection) -> AppResult<()> {
     }
     if user_version < 8 {
         let _perf = tracing::info_span!("perf.migration", version = 8u64).entered();
+        progress(8, migration_name(8));
         // P2-08: guide generations. `epg_programs` gets `gen` and an (id, gen) key so an
         // import can write beside the guide it replaces; each search row takes its
         // programme's rowid.
@@ -5168,6 +5225,7 @@ fn migrate_conn(conn: &mut Connection) -> AppResult<()> {
     }
     if user_version < 9 {
         let _perf = tracing::info_span!("perf.migration", version = 9u64).entered();
+        progress(9, migration_name(9));
         // P2-09: Xtream VOD generations, as P2-08 for the guide. `xtream_vod_titles` gets `gen`
         // in its key, `sources` the active movie and series generations, and the titles' search
         // rows move from `vod_fts` (shared with M3U items) to `xtream_vod_fts`, keyed by the
@@ -5236,6 +5294,7 @@ fn migrate_conn(conn: &mut Connection) -> AppResult<()> {
     }
     if user_version < 10 {
         let _perf = tracing::info_span!("perf.migration", version = 10u64).entered();
+        progress(10, migration_name(10));
         // P2-22: channels, groups and M3U VOD items by generation, as P2-08/P2-09. The rows move to
         // `channel_rows`, `group_rows` and `vod_item_rows` with `gen` in their key; views with the
         // old names show each source's active generation (with the row's rowid), so reads keep
@@ -5309,6 +5368,7 @@ fn migrate_conn(conn: &mut Connection) -> AppResult<()> {
     }
     if user_version < 11 {
         let _perf = tracing::info_span!("perf.migration", version = 11u64).entered();
+        progress(11, migration_name(11));
         // The guide's lookup key, lower-cased in Rust like the keys the guide views send:
         // SQLite's LOWER() folds ASCII only, so a key with a non-ASCII capital never matched
         // (P2-17). One index led by the generation replaces the two LOWER() ones.
@@ -5343,6 +5403,7 @@ fn migrate_conn(conn: &mut Connection) -> AppResult<()> {
     }
     if user_version < 12 {
         let _perf = tracing::info_span!("perf.migration", version = 12u64).entered();
+        progress(12, migration_name(12));
         // Each channel row keeps the reference its edits are stored under, indexed, so an edit
         // finds its rows without computing every channel's reference (P2-15).
         let tx = conn.transaction()?;
@@ -5361,6 +5422,7 @@ fn migrate_conn(conn: &mut Connection) -> AppResult<()> {
     }
     if user_version < 13 {
         let _perf = tracing::info_span!("perf.migration", version = 13u64).entered();
+        progress(13, migration_name(13));
         // VOD lists are filtered, sorted and cut in SQL (P2-14): each title keeps its sort keys,
         // indexed for the orders the list offers.
         let tx = conn.transaction()?;
@@ -5419,6 +5481,7 @@ fn migrate_conn(conn: &mut Connection) -> AppResult<()> {
     }
     if user_version < 14 {
         let _perf = tracing::info_span!("perf.migration", version = 14u64).entered();
+        progress(14, migration_name(14));
         // P2-13: the guide's search table indexes `epg_programs`' own title and category (no
         // copy of the text, no descriptions, no scan of the search table to delete a source's
         // rows); the title tables match on any three characters when this
@@ -7176,6 +7239,39 @@ mod tests {
             )
             .unwrap();
         st.query_map([q], |r| r.get(0)).unwrap().map(Result::unwrap).collect()
+    }
+
+    /// P2-24: the start-up check sees an old file without migrating it, and each step reports
+    /// itself once as it starts.
+    #[test]
+    fn pending_migration_and_progress() {
+        let path = std::env::temp_dir().join(format!("echostream-p224-{}.db", uuid::Uuid::new_v4()));
+        assert_eq!(pending_migration(&path).unwrap(), None, "no file yet");
+        drop(Database::open(&path).unwrap());
+        assert_eq!(pending_migration(&path).unwrap(), None, "a fresh database is current");
+        Connection::open(&path).unwrap().execute_batch("PRAGMA user_version = 13;").unwrap();
+        assert_eq!(pending_migration(&path).unwrap(), Some(13));
+        assert_eq!(pending_migration(&path).unwrap(), Some(13), "the check does not migrate");
+        let mut seen = Vec::new();
+        drop(Database::open_with_progress(&path, &mut |v, name| seen.push((v, name))).unwrap());
+        assert_eq!(seen, vec![(14, "Search")]);
+        assert_eq!(pending_migration(&path).unwrap(), None);
+        let v: i64 = Connection::open(&path).unwrap().query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(v, SCHEMA_VERSION);
+        for ext in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{ext}", path.display()));
+        }
+    }
+
+    /// Every step from a version-0 file reports, in order, and ends at `SCHEMA_VERSION`.
+    #[test]
+    fn a_new_database_runs_every_step_in_order() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        let mut seen = Vec::new();
+        migrate_conn_with(&mut conn, &mut |v, _| seen.push(v)).unwrap();
+        assert_eq!(seen, (1..=SCHEMA_VERSION).collect::<Vec<_>>());
+        let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(v, SCHEMA_VERSION);
     }
 
     #[test]
