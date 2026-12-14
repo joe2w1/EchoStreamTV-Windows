@@ -12,6 +12,9 @@ import { clear, el } from "../utils/dom";
 
 type SearchScope = "all" | "channels" | "groups" | "movies" | "series" | "programs";
 
+/** Pause after the last key before a backend search (P3-04; IPTVnator's guide search uses 300). */
+const SEARCH_DEBOUNCE_MS = 300;
+
 const SCOPE_DEFS: { key: SearchScope; label: string }[] = [
   { key: "all", label: "All" },
   { key: "channels", label: "Channels" },
@@ -434,7 +437,9 @@ export function createSearchView(
 
     const reqId = ++latestReqId;
     try {
-      const res = await api.unifiedSearch(q, getSavedVodLangs(), 40);
+      // The request id lets the backend stop the previous search as soon as this one arrives;
+      // a stopped search rejects and is dropped below (P3-04).
+      const res = await api.unifiedSearch(q, getSavedVodLangs(), 40, reqId);
       if (reqId !== latestReqId) return;
       lastQuery = q;
       lastResult = res;
@@ -466,10 +471,12 @@ export function createSearchView(
       renderResults();
     }
 
+    // One debounce (P3-04): typing at a normal pace sends a single search after the last key;
+    // the cached results above keep filtering as each key lands.
     timer = window.setTimeout(() => {
       timer = null;
       void runSearch(q);
-    }, 150);
+    }, SEARCH_DEBOUNCE_MS);
   };
 
   input.onkeydown = (e) => {

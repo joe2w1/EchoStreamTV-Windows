@@ -6,7 +6,7 @@ use std::time::Instant;
 
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 
-use crate::error::AppResult;
+use crate::error::{AppError, AppResult};
 use crate::models::{
     CatalogStats, ChannelEditInput, ChannelGroup, ChannelItem, ChannelSearchHit, DisplaySettings,
     EpgProgram, EpgSearchHit, GroupSearchHit, NameCleanupConfig, PlaybackSettings, ReminderItem,
@@ -49,6 +49,75 @@ pub struct Database {
     checkpointer: Mutex<Option<Checkpointer>>,
     /// A migration left search rows to refill (P2-21); cleared by `run_pending_index`.
     index_pending: AtomicBool,
+    /// Lets a newer search from the search view stop the one before it (P3-04).
+    pub search_control: SearchControl,
+}
+
+/// Lets a newer search stop the one before it (P3-04). A search from the search view takes a
+/// ticket when its request arrives (`begin`); that makes every older ticket stale and
+/// interrupts the statement the older search is running (`sqlite3_interrupt`, which then
+/// returns SQLITE_INTERRUPT). A stale search also stops at its next part boundary, since an
+/// interrupt that lands between two statements does nothing.
+#[derive(Default)]
+pub struct SearchControl {
+    state: Mutex<SearchControlState>,
+}
+
+#[derive(Default)]
+struct SearchControlState {
+    latest: u64,
+    /// The search holding a connection now, with that connection's interrupt handle. Cleared
+    /// under this lock before the connection goes back to the pool, so an interrupt never
+    /// reaches whoever takes the connection next.
+    running: Option<(u64, rusqlite::InterruptHandle)>,
+}
+
+impl SearchControl {
+    /// A ticket for a new search; the running search, if any, is interrupted.
+    pub fn begin(&self) -> u64 {
+        let mut st = self.state.lock();
+        st.latest += 1;
+        if let Some((_, handle)) = st.running.take() {
+            handle.interrupt();
+        }
+        st.latest
+    }
+
+    /// False once a newer search has begun.
+    pub fn is_current(&self, ticket: u64) -> bool {
+        self.state.lock().latest == ticket
+    }
+
+    /// Marks `conn` as running the search `ticket` until the registration drops; `None` if the
+    /// ticket is already stale. Drop the registration before the connection.
+    fn register(&self, ticket: u64, conn: &Connection) -> Option<SearchRegistration<'_>> {
+        let mut st = self.state.lock();
+        if st.latest != ticket {
+            return None;
+        }
+        st.running = Some((ticket, conn.get_interrupt_handle()));
+        Some(SearchRegistration { control: self, ticket })
+    }
+}
+
+struct SearchRegistration<'a> {
+    control: &'a SearchControl,
+    ticket: u64,
+}
+
+impl Drop for SearchRegistration<'_> {
+    fn drop(&mut self) {
+        let mut st = self.control.state.lock();
+        if st.running.as_ref().is_some_and(|(t, _)| *t == self.ticket) {
+            st.running = None;
+        }
+    }
+}
+
+/// Debug builds only: `ECHOSTREAM_DEBUG_SEARCH_NO_FTS` sends searches through the `LIKE` scans
+/// of the search kill switch, so the app tests have a slow search to supersede (P3-04).
+fn debug_search_without_fts() -> bool {
+    cfg!(debug_assertions) && std::env::var_os("ECHOSTREAM_DEBUG_SEARCH_NO_FTS").is_some()
 }
 
 /// Copies the WAL back into the database file on its own connection, every
@@ -257,6 +326,7 @@ impl Database {
             gen_floor: AtomicI64::new(gen_floor),
             checkpointer: Mutex::new(Some(checkpointer)),
             index_pending: AtomicBool::new(index_pending),
+            search_control: SearchControl::default(),
         })
     }
 
@@ -280,6 +350,7 @@ impl Database {
             gen_floor: AtomicI64::new(0),
             checkpointer: Mutex::new(None),
             index_pending: AtomicBool::new(index_pending),
+            search_control: SearchControl::default(),
         })
     }
 
@@ -3603,7 +3674,47 @@ impl Database {
         now_ms: i64,
         limit_per_kind: usize,
     ) -> AppResult<UnifiedSearchResults> {
+        self.unified_search_inner(query, vod_languages, now_ms, limit_per_kind, None)
+    }
+
+    /// A search that a newer one stops (P3-04): `ticket` comes from `search_control.begin()`.
+    /// Returns `AppError::Cancelled` once a newer ticket exists: at the next part boundary, or
+    /// mid-statement through the interrupt.
+    pub fn unified_search_ticketed(
+        &self,
+        ticket: u64,
+        query: &str,
+        vod_languages: &[String],
+        now_ms: i64,
+        limit_per_kind: usize,
+    ) -> AppResult<UnifiedSearchResults> {
+        self.unified_search_inner(query, vod_languages, now_ms, limit_per_kind, Some(ticket))
+            .map_err(|e| match e {
+                AppError::Db(rusqlite::Error::SqliteFailure(f, _))
+                    if f.code == rusqlite::ErrorCode::OperationInterrupted =>
+                {
+                    AppError::Cancelled
+                }
+                e => e,
+            })
+    }
+
+    fn unified_search_inner(
+        &self,
+        query: &str,
+        vod_languages: &[String],
+        now_ms: i64,
+        limit_per_kind: usize,
+        ticket: Option<u64>,
+    ) -> AppResult<UnifiedSearchResults> {
         let t0 = Instant::now();
+        // A newer search has begun (P3-04): stop at the next part.
+        let superseded = || -> AppResult<()> {
+            match ticket {
+                Some(t) if !self.search_control.is_current(t) => Err(AppError::Cancelled),
+                _ => Ok(()),
+            }
+        };
         let q_norm = search::normalize(query);
         if q_norm.is_empty() || limit_per_kind == 0 {
             return Ok(UnifiedSearchResults {
@@ -3625,7 +3736,8 @@ impl Database {
         // The search tables are skipped, leaving the LIKE scans, while the kill switch
         // `search_fts_enabled` is false (P2-13). Titles match on any three characters when
         // migration 14 made them trigram tables; the guide matches word prefixes.
-        let use_index = self.get_setting::<bool>("search_fts_enabled").ok().flatten().unwrap_or(true);
+        let use_index = self.get_setting::<bool>("search_fts_enabled").ok().flatten().unwrap_or(true)
+            && !debug_search_without_fts();
         let trigram = self.get_setting::<String>("search_title_tokenizer").ok().flatten().as_deref() == Some("trigram");
         let fts_query = if use_index { search::build_fts5_query(query) } else { None };
         let title_query = if use_index { search::build_fts5_title_query(query, trigram) } else { None };
@@ -3660,6 +3772,11 @@ impl Database {
         };
 
         let conn = self.read_conn();
+        // Registered while the search runs; declared after `conn`, so it drops first (P3-04).
+        let _registration = match ticket {
+            Some(t) => Some(self.search_control.register(t, &conn).ok_or(AppError::Cancelled)?),
+            None => None,
+        };
 
         // Load channel_edits once
         let mut edits_map: HashMap<String, (bool, Option<i32>, bool, Option<String>, Option<i32>, bool)> =
@@ -3688,6 +3805,7 @@ impl Database {
 
         drop(span);
         let span = part("channels");
+        superseded()?;
         // 1. Live Channels: channels_fts MATCH, or a name range for short queries
         let mut ch_hits: Vec<(i32, String, ChannelSearchHit)> = Vec::new();
         let mut seen_ch_ids: HashSet<String> = HashSet::new();
@@ -3898,6 +4016,7 @@ impl Database {
 
         drop(span);
         let span = part("groups");
+        superseded()?;
         // 2. Channel Groups
         let mut grp_hits: Vec<(i32, String, GroupSearchHit)> = Vec::new();
         {
@@ -4203,12 +4322,15 @@ impl Database {
 
         drop(span);
         let span = part("movies");
+        superseded()?;
         let movies = search_vod_kind("movie", false)?;
         drop(span);
         let span = part("series");
+        superseded()?;
         let series = search_vod_kind("series", true)?;
         drop(span);
         let span = part("epg");
+        superseded()?;
         // 5. EPG programmes ([-3d, +1d] with GuideShift margin): the matching programmes first,
         // then only the channels they air on, by guide key (P3-03).
         let win_min = now_ms - 3 * 86_400_000;
@@ -4261,6 +4383,7 @@ impl Database {
                 .collect::<Result<Vec<_>, _>>()?,
         };
         drop(span);
+        superseded()?;
 
         // The visible channels those programmes air on, by lower-case guide key, each with its
         // shift.
@@ -8669,6 +8792,83 @@ mod tests {
             let got: Vec<(String, i64)> = head.iter().map(|c| (c.id.clone(), c.list_order)).collect();
             assert_eq!(got, want, "head {n}");
         }
+    }
+
+    /// Counts to 10^8 in SQL: runs for seconds unless interrupted.
+    const SLOW_SQL: &str =
+        "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c LIMIT 100000000) SELECT count(*) FROM c";
+
+    #[test]
+    fn a_newer_search_interrupts_the_running_statement_within_50_ms() {
+        // P3-04: `begin` from another thread stops the statement the older search is running.
+        let db = std::sync::Arc::new(Database::open_in_memory().unwrap());
+        let t1 = db.search_control.begin();
+        let conn = db.read_conn();
+        let reg = db.search_control.register(t1, &conn).unwrap();
+        let other = std::sync::Arc::clone(&db);
+        let newer = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            let at = Instant::now();
+            other.search_control.begin();
+            at
+        });
+        let started = Instant::now();
+        let res: rusqlite::Result<i64> = conn.query_row(SLOW_SQL, [], |r| r.get(0));
+        let returned = Instant::now();
+        let begun = newer.join().unwrap();
+        match res {
+            Err(rusqlite::Error::SqliteFailure(f, _)) => {
+                assert_eq!(f.code, rusqlite::ErrorCode::OperationInterrupted)
+            }
+            other => panic!("expected SQLITE_INTERRUPT, got {other:?}"),
+        }
+        assert!(returned.duration_since(started) >= std::time::Duration::from_millis(90));
+        let after = returned.saturating_duration_since(begun);
+        assert!(after < std::time::Duration::from_millis(50), "returned {after:?} after the newer search began");
+        assert!(!db.search_control.is_current(t1));
+        drop(reg);
+    }
+
+    #[test]
+    fn an_interrupt_never_reaches_the_next_user_of_the_connection() {
+        let db = Database::open_in_memory().unwrap();
+        // the search finished and released the connection: a later begin interrupts nothing
+        let t1 = db.search_control.begin();
+        {
+            let conn = db.read_conn();
+            let _reg = db.search_control.register(t1, &conn).unwrap();
+            let _: i64 = conn.query_row("SELECT 1", [], |r| r.get(0)).unwrap();
+        }
+        db.search_control.begin();
+        let n: i64 = db.read_conn().query_row("SELECT count(*) FROM (SELECT 1 UNION ALL SELECT 2)", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 2);
+        // an interrupt that lands between two statements is dropped by SQLite
+        let t3 = db.search_control.begin();
+        let conn = db.read_conn();
+        let reg = db.search_control.register(t3, &conn).unwrap();
+        db.search_control.begin();
+        drop(reg);
+        let n: i64 = conn
+            .query_row("WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c LIMIT 200000) SELECT count(*) FROM c", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 200_000);
+    }
+
+    #[test]
+    fn a_stale_search_stops_and_the_latest_one_answers() {
+        let db = Database::open_in_memory().unwrap();
+        db.upsert_source(&make_test_source("s1")).unwrap();
+        db.replace_catalog("s1", &[cat_group("s1", "a", "A", 0)], &[cat_channel("s1", "1", "a", "News One")], 1).unwrap();
+        let t1 = db.search_control.begin();
+        let t2 = db.search_control.begin();
+        let stale = db.unified_search_ticketed(t1, "news", &[], 0, 40);
+        assert!(matches!(stale, Err(AppError::Cancelled)), "{stale:?}");
+        let latest = db.unified_search_ticketed(t2, "news", &[], 0, 40).unwrap();
+        assert_eq!(latest.channels.len(), 1);
+        // searches without a ticket are never stopped
+        assert_eq!(db.unified_search("news", &[], 0, 40).unwrap().channels.len(), 1);
+        // and a finished ticketed search left nothing registered
+        assert!(db.search_control.state.lock().running.is_none());
     }
 
     #[test]
