@@ -216,6 +216,8 @@ export const api = {
     sortBy: string,
     limit: number,
     offset: number,
+    /** A browse search over the whole list (P3-07); empty for none. */
+    query = "",
   ) =>
     invoke<VodTitlePage>("fetch_vod_titles_filtered_cmd", {
       sourceId,
@@ -225,6 +227,7 @@ export const api = {
       sortBy,
       limit,
       offset,
+      query,
     }),
   fetchMovieDetail: (sourceId: string, vodId: string) =>
     invoke<VodMovieDetail>("fetch_movie_detail_cmd", { sourceId, vodId }),

@@ -3762,8 +3762,11 @@ pub async fn fetch_vod_titles_filtered_cmd(
     sort_by: Option<String>,
     limit: Option<usize>,
     offset: Option<usize>,
+    query: Option<String>,
 ) -> AppResult<VodTitlePage> {
     let langs = languages.unwrap_or_default();
+    // A browse search (P3-07): the whole list, not only the pages already shown.
+    let query = query.unwrap_or_default();
     let sort = sort_by.unwrap_or_else(|| "default".to_string());
     let lim = limit.unwrap_or(100);
     let off = offset.unwrap_or(0);
@@ -3784,6 +3787,7 @@ pub async fn fetch_vod_titles_filtered_cmd(
                     &sort,
                     lim,
                     off,
+                    &query,
                 )
             })
             .await
@@ -3801,6 +3805,7 @@ pub async fn fetch_vod_titles_filtered_cmd(
                     &sort,
                     lim,
                     off,
+                    &query,
                 )
             })
             .await

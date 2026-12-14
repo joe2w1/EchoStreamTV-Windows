@@ -931,6 +931,26 @@ body.is-fullscreen .app-shell {
   touch-action: pan-y;
 }
 
+/* P3-07: a new list is loading; the old cards stay, dimmed after a moment, and can't be clicked. */
+.vod-grid.is-loading {
+  pointer-events: none;
+}
+
+.vod-grid.is-loading > .vod-card {
+  opacity: 0.45;
+  transition: opacity 0.12s ease 0.08s;
+}
+
+/* P3-07: past 1,000 cards only the rows around the view are in the page; every card has the
+   row height the window arithmetic uses. */
+.vod-grid.windowed {
+  overflow-anchor: none;
+}
+
+.vod-grid.windowed > .vod-card {
+  height: var(--vod-row-h);
+}
+
 .vod-card {
   display: flex;
   flex-direction: column;
