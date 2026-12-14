@@ -402,51 +402,19 @@ impl Database {
     }
 
     pub fn upsert_source(&self, s: &SourceSummary) -> AppResult<()> {
-        let conn = self.write_interactive();
-        if s.is_primary {
-            conn.execute("UPDATE sources SET is_primary = 0 WHERE id != ?1", params![s.id])?;
+        let mut conn = self.write_interactive();
+        let before: Option<(String, String)> = conn
+            .query_row("SELECT source_type, display_host FROM sources WHERE id = ?1", params![s.id], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .optional()?;
+        let tx = conn.transaction()?;
+        upsert_source_tx(&tx, s)?;
+        // A channel's reference includes its source's type and host (P2-15).
+        if before.is_some_and(|(t, h)| t != s.source_type.as_str() || h != s.display_host) {
+            fill_channel_refs_tx(&tx, Some(&s.id))?;
         }
-        conn.execute(
-            r#"
-            INSERT INTO sources (
-                id, name, source_type, display_host, slot, is_active, is_primary,
-                epg_offset_minutes, user_agent, referrer, last_sync_ms, expiry_epoch,
-                max_connections, server_offset_sec, has_epg_url
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
-            ON CONFLICT(id) DO UPDATE SET
-                name = excluded.name,
-                source_type = excluded.source_type,
-                display_host = excluded.display_host,
-                slot = excluded.slot,
-                is_active = excluded.is_active,
-                is_primary = excluded.is_primary,
-                epg_offset_minutes = excluded.epg_offset_minutes,
-                user_agent = excluded.user_agent,
-                referrer = excluded.referrer,
-                last_sync_ms = excluded.last_sync_ms,
-                expiry_epoch = excluded.expiry_epoch,
-                max_connections = excluded.max_connections,
-                server_offset_sec = excluded.server_offset_sec,
-                has_epg_url = excluded.has_epg_url
-            "#,
-            params![
-                s.id,
-                s.name,
-                s.source_type.as_str(),
-                s.display_host,
-                s.slot,
-                s.is_active as i32,
-                s.is_primary as i32,
-                s.epg_offset_minutes,
-                s.user_agent,
-                s.referrer,
-                s.last_sync_ms,
-                s.expiry_epoch,
-                s.max_connections,
-                s.server_offset_sec,
-                s.has_epg_url as i32,
-            ],
-        )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -786,8 +754,8 @@ impl Database {
                         id, gen, source_id, group_id, group_title, provider_name, stream_id,
                         stream_url_dpapi, logo_url, tvg_id, tvg_name, channel_number,
                         user_agent, http_referrer, catchup_type, catchup_days, catchup_source,
-                        tvg_shift_minutes, hls_audio_fallback
-                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, 0)
+                        tvg_shift_minutes, hls_audio_fallback, channel_ref
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, 0, ?19)
                     "#,
                 )?;
                 let mut fts_stmt = tx.prepare_cached(
@@ -814,6 +782,7 @@ impl Database {
                         ch.catchup_days,
                         ch.catchup_source,
                         ch.tvg_shift_minutes,
+                        make_channel_ref(&source_type, &display_host, &ch.stream_id, &ch.tvg_id, &ch.provider_name),
                     ])?;
                     let rowid = tx.last_insert_rowid();
                     let display_name = channel_display_name(
@@ -1933,124 +1902,21 @@ impl Database {
     }
 
     pub fn upsert_channel_edit(&self, edit: &ChannelEditInput) -> AppResult<()> {
-        let conn = self.write_interactive();
-        let existing: Option<(bool, Option<i32>, bool, Option<String>, Option<i32>, bool)> = conn
-            .query_row(
-                "SELECT is_favorite, favorite_order, is_hidden, custom_name, group_order, is_locked FROM channel_edits WHERE channel_ref = ?1",
-                params![edit.channel_ref],
-                |r| {
-                    Ok((
-                        r.get::<_, i32>(0)? != 0,
-                        r.get::<_, Option<i32>>(1)?,
-                        r.get::<_, i32>(2)? != 0,
-                        r.get::<_, Option<String>>(3)?,
-                        r.get::<_, Option<i32>>(4)?,
-                        r.get::<_, i32>(5)? != 0,
-                    ))
-                },
-            )
-            .optional()?;
+        self.upsert_channel_edits(std::slice::from_ref(edit))
+    }
 
-        let (fav, fav_ord, hid, cname, gord, lock) = existing.unwrap_or((false, None, false, None, None, false));
-        let new_fav = edit.is_favorite.unwrap_or(fav);
-        let new_fav_ord = if edit.favorite_order.is_some() { edit.favorite_order } else { fav_ord };
-        let new_hid = edit.is_hidden.unwrap_or(hid);
-        let new_cname = match &edit.custom_name {
-            Some(s) if s.trim().is_empty() => None,
-            Some(s) => Some(s.trim().to_string()),
-            None => cname,
-        };
-        let new_gord = if edit.group_order.is_some() { edit.group_order } else { gord };
-        let new_lock = edit.is_locked.unwrap_or(lock);
-
-        conn.execute(
-            r#"
-            INSERT INTO channel_edits (channel_ref, is_favorite, favorite_order, is_hidden, custom_name, group_order, is_locked)
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-            ON CONFLICT(channel_ref) DO UPDATE SET
-                is_favorite = excluded.is_favorite,
-                favorite_order = excluded.favorite_order,
-                is_hidden = excluded.is_hidden,
-                custom_name = excluded.custom_name,
-                group_order = excluded.group_order,
-                is_locked = excluded.is_locked
-            "#,
-            params![
-                edit.channel_ref,
-                new_fav as i32,
-                new_fav_ord,
-                new_hid as i32,
-                new_cname,
-                new_gord,
-                new_lock as i32,
-            ],
-        )?;
-
-        // Keep channels_fts in sync with any updated display_name for matching channels, in every
-        // generation (a catalogue being staged keeps the new name too, P2-22).
-        let name_cleanup: NameCleanupConfig = conn
-            .query_row(
-                "SELECT value_json FROM app_settings WHERE key = 'name_cleanup'",
-                [],
-                |r| r.get::<_, String>(0),
-            )
-            .optional()?
-            .and_then(|j| serde_json::from_str(&j).ok())
-            .unwrap_or_default();
-
-        let mut matching: Vec<(i64, String, String, String, String, String)> = Vec::new();
-        {
-            let mut stmt = conn.prepare_cached(
-                "SELECT c.rowid, c.id, c.source_id, c.group_title, c.provider_name, c.stream_id, c.tvg_id,
-                        s.source_type, s.display_host
-                 FROM channel_rows c
-                 JOIN sources s ON s.id = c.source_id",
-            )?;
-            let rows = stmt.query_map([], |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, String>(4)?,
-                    r.get::<_, String>(5)?,
-                    r.get::<_, String>(6)?,
-                    r.get::<_, String>(7)?,
-                    r.get::<_, String>(8)?,
-                ))
-            })?;
-            for row in rows {
-                let (rowid, id, source_id, group_title, provider_name, stream_id, tvg_id, st_str, host) = row?;
-                let ch_ref = make_channel_ref(
-                    &SourceType::from_str_lossy(&st_str),
-                    &host,
-                    &stream_id,
-                    &tvg_id,
-                    &provider_name,
-                );
-                if ch_ref == edit.channel_ref {
-                    let display_name = match &new_cname {
-                        Some(cn) if !cn.trim().is_empty() => cn.trim().to_string(),
-                        _ => cleanup::clean_name(
-                            &provider_name,
-                            name_cleanup.country_prefixes,
-                            &name_cleanup.prefixes,
-                        ),
-                    };
-                    matching.push((rowid, id, source_id, display_name, provider_name, group_title));
-                }
-            }
+    /// Saves channel edits in one transaction; a backup restore saves hundreds (P2-15).
+    pub fn upsert_channel_edits(&self, edits: &[ChannelEditInput]) -> AppResult<()> {
+        if edits.is_empty() {
+            return Ok(());
         }
-        // Each search row shares its channel row's rowid (P2-22).
-        for (rowid, id, source_id, display_name, provider_name, group_title) in matching {
-            conn.execute("DELETE FROM channels_fts WHERE rowid = ?1", params![rowid])?;
-            conn.execute(
-                "INSERT INTO channels_fts (rowid, channel_id, source_id, display_name, provider_name, group_title)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![rowid, id, source_id, display_name, provider_name, group_title],
-            )?;
+        let mut conn = self.write_interactive();
+        let tx = conn.transaction()?;
+        let mut rules: Option<NameCleanupConfig> = None;
+        for edit in edits {
+            upsert_channel_edit_tx(&tx, edit, &mut rules)?;
         }
-
+        tx.commit()?;
         Ok(())
     }
 
@@ -2186,36 +2052,18 @@ impl Database {
 
     pub fn get_channel_id_by_ref(&self, target_ref: &str) -> AppResult<Option<String>> {
         let conn = self.read_conn_interactive();
-        let mut stmt = conn.prepare_cached(
-            "SELECT c.id, c.provider_name, c.stream_id, c.tvg_id, s.source_type, s.display_host
-             FROM channels c
-             JOIN sources s ON s.id = c.source_id
-             ORDER BY s.is_active DESC, s.is_primary DESC, s.slot ASC, c.rowid ASC",
-        )?;
-        let rows = stmt.query_map([], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, String>(3)?,
-                r.get::<_, String>(4)?,
-                r.get::<_, String>(5)?,
-            ))
-        })?;
-        for row in rows {
-            let (id, provider_name, stream_id, tvg_id, st_str, host) = row?;
-            let ch_ref = make_channel_ref(
-                &SourceType::from_str_lossy(&st_str),
-                &host,
-                &stream_id,
-                &tvg_id,
-                &provider_name,
-            );
-            if ch_ref == target_ref {
-                return Ok(Some(id));
-            }
-        }
-        Ok(None)
+        // The shown generation's rows only, by their stored reference (P2-15).
+        let id = conn
+            .prepare_cached(
+                "SELECT c.id FROM channel_rows c
+                 JOIN sources s ON s.id = c.source_id AND c.gen = s.active_catalog_gen
+                 WHERE c.channel_ref = ?1
+                 ORDER BY s.is_active DESC, s.is_primary DESC, s.slot ASC, c.rowid ASC
+                 LIMIT 1",
+            )?
+            .query_row(params![target_ref], |r| r.get::<_, String>(0))
+            .optional()?;
+        Ok(id)
     }
 
     pub fn move_channel_in_group(&self, channel_ref: &str, direction: &str) -> AppResult<bool> {
@@ -5034,6 +4882,24 @@ fn migrate_conn(conn: &mut Connection) -> AppResult<()> {
         )?;
         tx.commit()?;
     }
+    if user_version < 12 {
+        let _perf = tracing::info_span!("perf.migration", version = 12u64).entered();
+        // Each channel row keeps the reference its edits are stored under, indexed, so an edit
+        // finds its rows without computing every channel's reference (P2-15).
+        let tx = conn.transaction()?;
+        let has_ref = tx
+            .prepare("SELECT 1 FROM pragma_table_info('channel_rows') WHERE name = 'channel_ref'")?
+            .exists([])?;
+        if !has_ref {
+            tx.execute_batch("ALTER TABLE channel_rows ADD COLUMN channel_ref TEXT NOT NULL DEFAULT '';")?;
+        }
+        fill_channel_refs_tx(&tx, None)?;
+        tx.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_channel_rows_ref ON channel_rows(channel_ref);
+             PRAGMA user_version = 12;",
+        )?;
+        tx.commit()?;
+    }
     // Needs the vault key, so it is not part of a versioned step: a key that cannot be read
     // leaves the plain text in place until the next start instead of failing the open.
     let _ = encrypt_plaintext_recording_urls(conn);
@@ -5770,6 +5636,7 @@ const CATALOG_ROW_TABLES_DDL: &str = "
         catchup_source TEXT NOT NULL DEFAULT '',
         tvg_shift_minutes INTEGER NOT NULL DEFAULT 0,
         hls_audio_fallback INTEGER NOT NULL DEFAULT 0,
+        channel_ref TEXT NOT NULL DEFAULT '',
         PRIMARY KEY (id, gen)
     );
     CREATE TABLE IF NOT EXISTS vod_item_rows (
@@ -6083,6 +5950,170 @@ impl Database {
     }
 }
 
+/// One channel edit (`upsert_channel_edits`). The channel rows it applies to are found by
+/// their stored reference (P2-15); their search rows change only when the name does.
+fn upsert_channel_edit_tx(
+    tx: &rusqlite::Transaction<'_>,
+    edit: &ChannelEditInput,
+    rules: &mut Option<NameCleanupConfig>,
+) -> AppResult<()> {
+    let existing: Option<(bool, Option<i32>, bool, Option<String>, Option<i32>, bool)> = tx
+        .prepare_cached(
+            "SELECT is_favorite, favorite_order, is_hidden, custom_name, group_order, is_locked FROM channel_edits WHERE channel_ref = ?1",
+        )?
+        .query_row(params![edit.channel_ref], |r| {
+            Ok((
+                r.get::<_, i32>(0)? != 0,
+                r.get::<_, Option<i32>>(1)?,
+                r.get::<_, i32>(2)? != 0,
+                r.get::<_, Option<String>>(3)?,
+                r.get::<_, Option<i32>>(4)?,
+                r.get::<_, i32>(5)? != 0,
+            ))
+        })
+        .optional()?;
+
+    let (fav, fav_ord, hid, cname, gord, lock) = existing.unwrap_or((false, None, false, None, None, false));
+    let new_fav = edit.is_favorite.unwrap_or(fav);
+    let new_fav_ord = if edit.favorite_order.is_some() { edit.favorite_order } else { fav_ord };
+    let new_hid = edit.is_hidden.unwrap_or(hid);
+    let new_cname = match &edit.custom_name {
+        Some(s) if s.trim().is_empty() => None,
+        Some(s) => Some(s.trim().to_string()),
+        None => cname.clone(),
+    };
+    let new_gord = if edit.group_order.is_some() { edit.group_order } else { gord };
+    let new_lock = edit.is_locked.unwrap_or(lock);
+
+    tx.prepare_cached(
+        r#"
+        INSERT INTO channel_edits (channel_ref, is_favorite, favorite_order, is_hidden, custom_name, group_order, is_locked)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+        ON CONFLICT(channel_ref) DO UPDATE SET
+            is_favorite = excluded.is_favorite,
+            favorite_order = excluded.favorite_order,
+            is_hidden = excluded.is_hidden,
+            custom_name = excluded.custom_name,
+            group_order = excluded.group_order,
+            is_locked = excluded.is_locked
+        "#,
+    )?
+    .execute(params![
+        edit.channel_ref,
+        new_fav as i32,
+        new_fav_ord,
+        new_hid as i32,
+        new_cname,
+        new_gord,
+        new_lock as i32,
+    ])?;
+
+    // The shown name is the custom name, or the cleaned provider name: only a custom-name change
+    // changes it, in every generation (a catalogue being staged keeps the new name too, P2-22).
+    if new_cname == cname {
+        return Ok(());
+    }
+    let rows: Vec<(i64, String, String, String, String)> = tx
+        .prepare_cached("SELECT rowid, id, source_id, provider_name, group_title FROM channel_rows WHERE channel_ref = ?1")?
+        .query_map(params![edit.channel_ref], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?
+        .collect::<Result<_, _>>()?;
+    if rows.is_empty() {
+        return Ok(());
+    }
+    if rules.is_none() {
+        *rules = Some(
+            tx.query_row("SELECT value_json FROM app_settings WHERE key = 'name_cleanup'", [], |r| r.get::<_, String>(0))
+                .optional()?
+                .and_then(|j| serde_json::from_str(&j).ok())
+                .unwrap_or_default(),
+        );
+    }
+    let name_cleanup = rules.as_ref().expect("loaded above");
+    // Each search row shares its channel row's rowid (P2-22).
+    let mut del = tx.prepare_cached("DELETE FROM channels_fts WHERE rowid = ?1")?;
+    let mut ins = tx.prepare_cached(
+        "INSERT INTO channels_fts (rowid, channel_id, source_id, display_name, provider_name, group_title)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+    )?;
+    for (rowid, id, source_id, provider_name, group_title) in rows {
+        let display_name = match &new_cname {
+            Some(cn) if !cn.trim().is_empty() => cn.trim().to_string(),
+            _ => cleanup::clean_name(&provider_name, name_cleanup.country_prefixes, &name_cleanup.prefixes),
+        };
+        del.execute(params![rowid])?;
+        ins.execute(params![rowid, id, source_id, display_name, provider_name, group_title])?;
+    }
+    Ok(())
+}
+
+/// Recomputes the stored channel references (P2-15): all rows, or one source's after its type or
+/// host changed. Returns the rows read.
+fn fill_channel_refs_tx(tx: &rusqlite::Transaction<'_>, source_id: Option<&str>) -> AppResult<usize> {
+    let rows: Vec<(i64, String, String, String, String, String)> = tx
+        .prepare(
+            "SELECT c.rowid, c.stream_id, c.tvg_id, c.provider_name, s.source_type, s.display_host
+             FROM channel_rows c JOIN sources s ON s.id = c.source_id
+             WHERE ?1 IS NULL OR c.source_id = ?1",
+        )?
+        .query_map(params![source_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))?
+        .collect::<Result<_, _>>()?;
+    let mut upd = tx.prepare("UPDATE channel_rows SET channel_ref = ?2 WHERE rowid = ?1 AND channel_ref != ?2")?;
+    for (rowid, stream_id, tvg_id, provider_name, st, host) in &rows {
+        let r = make_channel_ref(&SourceType::from_str_lossy(st), host, stream_id, tvg_id, provider_name);
+        upd.execute(params![rowid, r])?;
+    }
+    Ok(rows.len())
+}
+
+/// Inserts or updates a source row (`upsert_source`, P2-15).
+fn upsert_source_tx(conn: &rusqlite::Transaction<'_>, s: &SourceSummary) -> AppResult<()> {
+    if s.is_primary {
+        conn.execute("UPDATE sources SET is_primary = 0 WHERE id != ?1", params![s.id])?;
+    }
+    conn.execute(
+        r#"
+        INSERT INTO sources (
+            id, name, source_type, display_host, slot, is_active, is_primary,
+            epg_offset_minutes, user_agent, referrer, last_sync_ms, expiry_epoch,
+            max_connections, server_offset_sec, has_epg_url
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+        ON CONFLICT(id) DO UPDATE SET
+            name = excluded.name,
+            source_type = excluded.source_type,
+            display_host = excluded.display_host,
+            slot = excluded.slot,
+            is_active = excluded.is_active,
+            is_primary = excluded.is_primary,
+            epg_offset_minutes = excluded.epg_offset_minutes,
+            user_agent = excluded.user_agent,
+            referrer = excluded.referrer,
+            last_sync_ms = excluded.last_sync_ms,
+            expiry_epoch = excluded.expiry_epoch,
+            max_connections = excluded.max_connections,
+            server_offset_sec = excluded.server_offset_sec,
+            has_epg_url = excluded.has_epg_url
+        "#,
+        params![
+            s.id,
+            s.name,
+            s.source_type.as_str(),
+            s.display_host,
+            s.slot,
+            s.is_active as i32,
+            s.is_primary as i32,
+            s.epg_offset_minutes,
+            s.user_agent,
+            s.referrer,
+            s.last_sync_ms,
+            s.expiry_epoch,
+            s.max_connections,
+            s.server_offset_sec,
+            s.has_epg_url as i32,
+        ],
+    )?;
+    Ok(())
+}
+
 /// A guide row's lookup key: its channel key trimmed and lower-cased (Unicode), as
 /// `query_epg_window_shifted` lower-cases the keys it is asked for (P2-17).
 fn guide_key(raw: &str) -> String {
@@ -6237,7 +6268,7 @@ mod tests {
             .unwrap();
             migrate_conn(&mut w).unwrap();
             let v: i64 = w.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-            assert_eq!(v, 11);
+            assert_eq!(v, 12);
         }
         let titles = |k: &str| db.query_epg_window(&[k.to_string()], 0, 10_000).unwrap().into_iter().map(|p| p.title).collect::<Vec<_>>();
         assert_eq!(titles("ПЕРВЫЙ КАНАЛ"), ["first"]);
@@ -6805,7 +6836,7 @@ mod tests {
         {
             let conn = db.read_conn();
             let uv: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-            assert_eq!(uv, 11);
+            assert_eq!(uv, 12);
             let mut tbl_stmt = conn
                 .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
                 .unwrap();
@@ -6854,6 +6885,7 @@ mod tests {
                 assert!(idxs.contains(i), "{i}");
             }
             assert!(idxs.contains("idx_epg_gen_key"));
+            assert!(idxs.contains("idx_channel_rows_ref"));
             assert!(!idxs.contains("idx_epg_lower_stop") && !idxs.contains("idx_epg_lookup_lower"));
             assert!(idxs.contains("idx_xtream_vod_cat"));
             assert!(idxs.contains("idx_vod_details_source"));
@@ -7371,6 +7403,101 @@ mod tests {
             catchup_source: String::new(),
             tvg_shift_minutes: 0,
         }
+    }
+
+    /// Two channels of one Xtream source, for the P2-15 tests.
+    fn two_channel_source(db: &Database) -> (String, String) {
+        db.upsert_source(&make_test_source("s1")).unwrap();
+        db.replace_catalog(
+            "s1",
+            &[GroupInsert { id: "s1|g".into(), source_id: "s1".into(), raw_id: "g".into(), name: "G".into(), order_index: 0 }],
+            &[
+                make_test_channel("s1:1", "s1", "s1|g", "G", "Alpha One", "1", "a.1"),
+                make_test_channel("s1:2", "s1", "s1|g", "G", "Beta Two", "2", "b.2"),
+            ],
+            1000,
+        )
+        .unwrap();
+        (
+            make_channel_ref(&SourceType::Xtream, "tv.test:8080", "1", "a.1", "Alpha One"),
+            make_channel_ref(&SourceType::Xtream, "tv.test:8080", "2", "b.2", "Beta Two"),
+        )
+    }
+
+    fn fts_name(db: &Database, channel_id: &str) -> String {
+        db.writer
+            .lock()
+            .query_row("SELECT display_name FROM channels_fts WHERE channel_id = ?1", [channel_id], |r| r.get(0))
+            .unwrap()
+    }
+
+    #[test]
+    fn channel_edits_find_their_rows_by_the_stored_reference() {
+        let db = Database::open_in_memory().unwrap();
+        let (r1, r2) = two_channel_source(&db);
+        let stored: Vec<String> = db
+            .writer
+            .lock()
+            .prepare("SELECT channel_ref FROM channel_rows ORDER BY id")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(stored, [r1.clone(), r2.clone()]);
+        assert_eq!(db.get_channel_id_by_ref(&r2).unwrap().as_deref(), Some("s1:2"));
+        assert_eq!(db.get_channel_id_by_ref("x:nowhere|s:9").unwrap(), None);
+
+        let edit = |r: &str| ChannelEditInput {
+            channel_ref: r.into(), is_favorite: None, favorite_order: None, is_hidden: None,
+            custom_name: None, group_order: None, is_locked: None,
+        };
+        // A rename reaches the search row; a favourite toggle leaves it alone.
+        db.upsert_channel_edit(&ChannelEditInput { custom_name: Some("Renamed".into()), ..edit(&r1) }).unwrap();
+        assert_eq!(fts_name(&db, "s1:1"), "Renamed");
+        db.writer.lock().execute("UPDATE channels_fts SET display_name = 'marker' WHERE channel_id = 's1:1'", []).unwrap();
+        db.upsert_channel_edit(&ChannelEditInput { is_favorite: Some(true), ..edit(&r1) }).unwrap();
+        assert_eq!(fts_name(&db, "s1:1"), "marker");
+        // Clearing the custom name goes back to the provider name.
+        db.upsert_channel_edit(&ChannelEditInput { custom_name: Some(" ".into()), ..edit(&r1) }).unwrap();
+        assert_eq!(fts_name(&db, "s1:1"), "Alpha One");
+
+        // Several edits in one call, one transaction.
+        db.upsert_channel_edits(&[
+            ChannelEditInput { is_hidden: Some(true), ..edit(&r2) },
+            ChannelEditInput { custom_name: Some("Beta Renamed".into()), ..edit(&r2) },
+        ])
+        .unwrap();
+        let all = db.list_channels(true).unwrap();
+        let b = all.iter().find(|c| c.id == "s1:2").unwrap();
+        assert!(b.is_hidden && b.is_favorite == false);
+        assert_eq!(fts_name(&db, "s1:2"), "Beta Renamed");
+        assert!(db.list_channels(true).unwrap().iter().find(|c| c.id == "s1:1").unwrap().is_favorite);
+    }
+
+    #[test]
+    fn a_source_host_change_moves_its_channel_references() {
+        let db = Database::open_in_memory().unwrap();
+        let (r1, _) = two_channel_source(&db);
+        let mut src = make_test_source("s1");
+        src.display_host = "other.test".into();
+        db.upsert_source(&src).unwrap();
+        assert_eq!(db.get_channel_id_by_ref(&r1).unwrap(), None);
+        let moved = make_channel_ref(&SourceType::Xtream, "other.test", "1", "a.1", "Alpha One");
+        assert_eq!(db.get_channel_id_by_ref(&moved).unwrap().as_deref(), Some("s1:1"));
+    }
+
+    #[test]
+    fn migration_12_fills_the_references_of_existing_rows() {
+        let db = Database::open_in_memory().unwrap();
+        let (r1, r2) = two_channel_source(&db);
+        {
+            let mut w = db.writer.lock();
+            w.execute_batch("UPDATE channel_rows SET channel_ref = ''; PRAGMA user_version = 11;").unwrap();
+            migrate_conn(&mut w).unwrap();
+        }
+        assert_eq!(db.get_channel_id_by_ref(&r1).unwrap().as_deref(), Some("s1:1"));
+        assert_eq!(db.get_channel_id_by_ref(&r2).unwrap().as_deref(), Some("s1:2"));
     }
 
     #[test]
