@@ -472,6 +472,16 @@ pub struct PlayerManager {
     pending_vo_restart: AtomicU64,
 }
 
+/// Test hook (debug builds only): `ECHOSTREAM_DEBUG_AO` replaces the WASAPI audio output, and the
+/// audio device setting with it. App tests set `null`, which keeps playback at real-time pace with
+/// no sound device, so a test run neither depends on nor plays through the machine's audio output.
+fn debug_audio_output() -> Option<String> {
+    if !cfg!(debug_assertions) {
+        return None;
+    }
+    std::env::var("ECHOSTREAM_DEBUG_AO").ok().filter(|ao| !ao.trim().is_empty())
+}
+
 impl PlayerManager {
     pub fn new(
         app: AppHandle,
@@ -807,9 +817,14 @@ impl PlayerManager {
             "reconnect=1,reconnect_on_network_error=1,reconnect_delay_max=5",
         );
 
-        set_opt_warn("ao", "wasapi");
-        if settings.audio_device != "auto" && !settings.audio_device.trim().is_empty() {
-            set_opt_warn("audio-device", &settings.audio_device);
+        match debug_audio_output() {
+            Some(ao) => set_opt_warn("ao", &ao),
+            None => {
+                set_opt_warn("ao", "wasapi");
+                if settings.audio_device != "auto" && !settings.audio_device.trim().is_empty() {
+                    set_opt_warn("audio-device", &settings.audio_device);
+                }
+            }
         }
         set_opt_warn(
             "audio-exclusive",
