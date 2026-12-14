@@ -318,8 +318,9 @@ impl Database {
             crate::jobs::checkpoint("Indexing", next.max(0) as u64, end.max(0) as u64)?;
             let hi = next.saturating_add(INDEX_CHUNK).min(end);
             let mut conn = self.write_bulk()?;
+            let _perf = tracing::info_span!("perf.index_chunk", table = name, lo = next).entered();
             let tx = conn.transaction()?;
-            indexed += fill_search_chunk_tx(&tx, name, next, hi, hi >= end)? as u64;
+            indexed += fill_search_chunk_tx(&tx, name, next, hi)? as u64;
             if hi >= end {
                 tx.execute("DELETE FROM pending_index WHERE name = ?1", params![name])?;
             } else {
@@ -5512,7 +5513,7 @@ fn migrate_conn_with(conn: &mut Connection, progress: &mut dyn FnMut(i64, &'stat
             )?;
             let (Some(lo), Some(hi)) = (lo, hi) else { continue };
             if rows <= INLINE_INDEX_ROWS {
-                fill_search_chunk_tx(&tx, name, lo, hi, true)?;
+                fill_search_chunk_tx(&tx, name, lo, hi)?;
             } else {
                 tx.execute(
                     "INSERT INTO pending_index (name, next_rowid, end_rowid) VALUES (?1, ?2, ?3)",
@@ -6206,9 +6207,13 @@ fn fts_display_name(display: String, provider: &str) -> String {
     }
 }
 
-/// Search rows for M3U VOD movie rows with rowid in (`lo`, `hi`] that have none; with `last`,
-/// also each series without one (one row per series, under its first episode's rowid).
-fn fill_vod_fts_tx(tx: &rusqlite::Transaction<'_>, lo: i64, hi: i64, last: bool) -> AppResult<usize> {
+/// Search rows for M3U VOD rows with rowid in (`lo`, `hi`] that have none: each movie, and each
+/// series whose first episode is in the range (one row per series, under that episode's rowid).
+/// The series rows used to be added in one pass over the whole table with the last chunk: on a
+/// 100,000-item playlist that transaction held the writer for 211 ms in the debug build, where
+/// every other chunk took under 45 ms. Per chunk, `idx_vod_item_rows_series` answers "is this the
+/// first episode" with one index seek.
+fn fill_vod_fts_tx(tx: &rusqlite::Transaction<'_>, lo: i64, hi: i64) -> AppResult<usize> {
     let mut n = tx.execute(
         "INSERT INTO vod_fts (rowid, item_id, source_id, kind, category_id, origin, title, category_name)
          SELECT v.rowid, v.id, v.source_id, 'movie', v.category_id, 'm3u', v.title, v.category_name
@@ -6217,17 +6222,17 @@ fn fill_vod_fts_tx(tx: &rusqlite::Transaction<'_>, lo: i64, hi: i64, last: bool)
            AND NOT EXISTS (SELECT 1 FROM vod_fts f WHERE f.rowid = v.rowid)",
         params![lo, hi],
     )?;
-    if last {
-        n += tx.execute(
-            "INSERT INTO vod_fts (rowid, item_id, source_id, kind, category_id, origin, title, category_name)
-             SELECT r, series_name, source_id, 'series', category_id, 'm3u', series_name, category_name
-             FROM (SELECT MIN(rowid) AS r, series_name, source_id, category_id, category_name
-                   FROM vod_item_rows WHERE kind = 'series' AND series_name != ''
-                   GROUP BY source_id, gen, series_name)
-             WHERE NOT EXISTS (SELECT 1 FROM vod_fts f WHERE f.rowid = r)",
-            [],
-        )?;
-    }
+    n += tx.execute(
+        "INSERT INTO vod_fts (rowid, item_id, source_id, kind, category_id, origin, title, category_name)
+         SELECT v.rowid, v.series_name, v.source_id, 'series', v.category_id, 'm3u', v.series_name, v.category_name
+         FROM vod_item_rows v
+         WHERE v.rowid > ?1 AND v.rowid <= ?2 AND v.kind = 'series' AND v.series_name != ''
+           AND NOT EXISTS (SELECT 1 FROM vod_item_rows w
+                           WHERE w.source_id = v.source_id AND w.gen = v.gen AND w.kind = 'series'
+                             AND w.series_name = v.series_name AND w.rowid < v.rowid)
+           AND NOT EXISTS (SELECT 1 FROM vod_fts f WHERE f.rowid = v.rowid)",
+        params![lo, hi],
+    )?;
     Ok(n)
 }
 
@@ -6271,12 +6276,12 @@ const SEARCH_TABLES: [(&str, &str); 4] = [
     ("xtream_vod_fts", "xtream_vod_titles"),
 ];
 
-/// One chunk of a search table's refill: rows with rowid in (`lo`, `hi`]; `last` on the final one.
-fn fill_search_chunk_tx(tx: &rusqlite::Transaction<'_>, name: &str, lo: i64, hi: i64, last: bool) -> AppResult<usize> {
+/// One chunk of a search table's refill: rows with rowid in (`lo`, `hi`].
+fn fill_search_chunk_tx(tx: &rusqlite::Transaction<'_>, name: &str, lo: i64, hi: i64) -> AppResult<usize> {
     match name {
         "epg_fts" => fill_epg_fts_tx(tx, lo, hi),
         "channels_fts" => fill_channels_fts_tx(tx, lo, hi),
-        "vod_fts" => fill_vod_fts_tx(tx, lo, hi, last),
+        "vod_fts" => fill_vod_fts_tx(tx, lo, hi),
         "xtream_vod_fts" => fill_xtream_vod_fts_tx(tx, lo, hi),
         _ => Ok(0),
     }
@@ -8211,6 +8216,63 @@ mod tests {
         }
         out.push(format!("pending: {}", c.query_row("SELECT COUNT(*) FROM pending_index", [], |r| r.get::<_, i64>(0)).unwrap()));
         out
+    }
+
+    #[test]
+    fn the_m3u_vod_refill_indexes_each_series_once_chunk_by_chunk() {
+        let dir = std::env::temp_dir().join(format!("echostream_vodix_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("vodix.db");
+        {
+            let db = Database::open(&path).unwrap();
+            db.upsert_source(&make_test_source("s1")).unwrap();
+            // 2,500 rows, three refill chunks: every even rowid an episode, in series of up to 75
+            // episodes that straddle the chunk boundaries; every 50th episode has no series name
+            db.writer
+                .lock()
+                .execute_batch(
+                    "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 2500)
+                     INSERT INTO vod_item_rows (rowid, id, gen, source_id, kind, category_id, category_name, title, series_name, stream_url_enc)
+                     SELECT i, 'v' || i, 0, 's1', CASE WHEN i % 2 = 0 THEN 'series' ELSE 'movie' END,
+                            'c' || (i % 7), 'Cat ' || (i % 7), 'title ' || i,
+                            CASE WHEN i % 2 = 1 OR i % 50 = 0 THEN '' ELSE 'Show ' || (i / 150) END, x'00'
+                     FROM n;
+                     PRAGMA user_version = 13;",
+                )
+                .unwrap();
+        }
+        let db = Database::open(&path).unwrap();
+        assert_eq!(count(&db, "SELECT COUNT(*) FROM pending_index WHERE name = 'vod_fts'"), 1);
+        let rows = |sql: &str| -> Vec<(i64, String, String, String, String)> {
+            let w = db.writer.lock();
+            let mut st = w.prepare(sql).unwrap();
+            let v = st
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            v
+        };
+        // what the single pass over the whole table gave: each movie, and each named series once,
+        // under its first episode's rowid with that episode's category
+        let expected = rows(
+            "SELECT rowid, id, 'movie', title, category_id FROM vod_item_rows WHERE kind = 'movie'
+             UNION ALL
+             SELECT MIN(rowid), series_name, 'series', series_name, category_id FROM vod_item_rows
+             WHERE kind = 'series' AND series_name != '' GROUP BY source_id, gen, series_name
+             ORDER BY 1",
+        );
+        assert_eq!(expected.len(), 1250 + 17);
+        db.run_pending_index().unwrap();
+        assert_eq!(rows("SELECT rowid, item_id, kind, title, category_id FROM vod_fts ORDER BY rowid"), expected);
+        // a second run adds nothing
+        db.writer
+            .lock()
+            .execute("INSERT INTO pending_index (name, next_rowid, end_rowid) VALUES ('vod_fts', 0, 2500)", [])
+            .unwrap();
+        assert_eq!(db.run_pending_index().unwrap(), 0);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
