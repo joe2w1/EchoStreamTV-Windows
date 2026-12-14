@@ -518,3 +518,17 @@ export interface ScheduleRecordingInput {
   postPadSec?: number;
   repeatRule?: string;
 }
+
+/** The back end's start-up state while the library database is updated after an upgrade (P2-24). */
+export interface StartupStatus {
+  state: "ready" | "migrating" | "failed";
+  fromVersion: number;
+  toVersion: number;
+  /** The migration step running now (0 before the first). */
+  stepVersion: number;
+  stepName: string;
+  /** Steps started so far, of `stepsTotal`. */
+  stepIndex: number;
+  stepsTotal: number;
+  error: string | null;
+}

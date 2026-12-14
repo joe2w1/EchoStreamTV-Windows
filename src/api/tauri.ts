@@ -10,6 +10,7 @@ import type {
   DisplaySettings,
   JobEvent,
   CatalogUpdated,
+  StartupStatus,
   EditSessionInfo,
   EpgProgram,
   MultiViewPersistedState,
@@ -41,6 +42,10 @@ import type {
 } from "../types";
 
 export const api = {
+  /** Answers while the database is still being updated, unlike every command below (P2-24). */
+  startupStatus: () => invoke<StartupStatus>("startup_status"),
+  onStartupProgress: (cb: (s: StartupStatus) => void): Promise<UnlistenFn> =>
+    listen<StartupStatus>("startup-progress", (ev) => cb(ev.payload)),
   isInstallerSetupMode: () => invoke<boolean>("is_installer_setup_mode"),
   perfLaunchReady: () => invoke<void>("perf_launch_ready"),
   finishInstallerSetup: () => invoke<void>("finish_installer_setup"),

@@ -10,6 +10,7 @@ import { createQuickGuide } from "./components/QuickGuide";
 import { createSearchView } from "./components/SearchView";
 import { createSettingsDrawer } from "./components/SettingsDrawer";
 import { createSetupWizard } from "./components/SetupWizard";
+import { waitForStartup } from "./components/StartupScreen";
 import { createTitleBar } from "./components/TitleBar";
 import { createTopHud } from "./components/TopHud";
 import { createVodView } from "./components/VodView";
@@ -23,9 +24,6 @@ import { startJobTracking } from "./state/jobs";
 async function boot(): Promise<void> {
   const root = document.getElementById("app")!;
   clear(root);
-
-  const isSetup = await api.isInstallerSetupMode();
-  store.set({ installerSetupMode: isSetup });
 
   let lastInteractionAt = Date.now();
   let hudTimer: number | null = null;
@@ -54,6 +52,13 @@ async function boot(): Promise<void> {
 
   const titleBar = createTitleBar(() => void toggleFullscreen());
   root.appendChild(titleBar);
+
+  // P2-24: after an upgrade the database may still be migrating; only the title bar and the
+  // start-up screen show until it is open.
+  await waitForStartup(root);
+
+  const isSetup = await api.isInstallerSetupMode();
+  store.set({ installerSetupMode: isSetup });
 
   if (isSetup) {
     root.appendChild(createSetupWizard(true, () => {}));
