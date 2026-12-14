@@ -3294,11 +3294,18 @@ pub async fn get_settings_bundle(state: State<'_, AppState>) -> AppResult<Settin
                 .unwrap_or(Value::Null),
             last_channel_id,
             prev_channel_id,
-            active_group_preset: db.get_setting::<String>("active_group_preset")?,
+            active_group_preset: active_group_preset(&db)?,
             ui_prefs: db.get_setting::<Value>("ui_prefs")?.unwrap_or(Value::Null),
         })
     })
     .await
+}
+
+/// The category preset last applied. Hiding or showing one category stores a JSON null (no preset),
+/// which a plain `String` read rejects: the whole settings bundle failed, so after one checkbox
+/// in Category Visibility the catalogue reload and every later launch came up empty (Sprint 8).
+fn active_group_preset(db: &Database) -> AppResult<Option<String>> {
+    Ok(db.get_setting::<Option<String>>("active_group_preset")?.flatten())
 }
 
 /// `parental::require_settings_access` off the async runtime.
@@ -3880,6 +3887,23 @@ mod export_tests {
         for bad in ["", "   ", "..", ".", "C:\\", "/"] {
             assert_eq!(export_file_name(bad, fb), fb, "{bad:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod settings_bundle_tests {
+    use super::*;
+
+    #[test]
+    fn a_category_checkbox_leaves_a_readable_preset() {
+        let db = Database::open_in_memory().unwrap();
+        assert_eq!(active_group_preset(&db).unwrap(), None, "never set");
+        db.set_setting("active_group_preset", &"us").unwrap();
+        assert_eq!(active_group_preset(&db).unwrap().as_deref(), Some("us"));
+        // what set_group_hidden stores: a JSON null, which read as String failed the bundle
+        db.set_setting("active_group_preset", &Option::<String>::None).unwrap();
+        assert!(db.get_setting::<String>("active_group_preset").is_err(), "the old read");
+        assert_eq!(active_group_preset(&db).unwrap(), None);
     }
 }
 
