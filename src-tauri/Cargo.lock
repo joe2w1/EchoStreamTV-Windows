@@ -1153,6 +1153,7 @@ version = "1.7.0"
 dependencies = [
  "aes-gcm",
  "base64 0.22.1",
+ "bytes",
  "chrono",
  "criterion",
  "flate2",

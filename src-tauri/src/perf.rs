@@ -101,6 +101,52 @@ pub fn wait_launch_ready(timeout: std::time::Duration) -> bool {
     *ready
 }
 
+/// Times each poll of a future: the synchronous work between two awaits, during which the future
+/// holds a Tokio worker. When dropped (finished or aborted) it writes one `perf.task_polls` line
+/// with `polls`, `max_poll_us` and `over_10ms` (P2-19: blocking disk and database calls in the
+/// recorder and timeshift tasks).
+pub struct PollTimed<F> {
+    name: &'static str,
+    inner: std::pin::Pin<Box<F>>,
+    polls: u64,
+    max_us: u64,
+    over_10ms: u64,
+}
+
+impl<F> PollTimed<F> {
+    pub fn new(name: &'static str, inner: F) -> Self {
+        Self { name, inner: Box::pin(inner), polls: 0, max_us: 0, over_10ms: 0 }
+    }
+}
+
+impl<F: std::future::Future> std::future::Future for PollTimed<F> {
+    type Output = F::Output;
+    fn poll(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<F::Output> {
+        let t = Instant::now();
+        let r = self.inner.as_mut().poll(cx);
+        let us = t.elapsed().as_micros() as u64;
+        self.polls += 1;
+        self.max_us = self.max_us.max(us);
+        if us > 10_000 {
+            self.over_10ms += 1;
+        }
+        r
+    }
+}
+
+impl<F> Drop for PollTimed<F> {
+    fn drop(&mut self) {
+        let _s = tracing::info_span!(
+            "perf.task_polls",
+            task = self.name,
+            polls = self.polls,
+            max_poll_us = self.max_us,
+            over_10ms = self.over_10ms
+        )
+        .entered();
+    }
+}
+
 /// Installs the layer when `ECHO_PERF=1`. Call once, first thing in `run()`.
 pub fn init() {
     if std::env::var("ECHO_PERF").ok().as_deref() != Some("1") {

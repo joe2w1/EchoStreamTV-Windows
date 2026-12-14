@@ -1,3 +1,4 @@
+pub mod disk_writer;
 pub mod live_share;
 pub mod recorder;
 
@@ -229,12 +230,11 @@ impl DvrManager {
         }
 
         let mgr = Arc::clone(self);
-        tauri::async_runtime::spawn(async move {
+        tauri::async_runtime::spawn(crate::perf::PollTimed::new("recorder", async move {
             let rec_id = item.id.clone();
             let file_path = PathBuf::from(&item.file_path);
             let db_progress = Arc::clone(&mgr.db);
             let rec_id_progress = rec_id.clone();
-            let mut last_db_sync = 0u64;
 
             // The stored URL may carry playlist headers as a pipe suffix (P1-32).
             let stream = crate::parsers::m3u::parse_pipe_headers(&item.stream_url);
@@ -249,16 +249,9 @@ impl DvrManager {
                 item.bytes_written,
                 stop_flag,
                 Arc::clone(&mgr.live_share),
-                |total_bytes| {
-                    if total_bytes.saturating_sub(last_db_sync) >= 512 * 1024 {
-                        last_db_sync = total_bytes;
-                        let _ = db_progress.update_recording_progress(
-                            &rec_id_progress,
-                            "recording",
-                            total_bytes,
-                            "",
-                        );
-                    }
+                // On the recording's writer thread, every 5 s after a flush (P2-19).
+                move |total_bytes| {
+                    let _ = db_progress.update_recording_progress(&rec_id_progress, "recording", total_bytes, "");
                 },
             )
             .await;
@@ -271,17 +264,17 @@ impl DvrManager {
                 "done"
             };
 
-            let _ = mgr.db.update_recording_progress(
-                &rec_id,
-                final_state,
-                res.bytes,
-                &res.note,
-            );
+            let db = Arc::clone(&mgr.db);
+            let (id, note) = (rec_id.clone(), res.note.clone());
+            let _ = tauri::async_runtime::spawn_blocking(move || {
+                db.update_recording_progress(&id, final_state, res.bytes, &note)
+            })
+            .await;
             // Only now is the job finished: the file is flushed and closed and the final state
             // written, so a waiting stop/delete/shutdown can rely on both (P1-20).
             mgr.active.lock().remove(&rec_id);
             let _ = done_tx.send(true);
-        });
+        }));
     }
 
     /// Asks an active job to stop and waits until it has finished (file closed, final state
