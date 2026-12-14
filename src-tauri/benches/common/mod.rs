@@ -6,7 +6,6 @@
 #[path = "../../tests/fixtures/gen.rs"]
 pub mod gen;
 
-use std::collections::HashSet;
 use std::io::BufReader;
 use std::path::PathBuf;
 
@@ -89,15 +88,22 @@ pub fn xmltv_file(dir: &PathBuf, size: gen::Size) -> PathBuf {
     path
 }
 
-/// The app's import path: batches of 5,000 into a new generation, then the flip (P1-01, P2-08).
+/// The app's import path: the source's channel keys, batches of 5,000 into a new generation,
+/// then the flip (P1-01, P2-08, P2-23).
 pub fn import_epg(db: &Database, xml: &PathBuf, size: gen::Size) -> usize {
-    let allowed: HashSet<String> = gen::tvg_ids(size).into_iter().collect();
+    let keys = db.epg_channel_keys_for_source(SID).expect("channel keys");
+    import_epg_with(db, xml, size, &keys)
+}
+
+/// `import_epg` with the given keys (`ChannelKeys::from_allowed` gives the matching before
+/// P2-23: every matching display name gets its own copy).
+pub fn import_epg_with(db: &Database, xml: &PathBuf, _size: gen::Size, keys: &xmltv::ChannelKeys) -> usize {
     let reader = BufReader::new(std::fs::File::open(xml).expect("open guide"));
     let g = db.begin_epg_stage(SID).expect("stage");
-    xmltv::parse_xmltv_stream(
+    xmltv::parse_xmltv_stream_keyed(
         SID,
         reader,
-        &allowed,
+        keys,
         gen::T0_MS - 7 * 86_400_000,
         gen::T0_MS + 30 * 86_400_000,
         5000,

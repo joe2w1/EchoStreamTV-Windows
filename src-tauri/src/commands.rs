@@ -723,7 +723,7 @@ async fn epg_sync_job(
     let allowed = match run_blocking({
         let db = Arc::clone(&db);
         let sid = source_id.clone();
-        move || db.loaded_tvg_ids_for_source(&sid)
+        move || db.epg_channel_keys_for_source(&sid)
     })
     .await
     {
@@ -741,7 +741,7 @@ async fn epg_sync_job(
         "EPG sync starting for '{}': {} (allowed_ids={})",
         source_name,
         xmltv_url.trim(),
-        allowed.len()
+        allowed.allowed.len()
     ));
 
     let mut req = http.get(xmltv_url.trim());
@@ -782,7 +782,7 @@ async fn epg_sync_job(
     // keeps it (P1-01, P2-08).
     let staged = run_blocking(move || {
         let gen = db_for_epg.begin_epg_stage(&sid)?;
-        let res = xmltv::parse_xmltv_stream(&sid, reader, &allowed, win_start, win_end, 5000, |batch| {
+        let res = xmltv::parse_xmltv_stream_keyed(&sid, reader, &allowed, win_start, win_end, 5000, |batch| {
             crate::jobs::check()?; // Cancel lands between batches
             db_for_epg.stage_epg_batch(gen, batch)
         });
