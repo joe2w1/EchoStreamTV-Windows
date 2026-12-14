@@ -1,5 +1,6 @@
 import { api } from "../api/tauri";
 import logoIcon from "../assets/logo-icon.png";
+import { openSettingsDrawer } from "../state/navigation";
 import { store } from "../state/store";
 import { earliestExpiringSource, expiryBadgeText } from "../utils/accountExpiry";
 import { el } from "../utils/dom";
@@ -68,9 +69,7 @@ export function createTitleBar(onToggleFullscreen: () => void): HTMLElement {
       expiryBadge.textContent = expiryBadgeText(expiring.expiryEpoch);
       expiryBadge.classList.remove("hidden");
       expiryBadge.onclick = () =>
-        openAccountExpiryModal(expiring, () =>
-          store.set({ drawerOpen: true, settingsTab: "account" })
-        );
+        openAccountExpiryModal(expiring, () => void openSettingsDrawer("account"));
     } else {
       expiryBadge.classList.add("hidden");
       expiryBadge.onclick = null;

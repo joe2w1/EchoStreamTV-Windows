@@ -15,6 +15,7 @@ export type ShortcutAction =
   | "volumeDown"
   | "favorite"
   | "safeZone"
+  | "stopVod"
   | "back";
 
 export interface ShortcutMeta {
@@ -40,6 +41,8 @@ export const SHORTCUT_DEFS: ShortcutMeta[] = [
   { action: "volumeDown", label: "Volume Down", defaultKey: "Minus" },
   { action: "favorite", label: "Toggle Favorite", defaultKey: "KeyB" },
   { action: "safeZone", label: "Toggle 5% Safe-Zone Grid", defaultKey: "KeyS" },
+  // P3-21: was a fixed KeyS, which also toggled the safe-zone grid's key during VOD playback.
+  { action: "stopVod", label: "Stop VOD (back to details)", defaultKey: "KeyX" },
   { action: "back", label: "Back / Close Overlay", defaultKey: "Escape" },
 ];
 
