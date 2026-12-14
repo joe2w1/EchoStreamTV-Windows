@@ -3325,8 +3325,29 @@ pub async fn reset_unreadable_vault_key() -> AppResult<()> {
     run_blocking(crate::security::vault::reset_unreadable_db_key).await
 }
 
+/// Test hook (debug builds only): `ECHOSTREAM_DEBUG_FAIL_SETTINGS_BUNDLE=N` makes the first N
+/// `get_settings_bundle` calls fail, so the boot error screen and its Retry can be tested (P3-17).
+fn debug_fail_settings_bundle() -> bool {
+    if !cfg!(debug_assertions) {
+        return false;
+    }
+    static FAILED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let Some(n) = std::env::var("ECHOSTREAM_DEBUG_FAIL_SETTINGS_BUNDLE")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+    else {
+        return false;
+    };
+    FAILED.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < n
+}
+
 #[tauri::command]
 pub async fn get_settings_bundle(state: State<'_, AppState>) -> AppResult<SettingsBundle> {
+    if debug_fail_settings_bundle() {
+        return Err(AppError::Invalid(
+            "debug: settings bundle failure (ECHOSTREAM_DEBUG_FAIL_SETTINGS_BUNDLE)".into(),
+        ));
+    }
     let db = Arc::clone(&state.db);
     let zap_book = Arc::clone(&state.zap_book);
     run_blocking(move || {

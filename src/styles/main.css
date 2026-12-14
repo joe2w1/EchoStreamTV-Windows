@@ -149,6 +149,18 @@ body.is-fullscreen.hud-hidden .titlebar {
   gap: 14px;
 }
 
+/* P3-17: during boot the splash covers the page (below the title bar) until settings load. */
+.boot-splash-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 550;
+  background: radial-gradient(circle at 25% 20%, #0b192c 0%, #04070d 65%);
+}
+
+.boot-error .startup-detail {
+  word-break: break-word;
+}
+
 .boot-splash-logo {
   height: 44px;
   width: auto;

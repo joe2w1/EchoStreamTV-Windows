@@ -13,6 +13,7 @@ export async function waitForStartup(root: HTMLElement): Promise<void> {
   const first = await api.startupStatus().catch(() => null);
   if (!first || first.state === "ready") return;
 
+  document.querySelector(".boot-splash")?.remove();
   const screen = el("div", "startup-screen");
   screen.setAttribute("role", "status");
   screen.setAttribute("aria-live", "polite");

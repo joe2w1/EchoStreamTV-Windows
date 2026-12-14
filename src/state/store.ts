@@ -497,7 +497,7 @@ class Store {
    * the top of the list in its own order; `channelsPartial` is set until the full list lands.
    * The promise resolves once the full list is in the store.
    */
-  async reloadCatalogData(opts: { firstWindow?: boolean } = {}): Promise<void> {
+  async reloadCatalogData(opts: { firstWindow?: boolean; includeSettings?: boolean } = {}): Promise<void> {
     this.lastCatalogReloadAt = Date.now();
     const activeChannelId = this.state.currentChannelId ?? this.state.telemetry.channelId;
     const fullList = api.listChannels(false);
@@ -509,7 +509,8 @@ class Store {
       api.listRecentChannelIds(40),
       api.listReminders(),
       api.listRecordings().catch(() => [] as RecordingItem[]),
-      api.getSettingsBundle(),
+      // At boot the settings were just loaded by `hydrateSettingsAndPrefs`: reuse them (P3-18).
+      opts.includeSettings === false ? Promise.resolve(this.settingsFromState()) : api.getSettingsBundle(),
     ]);
     rest.catch(() => {});
     const sel0 = this.state.selectedGroupId;
@@ -553,6 +554,21 @@ class Store {
     }
     const [sources, r, channels] = await Promise.all([liveSources, rest, fullList]);
     this.applyCatalog([sources, ...r], channels, false, activeChannelId);
+  }
+
+  /** The settings already in the store, in the shape `get_settings_bundle` returns (P3-18). */
+  private settingsFromState(): SettingsBundle {
+    const s = this.state;
+    return {
+      playback: s.playback,
+      display: s.display,
+      nameCleanup: s.nameCleanup,
+      keybindings: s.keybindings,
+      lastChannelId: s.currentChannelId,
+      prevChannelId: s.prevChannelId,
+      activeGroupPreset: s.uiPrefs.activeGroupPreset ?? null,
+      uiPrefs: s.uiPrefs,
+    };
   }
 
   /** The selection `applyCatalog` will keep for these categories and settings. */

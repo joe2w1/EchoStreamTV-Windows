@@ -19,11 +19,19 @@ import { vodContinuity } from "./state/vodContinuity";
 import type { ChannelItem, ReminderItem, VodTitle } from "./types";
 import { dayNumber, earliestExpiringSource } from "./utils/accountExpiry";
 import { clear, el, showToast } from "./utils/dom";
+import { errorMessage } from "./utils/scrub";
 import { startJobTracking } from "./state/jobs";
 
 async function boot(): Promise<void> {
   const root = document.getElementById("app")!;
+  // P3-17: the splash stays over the page until the settings are loaded (the start-up screen of
+  // a library upgrade, the setup wizard or a boot error take its place).
+  const splash = root.querySelector<HTMLElement>(".boot-splash");
   clear(root);
+  if (splash) {
+    splash.classList.add("boot-splash-overlay");
+    document.body.appendChild(splash);
+  }
 
   let lastInteractionAt = Date.now();
   let hudTimer: number | null = null;
@@ -61,6 +69,7 @@ async function boot(): Promise<void> {
   store.set({ installerSetupMode: isSetup });
 
   if (isSetup) {
+    removeBootSplash();
     root.appendChild(createSetupWizard(true, () => {}));
     const toast = el("div", "toast glass-pill hidden");
     toast.id = "toast";
@@ -69,6 +78,7 @@ async function boot(): Promise<void> {
   }
 
   await store.hydrateSettingsAndPrefs();
+  removeBootSplash();
 
   const tuneChannel = async (channelId: string) => {
     const ch = store.getChannelById(channelId);
@@ -263,7 +273,7 @@ async function boot(): Promise<void> {
     openAccountExpiryModal(expiring, () => store.set({ drawerOpen: true, settingsTab: "account" }));
   };
 
-  await store.reloadCatalogData({ firstWindow: true });
+  await store.reloadCatalogData({ firstWindow: true, includeSettings: false });
   // Launch time (P2-21): the backend closes its `perf.launch` span once the list has painted.
   requestAnimationFrame(() => requestAnimationFrame(() => void api.perfLaunchReady().catch(() => {})));
   maybeWarnAccountExpiry();
@@ -826,4 +836,42 @@ async function boot(): Promise<void> {
   }, 1000);
 }
 
-void boot();
+function removeBootSplash(): void {
+  document.querySelector(".boot-splash")?.remove();
+}
+
+/**
+ * Replaces the page with an error screen when start-up fails (P3-17), instead of leaving a blank
+ * window. Retry reloads the page; the title bar stays so the window can still be moved and closed.
+ */
+function renderBootError(err: unknown): void {
+  const message = errorMessage(err);
+  console.error("EchoStreamTV failed to start:", message);
+  removeBootSplash();
+  document.body.classList.remove("starting-up");
+  const root = document.getElementById("app")!;
+  const titleBar = root.querySelector(".titlebar");
+  clear(root);
+  if (titleBar) root.appendChild(titleBar);
+  const screen = el("div", "startup-screen boot-error");
+  screen.setAttribute("role", "alert");
+  const card = el("div", "startup-card");
+  const retry = el("button", "btn-primary", "Retry") as HTMLButtonElement;
+  retry.onclick = () => window.location.reload();
+  card.append(
+    el("h1", "startup-title", "EchoStreamTV could not start"),
+    el("p", "startup-detail", message),
+    el("p", "startup-note", "Try again. If this keeps happening, restart EchoStreamTV."),
+    retry
+  );
+  screen.appendChild(card);
+  root.appendChild(screen);
+  window.setTimeout(() => retry.focus(), 0);
+}
+
+// Promise rejections nobody handled: logged (scrubbed) instead of vanishing (P3-17).
+window.addEventListener("unhandledrejection", (e) => {
+  console.error("Unhandled rejection:", errorMessage(e.reason));
+});
+
+boot().catch(renderBootError);
