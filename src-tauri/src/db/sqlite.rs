@@ -2332,6 +2332,42 @@ impl Database {
         Ok(())
     }
 
+    /// Marks the copies of a title listed more than once in a staged Xtream list (P2-14): the
+    /// rows are read in id order off the writer, and only the copies are written, a thousand a
+    /// transaction, so the writer is held for milliseconds.
+    fn mark_xtream_vod_duplicates(&self, source_id: &str, is_series: i64, gen: i64) -> AppResult<usize> {
+        let dups: Vec<i64> = {
+            let conn = self.read_conn();
+            let mut stmt = conn.prepare_cached(
+                "SELECT rowid, id FROM xtream_vod_titles WHERE source_id = ?1 AND is_series = ?2 AND gen = ?3
+                 ORDER BY id, order_index, rowid",
+            )?;
+            let mut prev: Option<String> = None;
+            let mut out = Vec::new();
+            for row in stmt.query_map(params![source_id, is_series, gen], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))? {
+                let (rowid, id) = row?;
+                if prev.as_deref() == Some(id.as_str()) {
+                    out.push(rowid);
+                } else {
+                    prev = Some(id);
+                }
+            }
+            out
+        };
+        for chunk in dups.chunks(1000) {
+            let mut conn = self.write_bulk()?;
+            let tx = conn.transaction()?;
+            {
+                let mut upd = tx.prepare_cached("UPDATE xtream_vod_titles SET dup = 1 WHERE rowid = ?1")?;
+                for rowid in chunk {
+                    upd.execute(params![rowid])?;
+                }
+            }
+            tx.commit()?;
+        }
+        Ok(dups.len())
+    }
+
     /// Makes generation `gen` the list of one source and kind in one small transaction: its
     /// categories, the active generation, the sync time and the stored count. Returns the
     /// previous generation, for `delete_xtream_vod_gen` (P2-09).
@@ -2344,6 +2380,8 @@ impl Database {
         synced_at_ms: i64,
     ) -> AppResult<i64> {
         let is_series_i = is_series as i32;
+        // The staged list is complete: mark its repeated titles (P2-14).
+        self.mark_xtream_vod_duplicates(source_id, is_series_i as i64, gen)?;
         // Titles counted before the writer is taken: the new generation is complete and the
         // one shown cannot change meanwhile (one import per list at a time, P2-05), so the flip
         // only moves the stored count by the difference (P2-03).
@@ -2959,7 +2997,244 @@ impl Database {
         Ok(out)
     }
 
+    /// One page of an Xtream VOD list (P2-14): filtered, sorted and cut in SQL on the stored sort
+    /// keys, with the matching count. Across all categories a title listed twice shows once, at
+    /// its first copy a language filter keeps.
     pub fn list_xtream_vod_titles_filtered(
+        &self,
+        source_id: &str,
+        category_id: &str,
+        is_series: bool,
+        languages: &[String],
+        sort_by: &str,
+        limit: usize,
+        offset: usize,
+    ) -> AppResult<VodTitlePage> {
+        let conn = self.read_conn();
+        let is_series_i = is_series as i32;
+        let all_cats = category_id.is_empty() || category_id == "all";
+        let allowed_langs = vod_languages::expand_allowed_languages(languages);
+        let gen: i64 = conn
+            .query_row(
+                "SELECT CASE ?2 WHEN 0 THEN active_movie_gen ELSE active_series_gen END FROM sources WHERE id = ?1",
+                params![source_id, is_series_i],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or(0);
+        let allowed: Option<String> = if allowed_langs.is_empty() {
+            None
+        } else {
+            let mut ids: Vec<String> = Vec::new();
+            let mut cstmt = conn.prepare_cached(
+                "SELECT id, name FROM xtream_vod_categories WHERE source_id = ?1 AND is_series = ?2",
+            )?;
+            for r in cstmt.query_map(params![source_id, is_series_i], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+                let (cid, cname) = r?;
+                if vod_languages::shows(&cname, &allowed_langs) {
+                    ids.push(cid);
+                }
+            }
+            Some(serde_json::to_string(&ids)?)
+        };
+
+        let mut filter = String::from("t.source_id = :sid AND t.is_series = :ser AND t.gen = :gen");
+        if !all_cats {
+            filter.push_str(" AND t.category_id = :cat");
+        }
+        if allowed.is_some() {
+            filter.push_str(" AND t.category_id IN (SELECT value FROM json_each(:allowed))");
+        }
+        if all_cats {
+            // `+e.order_index` keeps that term out of the index choice, so the copy is found by
+            // primary-key seeks (category, id), not by walking the category's earlier titles.
+            filter.push_str(if allowed.is_some() {
+                " AND (t.dup = 0 OR NOT EXISTS (
+                     SELECT 1 FROM xtream_vod_titles e
+                     WHERE e.source_id = t.source_id AND e.is_series = t.is_series AND e.gen = t.gen
+                       AND e.category_id IN (SELECT value FROM json_each(:allowed))
+                       AND e.id = t.id AND +e.order_index < t.order_index))"
+            } else {
+                " AND t.dup = 0"
+            });
+        }
+        // The same orders `sort_vod_titles` gave: in SQLite NULL sorts first, so a descending
+        // key already puts titles without one last.
+        let order = match sort_by {
+            "az" => "t.sort_name, t.order_index",
+            "za" => "t.sort_name DESC, t.order_index",
+            "year_desc" => "t.year_int DESC, t.order_index",
+            "year_asc" => "t.year_int IS NULL, t.year_int, t.order_index",
+            "rating_desc" => "t.rating_num DESC, t.order_index",
+            "recent" => "t.added_int DESC, t.order_index",
+            _ => "t.order_index",
+        };
+        let mut args: Vec<(&str, &dyn rusqlite::ToSql)> = vec![(":sid", &source_id), (":ser", &is_series_i), (":gen", &gen)];
+        if !all_cats {
+            args.push((":cat", &category_id));
+        }
+        if let Some(a) = &allowed {
+            args.push((":allowed", a));
+        }
+        let total: i64 = conn
+            .prepare_cached(&format!("SELECT COUNT(*) FROM xtream_vod_titles t WHERE {filter}"))?
+            .query_row(args.as_slice(), |r| r.get(0))?;
+        let lim: i64 = if limit == 0 { -1 } else { limit as i64 };
+        let off = offset as i64;
+        args.push((":lim", &lim));
+        args.push((":off", &off));
+        let mut stmt = conn.prepare_cached(&format!(
+            "SELECT t.id, t.name, t.poster, t.rating, t.year, t.ext, t.plot, t.category_id, t.added
+             FROM xtream_vod_titles t WHERE {filter} ORDER BY {order} LIMIT :lim OFFSET :off"
+        ))?;
+        let items = stmt
+            .query_map(args.as_slice(), |r| {
+                Ok(VodTitle {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    poster: r.get(2)?,
+                    rating: r.get(3)?,
+                    year: r.get(4)?,
+                    ext: r.get(5)?,
+                    plot: r.get(6)?,
+                    is_series,
+                    category_id: r.get(7)?,
+                    added: r.get(8)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(VodTitlePage { items, total: total as usize, stale: false })
+    }
+
+    /// One page of an M3U VOD list (P2-14). Movies are filtered, sorted and cut in SQL on the
+    /// stored sort keys; series are grouped by name in SQL (one row per series, not per
+    /// episode) and the groups sorted and cut here.
+    pub fn list_m3u_vod_titles_filtered(
+        &self,
+        source_id: &str,
+        category_id: &str,
+        is_series: bool,
+        languages: &[String],
+        sort_by: &str,
+        limit: usize,
+        offset: usize,
+    ) -> AppResult<VodTitlePage> {
+        let conn = self.read_conn();
+        let all_cats = category_id.is_empty() || category_id == "all";
+        let allowed_langs = vod_languages::expand_allowed_languages(languages);
+        let kind = if is_series { "series" } else { "movie" };
+        let gen: i64 = conn
+            .query_row("SELECT active_m3u_vod_gen FROM sources WHERE id = ?1", params![source_id], |r| r.get(0))
+            .optional()?
+            .unwrap_or(0);
+        // A language filter keeps whole categories: the category ids whose names it shows.
+        let allowed: Option<String> = if allowed_langs.is_empty() {
+            None
+        } else {
+            let cats: Vec<String> = conn
+                .prepare_cached("SELECT DISTINCT category_id FROM vod_item_rows WHERE source_id = ?1 AND gen = ?2 AND kind = ?3")?
+                .query_map(params![source_id, gen, kind], |r| r.get(0))?
+                .collect::<Result<_, _>>()?;
+            let mut name_of = conn.prepare_cached(
+                "SELECT category_name FROM vod_item_rows WHERE source_id = ?1 AND gen = ?2 AND kind = ?3 AND category_id = ?4 LIMIT 1",
+            )?;
+            let mut ids = Vec::new();
+            for cid in cats {
+                let name: String = name_of.query_row(params![source_id, gen, kind, cid], |r| r.get(0))?;
+                if vod_languages::shows(&name, &allowed_langs) {
+                    ids.push(cid);
+                }
+            }
+            Some(serde_json::to_string(&ids)?)
+        };
+        let mut filter = String::from("r.source_id = :sid AND r.gen = :gen AND r.kind = :kind");
+        if !all_cats {
+            filter.push_str(" AND r.category_id = :cat");
+        }
+        if allowed.is_some() {
+            filter.push_str(" AND r.category_id IN (SELECT value FROM json_each(:allowed))");
+        }
+        let mut args: Vec<(&str, &dyn rusqlite::ToSql)> = vec![(":sid", &source_id), (":gen", &gen), (":kind", &kind)];
+        if !all_cats {
+            args.push((":cat", &category_id));
+        }
+        if let Some(a) = &allowed {
+            args.push((":allowed", a));
+        }
+
+        if is_series {
+            let mut stmt = conn.prepare_cached(&format!(
+                "SELECT r.series_name, MAX(r.poster_url), MAX(r.year), MIN(r.ext), MAX(r.category_id), MIN(r.rowid)
+                 FROM vod_item_rows r WHERE {filter}
+                 GROUP BY r.series_name"
+            ))?;
+            let mut raw: Vec<(i32, VodTitle)> = stmt
+                .query_map(args.as_slice(), |r| {
+                    let name: String = r.get(0)?;
+                    Ok((
+                        r.get::<_, i32>(5)?,
+                        VodTitle {
+                            id: name.clone(),
+                            name,
+                            poster: r.get(1)?,
+                            rating: String::new(),
+                            year: r.get(2)?,
+                            ext: r.get(3)?,
+                            plot: String::new(),
+                            is_series: true,
+                            category_id: r.get(4)?,
+                            added: String::new(),
+                        },
+                    ))
+                })?
+                .collect::<Result<_, _>>()?;
+            sort_vod_groups(&mut raw, sort_by);
+            let total = raw.len();
+            let take_n = if limit == 0 { usize::MAX } else { limit };
+            let items = raw.into_iter().skip(offset).take(take_n).map(|(_, item)| item).collect();
+            return Ok(VodTitlePage { items, total, stale: false });
+        }
+
+        // M3U movies carry no rating or added time: those orders keep the list order, as before.
+        let order = match sort_by {
+            "az" => "r.sort_name, r.rowid",
+            "za" => "r.sort_name DESC, r.rowid",
+            "year_desc" => "r.year_int DESC, r.rowid",
+            "year_asc" => "r.year_int IS NULL, r.year_int, r.rowid",
+            _ => "r.rowid",
+        };
+        let total: i64 = conn
+            .prepare_cached(&format!("SELECT COUNT(*) FROM vod_item_rows r WHERE {filter}"))?
+            .query_row(args.as_slice(), |r| r.get(0))?;
+        let lim: i64 = if limit == 0 { -1 } else { limit as i64 };
+        let off = offset as i64;
+        args.push((":lim", &lim));
+        args.push((":off", &off));
+        let mut stmt = conn.prepare_cached(&format!(
+            "SELECT r.id, r.title, r.poster_url, r.year, r.ext, r.category_id
+             FROM vod_item_rows r WHERE {filter} ORDER BY {order} LIMIT :lim OFFSET :off"
+        ))?;
+        let items = stmt
+            .query_map(args.as_slice(), |r| {
+                Ok(VodTitle {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    poster: r.get(2)?,
+                    rating: String::new(),
+                    year: r.get(3)?,
+                    ext: r.get(4)?,
+                    plot: String::new(),
+                    is_series: false,
+                    category_id: r.get(5)?,
+                    added: String::new(),
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(VodTitlePage { items, total: total as usize, stale: false })
+    }
+
+    #[cfg(test)]
+    fn list_xtream_vod_titles_reference(
         &self,
         source_id: &str,
         category_id: &str,
@@ -3079,7 +3354,8 @@ impl Database {
         Ok(VodTitlePage { items, total, stale: false })
     }
 
-    pub fn list_m3u_vod_titles_filtered(
+    #[cfg(test)]
+    fn list_m3u_vod_titles_reference(
         &self,
         source_id: &str,
         category_id: &str,
@@ -4407,6 +4683,11 @@ fn migrate_conn(conn: &mut Connection) -> AppResult<()> {
             plot TEXT NOT NULL DEFAULT '',
             added TEXT NOT NULL DEFAULT '',
             order_index INTEGER NOT NULL DEFAULT 0,
+            sort_name TEXT NOT NULL DEFAULT '',
+            year_int INTEGER,
+            rating_num REAL,
+            added_int INTEGER,
+            dup INTEGER NOT NULL DEFAULT 0,
             PRIMARY KEY (source_id, is_series, gen, category_id, id)
         );
 
@@ -4904,6 +5185,64 @@ fn migrate_conn(conn: &mut Connection) -> AppResult<()> {
         )?;
         tx.commit()?;
     }
+    if user_version < 13 {
+        let _perf = tracing::info_span!("perf.migration", version = 13u64).entered();
+        // VOD lists are filtered, sorted and cut in SQL (P2-14): each title keeps its sort keys,
+        // indexed for the orders the list offers.
+        let tx = conn.transaction()?;
+        let has = |table: &str, col: &str| -> AppResult<bool> {
+            Ok(tx
+                .prepare("SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2")?
+                .exists(params![table, col])?)
+        };
+        for (col, ty) in [
+            ("sort_name", "TEXT NOT NULL DEFAULT ''"),
+            ("year_int", "INTEGER"),
+            ("rating_num", "REAL"),
+            ("added_int", "INTEGER"),
+            ("dup", "INTEGER NOT NULL DEFAULT 0"),
+        ] {
+            if !has("xtream_vod_titles", col)? {
+                tx.execute_batch(&format!("ALTER TABLE xtream_vod_titles ADD COLUMN {col} {ty};"))?;
+            }
+        }
+        for (col, ty) in [("sort_name", "TEXT NOT NULL DEFAULT ''"), ("year_int", "INTEGER")] {
+            if !has("vod_item_rows", col)? {
+                tx.execute_batch(&format!("ALTER TABLE vod_item_rows ADD COLUMN {col} {ty};"))?;
+            }
+        }
+        {
+            let rows: Vec<(i64, String, String, String, String)> = tx
+                .prepare("SELECT rowid, name, year, rating, added FROM xtream_vod_titles")?
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?
+                .collect::<Result<_, _>>()?;
+            let mut upd = tx.prepare(
+                "UPDATE xtream_vod_titles SET sort_name = ?2, year_int = ?3, rating_num = ?4, added_int = ?5 WHERE rowid = ?1",
+            )?;
+            for (rowid, name, year, rating, added) in rows {
+                let k = VodSortKeys::of(&name, &year, &rating, &added);
+                upd.execute(params![rowid, k.name, k.year, k.rating, k.added])?;
+            }
+            let rows: Vec<(i64, String, String, String, String)> = tx
+                .prepare("SELECT rowid, kind, title, series_name, year FROM vod_item_rows")?
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?
+                .collect::<Result<_, _>>()?;
+            let mut upd = tx.prepare("UPDATE vod_item_rows SET sort_name = ?2, year_int = ?3 WHERE rowid = ?1")?;
+            for (rowid, kind, title, series, year) in rows {
+                upd.execute(params![rowid, m3u_vod_sort_name(&kind, &title, &series), parse_year_prefix(&year)])?;
+            }
+        }
+        tx.execute_batch(VOD_SORT_INDEXES_DDL)?;
+        let lists: Vec<(String, i64, i64)> = tx
+            .prepare("SELECT DISTINCT source_id, is_series, gen FROM xtream_vod_titles")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<Result<_, _>>()?;
+        for (sid, is_series, gen) in lists {
+            mark_xtream_vod_duplicates_tx(&tx, &sid, is_series, gen)?;
+        }
+        tx.execute_batch("PRAGMA user_version = 13;")?;
+        tx.commit()?;
+    }
     // Needs the vault key, so it is not part of a versioned step: a key that cannot be read
     // leaves the plain text in place until the next start instead of failing the open.
     let _ = encrypt_plaintext_recording_urls(conn);
@@ -5028,8 +5367,9 @@ fn insert_xtream_vod_titles_tx(
     let is_series_i = is_series as i32;
     let mut ins = tx.prepare_cached(
         "INSERT OR IGNORE INTO xtream_vod_titles
-         (source_id, is_series, gen, category_id, id, name, poster, rating, year, ext, plot, added, order_index)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+         (source_id, is_series, gen, category_id, id, name, poster, rating, year, ext, plot, added, order_index,
+          sort_name, year_int, rating_num, added_int)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
     )?;
     let mut fts_ins = tx.prepare_cached("INSERT INTO xtream_vod_fts (rowid, title, category_name) VALUES (?1, ?2, ?3)")?;
     let mut find = tx.prepare_cached(
@@ -5038,13 +5378,15 @@ fn insert_xtream_vod_titles_tx(
     )?;
     let mut upd = tx.prepare_cached(
         "UPDATE xtream_vod_titles
-         SET name = ?2, poster = ?3, rating = ?4, year = ?5, ext = ?6, plot = ?7, added = ?8, order_index = ?9
+         SET name = ?2, poster = ?3, rating = ?4, year = ?5, ext = ?6, plot = ?7, added = ?8, order_index = ?9,
+             sort_name = ?10, year_int = ?11, rating_num = ?12, added_int = ?13
          WHERE rowid = ?1",
     )?;
     let mut fts_upd = tx.prepare_cached("UPDATE xtream_vod_fts SET title = ?2, category_name = ?3 WHERE rowid = ?1")?;
     for (idx, t) in titles.iter().enumerate() {
         let order = (start_order + idx) as i32;
         let cname = cat_names.get(&t.category_id).map(String::as_str).unwrap_or("");
+        let keys = VodSortKeys::of(&t.name, &t.year, &t.rating, &t.added);
         let added = ins.execute(params![
             source_id,
             is_series_i,
@@ -5059,12 +5401,19 @@ fn insert_xtream_vod_titles_tx(
             t.plot,
             t.added,
             order,
+            keys.name,
+            keys.year,
+            keys.rating,
+            keys.added,
         ])?;
         if added == 1 {
             fts_ins.execute(params![tx.last_insert_rowid(), t.name, cname])?;
         } else {
             let rowid: i64 = find.query_row(params![source_id, is_series_i, gen, t.category_id, t.id], |r| r.get(0))?;
-            upd.execute(params![rowid, t.name, t.poster, t.rating, t.year, t.ext, t.plot, t.added, order])?;
+            upd.execute(params![
+                rowid, t.name, t.poster, t.rating, t.year, t.ext, t.plot, t.added, order, keys.name, keys.year,
+                keys.rating, keys.added,
+            ])?;
             fts_upd.execute(params![rowid, t.name, cname])?;
         }
     }
@@ -5368,14 +5717,56 @@ fn parse_year_prefix(y: &str) -> Option<i32> {
     head.parse::<i32>().ok().filter(|&v| v > 1800)
 }
 
+fn parse_rating(r: &str) -> Option<f64> {
+    r.trim().parse::<f64>().ok().filter(|v| v.is_finite() && *v > 0.0)
+}
+
+fn parse_added(a: &str) -> Option<i64> {
+    a.trim().parse::<i64>().ok().filter(|&v| v > 0)
+}
+
+/// A VOD title's sort keys, stored with it so a page is sorted and cut in SQL (P2-14): the
+/// name lower-cased in Rust (SQLite's BINARY order of UTF-8 is code-point order, as Rust's
+/// `String` order is), and the year, rating and added time as the list sorted them before.
+struct VodSortKeys {
+    name: String,
+    year: Option<i32>,
+    rating: Option<f64>,
+    added: Option<i64>,
+}
+
+impl VodSortKeys {
+    fn of(name: &str, year: &str, rating: &str, added: &str) -> Self {
+        Self { name: name.to_lowercase(), year: parse_year_prefix(year), rating: parse_rating(rating), added: parse_added(added) }
+    }
+}
+
+/// An M3U VOD row's sort name: its title, or for an episode its series name, lower-cased (P2-14).
+fn m3u_vod_sort_name(kind: &str, title: &str, series_name: &str) -> String {
+    if kind == "series" { series_name.to_lowercase() } else { title.to_lowercase() }
+}
+
+/// Sorts M3U series groups (P2-14): each group has a name and a year; rating and added time
+/// are empty, so those orders keep the list order, as `sort_vod_titles` did.
+fn sort_vod_groups(items: &mut [(i32, VodTitle)], sort_by: &str) {
+    match sort_by {
+        "az" => items.sort_by_cached_key(|(ord, t)| (t.name.to_lowercase(), *ord)),
+        "za" => items.sort_by_cached_key(|(ord, t)| (std::cmp::Reverse(t.name.to_lowercase()), *ord)),
+        "year_desc" => items.sort_by_cached_key(|(ord, t)| {
+            let y = parse_year_prefix(&t.year);
+            (y.is_none(), std::cmp::Reverse(y.unwrap_or(0)), *ord)
+        }),
+        "year_asc" => items.sort_by_cached_key(|(ord, t)| {
+            let y = parse_year_prefix(&t.year);
+            (y.is_none(), y.unwrap_or(i32::MAX), *ord)
+        }),
+        _ => items.sort_by_key(|(ord, _)| *ord),
+    }
+}
+
+#[cfg(test)]
 fn sort_vod_titles(items: &mut [(i32, VodTitle)], sort_by: &str) {
     let parse_year = parse_year_prefix;
-    fn parse_rating(r: &str) -> Option<f64> {
-        r.trim().parse::<f64>().ok().filter(|v| v.is_finite() && *v > 0.0)
-    }
-    fn parse_added(a: &str) -> Option<i64> {
-        a.trim().parse::<i64>().ok().filter(|&v| v > 0)
-    }
 
     match sort_by {
         "az" => items.sort_by(|a, b| {
@@ -5663,6 +6054,8 @@ const CATALOG_ROW_TABLES_DDL: &str = "
         stream_url_enc BLOB NOT NULL,
         user_agent TEXT NOT NULL DEFAULT '',
         http_referrer TEXT NOT NULL DEFAULT '',
+        sort_name TEXT NOT NULL DEFAULT '',
+        year_int INTEGER,
         PRIMARY KEY (id, gen)
     );
 ";
@@ -5884,8 +6277,8 @@ fn insert_m3u_vod_rows_tx(
         INSERT INTO vod_item_rows (
             id, gen, source_id, kind, category_id, category_name, title,
             series_name, season_num, episode_num, poster_url, year, quality, codec, language, ext,
-            stream_url_enc, user_agent, http_referrer
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
+            stream_url_enc, user_agent, http_referrer, sort_name, year_int
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)
         "#,
     )?;
     let mut fts_stmt = tx.prepare_cached(
@@ -5923,6 +6316,8 @@ fn insert_m3u_vod_rows_tx(
             enc.as_slice(),
             item.user_agent,
             item.referrer,
+            m3u_vod_sort_name(kind, stored_title, &item.series_name),
+            parse_year_prefix(&item.year),
         ])?;
         let rowid = tx.last_insert_rowid();
         if kind == "series" {
@@ -6209,6 +6604,43 @@ fn upsert_source_tx(conn: &rusqlite::Transaction<'_>, s: &SourceSummary) -> AppR
     Ok(())
 }
 
+/// The indexes the Xtream VOD list orders use (P2-14). Each starts with (source, kind,
+/// generation); a list of all categories hides a title's later copies (`dup = 1`), so `dup`
+/// leads those orders. Each index slows a list import (102,000 titles: 0.47 s staged without
+/// them, 2.9 s with these, 3.9 s with year and added-time indexes across categories too), so
+/// the orders across all categories by year, rating or added time sort instead (~35-45 ms).
+/// M3U VOD rows get none: their sort keys are sorted in SQL (9-51 ms for page 50 of 70,000
+/// movies), because four such indexes took a 100,000-item playlist refresh from 5.1 s to 12.6 s.
+const VOD_SORT_INDEXES_DDL: &str = "
+    CREATE INDEX IF NOT EXISTS idx_xtream_vod_cat_name
+        ON xtream_vod_titles(source_id, is_series, gen, category_id, sort_name, order_index);
+    CREATE INDEX IF NOT EXISTS idx_xtream_vod_all
+        ON xtream_vod_titles(source_id, is_series, gen, dup, order_index);
+    CREATE INDEX IF NOT EXISTS idx_xtream_vod_all_name
+        ON xtream_vod_titles(source_id, is_series, gen, dup, sort_name, order_index);
+    CREATE INDEX IF NOT EXISTS idx_xtream_vod_cat_year
+        ON xtream_vod_titles(source_id, is_series, gen, category_id, year_int DESC, order_index);
+    CREATE INDEX IF NOT EXISTS idx_xtream_vod_cat_rating
+        ON xtream_vod_titles(source_id, is_series, gen, category_id, rating_num DESC, order_index);
+    CREATE INDEX IF NOT EXISTS idx_xtream_vod_cat_added
+        ON xtream_vod_titles(source_id, is_series, gen, category_id, added_int DESC, order_index);
+";
+
+/// Marks the copies of an Xtream title listed more than once in one list generation: every
+/// row after the first by list order gets `dup = 1` (P2-14).
+fn mark_xtream_vod_duplicates_tx(tx: &rusqlite::Transaction<'_>, source_id: &str, is_series: i64, gen: i64) -> AppResult<usize> {
+    Ok(tx.execute(
+        "UPDATE xtream_vod_titles SET dup = 1
+         WHERE rowid IN (
+             SELECT rowid FROM (
+                 SELECT rowid, ROW_NUMBER() OVER (PARTITION BY id ORDER BY order_index, rowid) AS rn
+                 FROM xtream_vod_titles WHERE source_id = ?1 AND is_series = ?2 AND gen = ?3
+             ) WHERE rn > 1
+         )",
+        params![source_id, is_series, gen],
+    )?)
+}
+
 /// A guide row's lookup key: its channel key trimmed and lower-cased (Unicode), as
 /// `query_epg_window_shifted` lower-cases the keys it is asked for (P2-17).
 fn guide_key(raw: &str) -> String {
@@ -6363,7 +6795,7 @@ mod tests {
             .unwrap();
             migrate_conn(&mut w).unwrap();
             let v: i64 = w.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-            assert_eq!(v, 12);
+            assert_eq!(v, 13);
         }
         let titles = |k: &str| db.query_epg_window(&[k.to_string()], 0, 10_000).unwrap().into_iter().map(|p| p.title).collect::<Vec<_>>();
         assert_eq!(titles("ПЕРВЫЙ КАНАЛ"), ["first"]);
@@ -6931,7 +7363,7 @@ mod tests {
         {
             let conn = db.read_conn();
             let uv: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-            assert_eq!(uv, 12);
+            assert_eq!(uv, 13);
             let mut tbl_stmt = conn
                 .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
                 .unwrap();
@@ -7568,6 +8000,166 @@ mod tests {
         assert!(b.is_hidden && b.is_favorite == false);
         assert_eq!(fts_name(&db, "s1:2"), "Beta Renamed");
         assert!(db.list_channels(true).unwrap().iter().find(|c| c.id == "s1:1").unwrap().is_favorite);
+    }
+
+    /// Pseudo-random picks for the P2-14 comparison tests.
+    struct Lcg(u64);
+    impl Lcg {
+        fn pick<'a, T>(&mut self, xs: &'a [T]) -> &'a T {
+            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            &xs[((self.0 >> 33) as usize) % xs.len()]
+        }
+    }
+
+    const VOD_SORTS: [&str; 7] = ["default", "az", "za", "year_desc", "year_asc", "rating_desc", "recent"];
+    const VOD_NAMES: [&str; 12] = [
+        "Alpha", "alpha", "Éclair", "Zulu", "ÖRF Story", "İstanbul", "été", "Ωmega", "zz top", "123", " Beta", "Ｗide",
+    ];
+
+    fn page_ids(p: &VodTitlePage) -> (usize, Vec<(String, String, String)>) {
+        (p.total, p.items.iter().map(|t| (t.id.clone(), t.name.clone(), t.category_id.clone())).collect())
+    }
+
+    #[test]
+    fn xtream_vod_pages_match_the_in_memory_order() {
+        let db = Database::open_in_memory().unwrap();
+        db.upsert_source(&make_test_source("s1")).unwrap();
+        let cats: Vec<VodCategory> = [("c1", "DE | Action"), ("c2", "EN | Drama"), ("c3", "FR | Kids"), ("c4", "Kids")]
+            .iter()
+            .map(|(id, name)| VodCategory { id: (*id).into(), name: (*name).into() })
+            .collect();
+        let mut rng = Lcg(7);
+        let titles: Vec<VodTitle> = (0..400)
+            .map(|i| VodTitle {
+                // ids repeat across categories (a title listed twice), and twice in one category
+                id: format!("{}", rng.pick(&(0..260).collect::<Vec<_>>())),
+                name: format!("{} {}", rng.pick(&VOD_NAMES), rng.pick(&["", "", "2", "II"])).trim_end().to_string(),
+                category_id: rng.pick(&["c1", "c2", "c3", "c4"]).to_string(),
+                year: rng.pick(&["2019", "1999-05-01", "", "abc", "２０２３", "1700", "2019", "2001"]).to_string(),
+                rating: rng.pick(&["7.5", "", "0", "NaN", "10", "7.5", "inf", "3"]).to_string(),
+                added: rng.pick(&["1700000000", "", "-5", "x", "1600000000", "1700000000"]).to_string(),
+                plot: format!("p{i}"),
+                ..Default::default()
+            })
+            .collect();
+        for is_series in [false, true] {
+            db.replace_xtream_vod_for_test("s1", is_series, &cats, &titles);
+            let mut checked = 0;
+            for sort in VOD_SORTS {
+                for cat in ["all", "c1", "c4"] {
+                    for langs in [vec![], vec!["DE".to_string()], vec!["EN".to_string()]] {
+                        for (lim, off) in [(0, 0), (5, 0), (7, 21), (50, 10), (10, 1000)] {
+                            let got = db.list_xtream_vod_titles_filtered("s1", cat, is_series, &langs, sort, lim, off).unwrap();
+                            let want = db.list_xtream_vod_titles_reference("s1", cat, is_series, &langs, sort, lim, off).unwrap();
+                            assert_eq!(page_ids(&got), page_ids(&want), "{sort} {cat} {langs:?} {lim}/{off} series={is_series}");
+                            checked += 1;
+                        }
+                    }
+                }
+            }
+            assert_eq!(checked, 7 * 3 * 3 * 5);
+        }
+        // The all-categories list really had copies to hide.
+        let dups: i64 = db.writer.lock().query_row("SELECT COUNT(*) FROM xtream_vod_titles WHERE dup = 1", [], |r| r.get(0)).unwrap();
+        assert!(dups > 50, "{dups}");
+    }
+
+    #[test]
+    fn m3u_vod_pages_match_the_in_memory_order() {
+        let db = Database::open_in_memory().unwrap();
+        let src = SourceSummary { source_type: SourceType::M3u, display_host: "list.test".into(), ..make_test_source("m1") };
+        db.upsert_source(&src).unwrap();
+        let mut rng = Lcg(11);
+        let groups = ["DE | Filme", "EN | Movies", "Kids", "FR | Séries"];
+        let mut text = String::from("#EXTM3U\n");
+        for i in 0..300 {
+            let g = rng.pick(&groups);
+            let year = rng.pick(&["", " (2019)", " (1999)", " (2023)", ""]);
+            text.push_str(&format!(
+                "#EXTINF:-1 group-title=\"{g}\",{} {}{year}\nhttp://list.test/movie/u/p/{i}.mkv\n",
+                rng.pick(&VOD_NAMES),
+                rng.pick(&["", "2", "II"]),
+            ));
+        }
+        // Series: each series' episodes stay in one category.
+        for show in 0..40 {
+            let g = groups[show % groups.len()];
+            let name = format!("{} Show {show}", rng.pick(&VOD_NAMES));
+            for e in 1..=(1 + show % 4) {
+                text.push_str(&format!(
+                    "#EXTINF:-1 group-title=\"{g}\",{name} S01E{e:02}\nhttp://list.test/series/u/p/{show}{e}.mkv\n"
+                ));
+            }
+        }
+        let parsed = crate::parsers::m3u::parse_m3u(&text);
+        assert!(parsed.vod_items.len() > 300, "{}", parsed.vod_items.len());
+        let (g, c) = crate::commands::m3u_catalog_inserts("m1", &parsed.channels, "", "");
+        db.replace_m3u_catalog_and_vod("m1", &g, &c, &parsed.vod_items, 1000, false).unwrap();
+        let (years, series): (i64, i64) = db
+            .writer
+            .lock()
+            .query_row(
+                "SELECT COUNT(DISTINCT year_int), COUNT(DISTINCT CASE kind WHEN 'series' THEN sort_name END) FROM vod_item_rows",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert!(years >= 3 && series >= 30, "{years} years, {series} series");
+        let cat_of = |name: &str| crate::parsers::m3u::m3u_group_id("m1", name);
+        for is_series in [false, true] {
+            for sort in VOD_SORTS {
+                for cat in ["all".to_string(), cat_of("Kids"), cat_of("DE | Filme")] {
+                    for langs in [vec![], vec!["DE".to_string()], vec!["EN".to_string()]] {
+                        for (lim, off) in [(0, 0), (5, 0), (7, 21), (50, 10), (10, 1000)] {
+                            let got = db.list_m3u_vod_titles_filtered("m1", &cat, is_series, &langs, sort, lim, off).unwrap();
+                            let want = db.list_m3u_vod_titles_reference("m1", &cat, is_series, &langs, sort, lim, off).unwrap();
+                            assert_eq!(page_ids(&got), page_ids(&want), "{sort} {cat} {langs:?} {lim}/{off} series={is_series}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn vod_pages_use_the_sort_indexes() {
+        let db = Database::open_in_memory().unwrap();
+        let conn = db.writer.lock();
+        let plan = |sql: &str| -> String {
+            conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .unwrap()
+                .query_map([], |r| r.get::<_, String>(3))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect::<Vec<_>>()
+                .join(" | ")
+        };
+        let x = "FROM xtream_vod_titles t WHERE t.source_id = 's' AND t.is_series = 0 AND t.gen = 1";
+        for (sql, index) in [
+            (format!("SELECT t.id {x} AND t.category_id = 'c' ORDER BY t.order_index LIMIT 9 OFFSET 99"), "idx_xtream_vod_cat"),
+            (format!("SELECT t.id {x} AND t.category_id = 'c' ORDER BY t.sort_name, t.order_index LIMIT 9"), "idx_xtream_vod_cat_name"),
+            (format!("SELECT t.id {x} AND t.dup = 0 ORDER BY t.order_index LIMIT 9"), "idx_xtream_vod_all"),
+            (format!("SELECT t.id {x} AND t.dup = 0 ORDER BY t.sort_name, t.order_index LIMIT 9"), "idx_xtream_vod_all_name"),
+            (format!("SELECT t.id {x} AND t.category_id = 'c' ORDER BY t.year_int DESC, t.order_index LIMIT 9"), "idx_xtream_vod_cat_year"),
+            (format!("SELECT t.id {x} AND t.category_id = 'c' ORDER BY t.rating_num DESC, t.order_index LIMIT 9"), "idx_xtream_vod_cat_rating"),
+            (format!("SELECT t.id {x} AND t.category_id = 'c' ORDER BY t.added_int DESC, t.order_index LIMIT 9"), "idx_xtream_vod_cat_added"),
+        ] {
+            let p = plan(&sql);
+            assert!(p.contains(index) && !p.contains("TEMP B-TREE"), "{sql}: {p}");
+        }
+        let m = "FROM vod_item_rows r WHERE r.source_id = 's' AND r.gen = 1 AND r.kind = 'movie'";
+        for (sql, index) in [(format!("SELECT r.id {m} AND r.category_id = 'c' ORDER BY r.rowid LIMIT 9"), "idx_vod_item_rows_cat")] {
+            let p = plan(&sql);
+            assert!(p.contains(index) && !p.contains("TEMP B-TREE"), "{sql}: {p}");
+        }
+        // A title's earlier copy in an allowed category is found by primary-key seeks.
+        let p = plan(&format!(
+            "SELECT t.id {x} AND (t.dup = 0 OR NOT EXISTS (SELECT 1 FROM xtream_vod_titles e
+               WHERE e.source_id = t.source_id AND e.is_series = t.is_series AND e.gen = t.gen
+                 AND e.category_id IN (SELECT value FROM json_each('[\"a\",\"b\"]'))
+                 AND e.id = t.id AND +e.order_index < t.order_index))"
+        ));
+        assert!(p.contains("SEARCH e USING INDEX sqlite_autoindex_xtream_vod_titles_1 (source_id=? AND is_series=? AND gen=? AND category_id=? AND id=?)"), "{p}");
     }
 
     #[test]
