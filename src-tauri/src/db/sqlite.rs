@@ -2851,32 +2851,22 @@ impl Database {
         Ok(out)
     }
 
-    pub fn loaded_tvg_ids_for_source(&self, source_id: &str) -> AppResult<HashSet<String>> {
+    /// The source's channel keys for its guide import: tvg-ids, tvg-names and provider names,
+    /// and which channels hold each (P2-23).
+    pub fn epg_channel_keys_for_source(&self, source_id: &str) -> AppResult<crate::parsers::xmltv::ChannelKeys> {
         let conn = self.read_conn();
         let mut stmt = conn.prepare_cached(
             "SELECT DISTINCT tvg_id, tvg_name, provider_name FROM channels WHERE source_id = ?1",
         )?;
-        let mut set = HashSet::new();
+        let mut keys = crate::parsers::xmltv::ChannelKeys::default();
         let rows = stmt.query_map(params![source_id], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-            ))
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
         })?;
         for r in rows {
             let (tid, tname, pname) = r?;
-            if !tid.trim().is_empty() {
-                set.insert(tid);
-            }
-            if !tname.trim().is_empty() {
-                set.insert(tname);
-            }
-            if !pname.trim().is_empty() {
-                set.insert(pname);
-            }
+            keys.add_channel(&tid, &tname, &pname);
         }
-        Ok(set)
+        Ok(keys)
     }
 
     pub fn record_recent_channel(&self, channel_id: &str, now_ms: i64) -> AppResult<()> {

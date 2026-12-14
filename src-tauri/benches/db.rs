@@ -37,6 +37,12 @@ fn epg_import(c: &mut Criterion) {
         let xml = common::xmltv_file(&b.dir.path().to_path_buf(), size);
         g.throughput(Throughput::Elements(size.epg as u64));
         g.bench_function(size.name, |bn| bn.iter(|| common::import_epg(&b.db, &xml, size)));
+        if size.name == gen::M.name {
+            // The matching before P2-23: a programme also stored under each matching display name.
+            let keys = b.db.epg_channel_keys_for_source(common::SID).expect("keys");
+            let before = echostream_tv_lib::parsers::xmltv::ChannelKeys::from_allowed(keys.allowed);
+            g.bench_function("M_name_copies", |bn| bn.iter(|| common::import_epg_with(&b.db, &xml, size, &before)));
+        }
     }
     g.finish();
 }
