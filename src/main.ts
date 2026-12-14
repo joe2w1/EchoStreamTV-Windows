@@ -20,10 +20,12 @@ import type { ChannelItem, ReminderItem, VodTitle } from "./types";
 import { dayNumber, earliestExpiringSource } from "./utils/accountExpiry";
 import { clear, el, showToast } from "./utils/dom";
 import { errorMessage } from "./utils/scrub";
+import { installDialogA11y } from "./utils/focusTrap";
 import { startJobTracking } from "./state/jobs";
 import { navigateToView, openSettingsDrawer, toggleSettingsDrawer } from "./state/navigation";
 
 async function boot(): Promise<void> {
+  installDialogA11y();
   const root = document.getElementById("app")!;
   // P3-17: the splash stays over the page until the settings are loaded (the start-up screen of
   // a library upgrade, the setup wizard or a boot error take its place).

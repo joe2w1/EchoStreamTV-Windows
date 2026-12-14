@@ -407,6 +407,16 @@ body.is-fullscreen .app-shell {
   color: var(--text-primary);
 }
 
+/* P3-22: visible keyboard focus inside dialogs; the dialog card itself takes focus silently. */
+.modal-card :focus-visible {
+  outline: none;
+  box-shadow: var(--focus-ring);
+}
+
+.modal-card:focus {
+  outline: none;
+}
+
 .rail-item:focus-visible {
   outline: none;
   box-shadow: var(--focus-ring);
