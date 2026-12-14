@@ -1680,6 +1680,25 @@ pub async fn query_epg_window(
     .await
 }
 
+/// Per-channel guide calls to the provider in flight (`perf.epg_fallback`'s `in_flight`).
+static EPG_FALLBACK_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+struct FallbackCall {
+    count: usize,
+}
+
+impl FallbackCall {
+    fn start() -> Self {
+        Self { count: EPG_FALLBACK_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1 }
+    }
+}
+
+impl Drop for FallbackCall {
+    fn drop(&mut self) {
+        EPG_FALLBACK_CALLS.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 #[tauri::command]
 pub async fn fetch_channel_epg_fallback(
     state: State<'_, AppState>,
@@ -1733,6 +1752,10 @@ pub async fn fetch_channel_epg_fallback(
         ch.provider_name.clone()
     };
 
+    // Provider calls running now, this one included, for the perf log (P3-08: the frontend's
+    // shared queue keeps it at two or fewer).
+    let in_flight = FallbackCall::start();
+    let _perf = tracing::info_span!("perf.epg_fallback", mode = mode.as_str(), in_flight = in_flight.count as u64);
     let programs = if mode == "table" {
         let lo = from_ms.unwrap_or(now_ms - 7 * 86_400_000);
         let hi = to_ms.unwrap_or(now_ms + 2 * 86_400_000);

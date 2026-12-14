@@ -3,12 +3,12 @@ import { store, type AppStoreState } from "../state/store";
 import type { ChannelItem, EpgProgram, LiveSortMode } from "../types";
 import { clear, el, formatTime, showToast } from "../utils/dom";
 import { promptParentalPin } from "./PinModal";
+import { cachedFallback, inViewFirst, onFallback, wantFallbacks, type FallbackRequest } from "../state/epgFallbackQueue";
 
 const getRowHeight = () => Math.max(84, Math.round(84 * Math.max(1, store.get().display.textScale || 1)));
 const EPG_CACHE_TTL_MS = 60_000;
 /** Pause in typing before the channel filter runs (P3-06). */
 const FILTER_DEBOUNCE_MS = 150;
-const FALLBACK_MAX_CONCURRENT = 4;
 /** Same order as `localeCompare` without arguments, without building a collator per call. */
 const nameCollator = new Intl.Collator();
 
@@ -20,7 +20,6 @@ interface NowNextEntry {
   nextStartMs: number;
   nextStopMs: number;
   fetchedAtMs: number;
-  triedFallback: boolean;
 }
 
 export function createQuickGuide(
@@ -110,7 +109,6 @@ export function createQuickGuide(
   let scrollEpgTimer: number | null = null;
 
   const nowNextCache = new Map<string, NowNextEntry>();
-  const fallbackInFlight = new Set<string>();
 
   const closeMenu = () => {
     if (activeMenu) {
@@ -129,7 +127,7 @@ export function createQuickGuide(
     return (sourceOffsetMin + globalOffsetMin + (ch.tvgShiftMinutes || 0)) * 60_000;
   };
 
-  const pickNowNext = (progs: EpgProgram[], offsetMs: number, nowMs: number): Omit<NowNextEntry, "fetchedAtMs" | "triedFallback"> => {
+  const pickNowNext = (progs: EpgProgram[], offsetMs: number, nowMs: number): Omit<NowNextEntry, "fetchedAtMs"> => {
     let nowProg: EpgProgram | null = null;
     let nowStartMs = 0;
     let nowStopMs = 0;
@@ -160,21 +158,26 @@ export function createQuickGuide(
     };
   };
 
+  /** The rows on screen and three either side; those on screen first (P3-08). */
   const getVisibleSlice = (): ChannelItem[] => {
     if (filteredChannels.length === 0) return [];
     const rowH = getRowHeight();
     const scrollTop = viewportTop;
     const viewH = viewportHeight || 520;
-    const startIdx = Math.max(0, Math.floor(scrollTop / rowH) - 3);
+    const firstInView = Math.floor(scrollTop / rowH);
+    const startIdx = Math.max(0, firstInView - 3);
     const endIdx = Math.min(filteredChannels.length - 1, Math.ceil((scrollTop + viewH) / rowH) + 3);
-    return filteredChannels.slice(startIdx, endIdx + 1);
+    return inViewFirst(filteredChannels.slice(startIdx, endIdx + 1), firstInView - startIdx);
   };
+
+  /** Channels asked for through the shared queue, to place their answers (P3-08). */
+  const fallbackChannels = new Map<string, ChannelItem>();
 
   const refreshVisibleEpg = async () => {
     const s = store.get();
-    if (s.activeView !== "quick-guide") return;
+    if (s.activeView !== "quick-guide") return wantFallbacks("quick-guide", []);
     const visible = getVisibleSlice();
-    if (visible.length === 0) return;
+    if (visible.length === 0) return wantFallbacks("quick-guide", []);
 
     const nowMs = Date.now();
     const stale = visible.filter((ch) => {
@@ -183,7 +186,7 @@ export function createQuickGuide(
       if (cached.now && nowMs >= cached.nowStopMs) return true;
       return nowMs - cached.fetchedAtMs > EPG_CACHE_TTL_MS;
     });
-    if (stale.length === 0) return;
+    if (stale.length === 0) return wantFallbacks("quick-guide", []);
 
     let maxAbsOffsetMs = 0;
     for (const ch of stale) {
@@ -222,8 +225,12 @@ export function createQuickGuide(
     }
 
     const sourceById = new Map(s.sources.map((src) => [src.id, src]));
-    const fallbackQueue: ChannelItem[] = [];
+    const fallbackWanted: FallbackRequest[] = [];
     let anyUpdated = false;
+    const setEntry = (ch: ChannelItem, progs: EpgProgram[]) => {
+      nowNextCache.set(ch.id, { ...pickNowNext(progs, getChannelOffsetMs(ch), nowMs), fetchedAtMs: nowMs });
+      anyUpdated = true;
+    };
 
     for (const ch of stale) {
       const tvgKey = (ch.tvgId || "").trim().toLowerCase();
@@ -238,77 +245,30 @@ export function createQuickGuide(
         [];
 
       if (chProgs.length > 0) {
-        const picked = pickNowNext(chProgs, getChannelOffsetMs(ch), nowMs);
-        nowNextCache.set(ch.id, {
-          ...picked,
-          fetchedAtMs: nowMs,
-          triedFallback: false,
-        });
-        anyUpdated = true;
-      } else {
-        const prev = nowNextCache.get(ch.id);
-        const src = sourceById.get(ch.sourceId);
-        if (src?.sourceType === "xtream" && !prev?.triedFallback && !fallbackInFlight.has(ch.id)) {
-          fallbackQueue.push(ch);
-        } else if (!prev) {
-          nowNextCache.set(ch.id, {
-            now: null,
-            nowStartMs: 0,
-            nowStopMs: 0,
-            next: null,
-            nextStartMs: 0,
-            nextStopMs: 0,
-            fetchedAtMs: nowMs,
-            triedFallback: false,
-          });
-        }
+        setEntry(ch, chProgs);
+        continue;
+      }
+      if (sourceById.get(ch.sourceId)?.sourceType !== "xtream") {
+        if (!nowNextCache.has(ch.id)) setEntry(ch, []);
+        continue;
+      }
+      // Xtream short EPG through the queue shared with the guide grid (P3-08): an answer is kept
+      // 5 minutes and now/next is picked again from it; a channel without one is asked for.
+      const req: FallbackRequest = { channelId: ch.id, mode: "short" };
+      const cached = cachedFallback(req);
+      if (cached !== undefined) setEntry(ch, cached);
+      else {
+        fallbackChannels.set(ch.id, ch);
+        fallbackWanted.push(req);
       }
     }
 
     if (anyUpdated && store.get().activeView === "quick-guide") {
       renderVirtualRows();
     }
-
-    // Fallback to Xtream short EPG (max 4 concurrent)
-    if (fallbackQueue.length > 0) {
-      let idx = 0;
-      const worker = async () => {
-        while (idx < fallbackQueue.length) {
-          const ch = fallbackQueue[idx++];
-          if (fallbackInFlight.has(ch.id)) continue;
-          fallbackInFlight.add(ch.id);
-          try {
-            const progs = await api.fetchChannelEpgFallback(ch.id, "short");
-            const tNow = Date.now();
-            const picked = pickNowNext(progs, getChannelOffsetMs(ch), tNow);
-            nowNextCache.set(ch.id, {
-              ...picked,
-              fetchedAtMs: tNow,
-              triedFallback: true,
-            });
-            if (store.get().activeView === "quick-guide") {
-              renderVirtualRows();
-            }
-          } catch {
-            nowNextCache.set(ch.id, {
-              now: null,
-              nowStartMs: 0,
-              nowStopMs: 0,
-              next: null,
-              nextStartMs: 0,
-              nextStopMs: 0,
-              fetchedAtMs: Date.now(),
-              triedFallback: true,
-            });
-          } finally {
-            fallbackInFlight.delete(ch.id);
-          }
-        }
-      };
-      const concurrency = Math.min(FALLBACK_MAX_CONCURRENT, fallbackQueue.length);
-      await Promise.all(Array.from({ length: concurrency }, () => worker()));
-    }
+    wantFallbacks("quick-guide", fallbackWanted);
   };
+
 
   const scheduleEpgRefresh = () => {
     if (scrollEpgTimer !== null) window.clearTimeout(scrollEpgTimer);
@@ -831,13 +791,26 @@ export function createQuickGuide(
     void refreshVisibleEpg();
   }, 30_000);
 
+  onFallback("quick-guide", (req, programs) => {
+    const ch = fallbackChannels.get(req.channelId);
+    if (!ch) return;
+    fallbackChannels.delete(req.channelId);
+    const tNow = Date.now();
+    // A failure shows no programme until the entry is stale (60 s) and the channel is asked for
+    // again, by when the queue's 60 s failure cooldown has passed.
+    nowNextCache.set(ch.id, { ...pickNowNext(programs ?? [], getChannelOffsetMs(ch), tNow), fetchedAtMs: tNow });
+    if (store.get().activeView !== "quick-guide") return;
+    rowsStale = true;
+    queueRowsDraw();
+  });
+
   store.subscribe(() => {
     const savedSort = store.get().uiPrefs.liveSortMode || "custom";
     if (savedSort !== sortMode) {
       sortMode = savedSort;
       sortSelect.value = sortMode;
     }
-    if (store.get().activeView !== "quick-guide") return;
+    if (store.get().activeView !== "quick-guide") return wantFallbacks("quick-guide", []);
     renderGroups();
     computeChannels();
     renderVirtualRows();
