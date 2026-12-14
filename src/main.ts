@@ -64,6 +64,26 @@ async function boot(): Promise<void> {
   const titleBar = createTitleBar(() => void toggleFullscreen());
   root.appendChild(titleBar);
 
+  // P3-19: fullscreen can also change outside the app (a system shortcut, a display change):
+  // re-read it after each burst of resize events so the store, the body class and the buttons
+  // follow the window.
+  let fsCheck: number | null = null;
+  void api.win().onResized(() => {
+    if (fsCheck !== null) window.clearTimeout(fsCheck);
+    fsCheck = window.setTimeout(() => {
+      fsCheck = null;
+      void api
+        .win()
+        .isFullscreen()
+        .then((fullscreen) => {
+          if (fullscreen === store.get().fullscreen) return;
+          store.set({ fullscreen });
+          return api.syncVideoBounds();
+        })
+        .catch(() => {});
+    }, 150);
+  });
+
   // P2-24: after an upgrade the database may still be migrating; only the title bar and the
   // start-up screen show until it is open.
   await waitForStartup(root);
@@ -592,7 +612,6 @@ async function boot(): Promise<void> {
 
     const bar = el("div", "countdown-modal-bar");
     const fill = el("div", "countdown-modal-fill");
-    fill.style.width = "100%";
     bar.appendChild(fill);
 
     const row = el("div", "transport-controls");
@@ -629,7 +648,7 @@ async function boot(): Promise<void> {
         return;
       }
       countdownLabel.textContent = `Auto-tuning in ${remainingSec}s...`;
-      fill.style.width = `${(remainingSec / TOTAL_SEC) * 100}%`;
+      fill.style.transform = `scaleX(${remainingSec / TOTAL_SEC})`;
     }, 1000);
   };
 
@@ -657,7 +676,6 @@ async function boot(): Promise<void> {
 
     const bar = el("div", "countdown-modal-bar");
     const fill = el("div", "countdown-modal-fill");
-    fill.style.width = "100%";
     bar.appendChild(fill);
 
     const row = el("div", "transport-controls");
@@ -726,7 +744,7 @@ async function boot(): Promise<void> {
         return;
       }
       countdownLabel.textContent = `Stopping playback in ${remainingSec}s...`;
-      fill.style.width = `${Math.min(100, (remainingSec / totalSec) * 100)}%`;
+      fill.style.transform = `scaleX(${Math.min(1, remainingSec / totalSec)})`;
     }, 1000);
   };
 
