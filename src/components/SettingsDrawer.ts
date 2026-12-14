@@ -7,6 +7,7 @@ import { expiryBadgeText, shouldWarnExpiry } from "../utils/accountExpiry";
 import { clear, el, formatTime, showToast } from "../utils/dom";
 import { isCancelledError, renderJobsPanel } from "../state/jobs";
 import { openAddAccountModal, openEditSourceModal } from "./AccountModal";
+import { confirmDialog } from "./Dialog";
 import { promptParentalPin, promptPinEntryModal } from "./PinModal";
 import { openRemoteEditModal } from "./RemoteEditModal";
 
@@ -63,6 +64,19 @@ export function createSettingsDrawer(): HTMLElement {
     }
   };
 
+  const renderBody = () => {
+    clearTimers();
+    const tab = store.get().settingsTab;
+    clear(body);
+    if (tab === "account") renderAccountsTab();
+    else if (tab === "playback") renderPlaybackTab();
+    else if (tab === "guide") renderGuideTab();
+    else if (tab === "shortcuts") renderShortcutsTab();
+    else if (tab === "display") renderDisplayTab();
+    else renderAboutTab();
+  };
+
+  /** Opening the drawer or switching tab: the tab row and the tab, from the top. */
   const render = () => {
     clearTimers();
     const s = store.get();
@@ -75,14 +89,59 @@ export function createSettingsDrawer(): HTMLElement {
       b.onclick = () => store.set({ settingsTab: id });
       tabsRow.appendChild(b);
     }
+    renderBody();
+    body.scrollTop = 0;
+  };
 
-    clear(body);
-    if (s.settingsTab === "account") renderAccountsTab();
-    else if (s.settingsTab === "playback") renderPlaybackTab();
-    else if (s.settingsTab === "guide") renderGuideTab();
-    else if (s.settingsTab === "shortcuts") renderShortcutsTab();
-    else if (s.settingsTab === "display") renderDisplayTab();
-    else renderAboutTab();
+  // P3-14: a change to data the open tab shows redraws only that tab, keeping its scroll position
+  // and the focused control (and a text field's caret), so toggling settings one after another
+  // never throws the user back to the top. Changes to data other tabs show leave it alone.
+  const FOCUSABLE = "button, input, select, textarea, [tabindex]";
+  const pathTo = (node: Element): number[] | null => {
+    const path: number[] = [];
+    let cur: Element | null = node;
+    while (cur && cur !== body) {
+      const parent: Element | null = cur.parentElement;
+      if (!parent) return null;
+      path.unshift(Array.prototype.indexOf.call(parent.children, cur));
+      cur = parent;
+    }
+    return cur === body ? path : null;
+  };
+  const atPath = (path: number[]): Element | null => {
+    let cur: Element | null = body;
+    for (const i of path) cur = cur?.children[i] ?? null;
+    return cur;
+  };
+  const rowLabel = (node: Element): string | null =>
+    node.closest(".setting-row")?.firstElementChild?.textContent?.replace(/\(.*\)/, "").trim() || null;
+
+  const refreshTab = () => {
+    const scroll = body.scrollTop;
+    const active = document.activeElement as HTMLElement | null;
+    const inside = active && body.contains(active) ? active : null;
+    const path = inside ? pathTo(inside) : null;
+    const label = inside ? rowLabel(inside) : null;
+    const field = inside instanceof HTMLInputElement || inside instanceof HTMLTextAreaElement ? inside : null;
+    const caret = field && typeof field.selectionStart === "number" ? [field.selectionStart, field.selectionEnd ?? field.selectionStart] : null;
+
+    renderBody();
+    body.scrollTop = scroll;
+    if (!inside) return;
+    let next = path ? (atPath(path) as HTMLElement | null) : null;
+    if (!next || next.tagName !== inside.tagName || !next.matches(FOCUSABLE)) {
+      const row = label ? [...body.querySelectorAll(".setting-row")].find((r) => rowLabel(r.firstElementChild ?? r) === label) : undefined;
+      next = (row?.querySelector<HTMLElement>(inside.tagName.toLowerCase()) ?? null);
+    }
+    if (!next) return;
+    next.focus({ preventScroll: true });
+    if (caret && (next instanceof HTMLInputElement || next instanceof HTMLTextAreaElement)) {
+      try {
+        next.setSelectionRange(caret[0], caret[1]);
+      } catch {
+        // not a text field (checkbox, range)
+      }
+    }
   };
 
   const buildDiagnosticsText = async (): Promise<string> => {
@@ -272,7 +331,13 @@ export function createSettingsDrawer(): HTMLElement {
 
       const delBtn = el("button", "btn-danger", "Remove");
       delBtn.onclick = async () => {
-        if (!window.confirm(`Remove source "${src.name}"?`)) return;
+        const ok = await confirmDialog({
+          title: "Remove source",
+          message: `Remove source "${src.name}"? Its channels, guide and on-demand titles are deleted.`,
+          confirmLabel: "Remove",
+          danger: true,
+        });
+        if (!ok) return;
         await api.deleteSource(src.id);
         await store.reloadCatalogData();
       };
@@ -1399,9 +1464,25 @@ export function createSettingsDrawer(): HTMLElement {
 
   // A category toggle from this drawer changes only what its rows already show (P3-05).
   const TOGGLE_KEYS: ReadonlySet<string> = new Set(["groups", "channels", "channelsPartial", "uiPrefs", "selectedGroupId"]);
-  store.subscribe((_s, changed) => {
+  // The store keys each tab shows (P3-14).
+  const TAB_KEYS: Record<SettingsTab, ReadonlySet<string>> = {
+    account: new Set(["sources"]),
+    playback: new Set(["playback", "display", "sleepTimerEndMs"]),
+    guide: new Set(["channels", "display", "groups", "nameCleanup", "recordings", "reminders", "uiPrefs"]),
+    shortcuts: new Set(["keybindings"]),
+    display: new Set(["display"]),
+    about: new Set(),
+  };
+  store.subscribe((s, changed) => {
+    if (changed.has("drawerOpen") || changed.has("settingsTab")) {
+      render();
+      return;
+    }
+    if (!s.drawerOpen) return;
     if (ownCategoryToggles > 0 && [...changed].every((k) => TOGGLE_KEYS.has(k))) return;
-    render();
+    const shown = TAB_KEYS[s.settingsTab];
+    if (![...changed].some((k) => shown.has(k))) return;
+    refreshTab();
   }, [
     "drawerOpen",
     "settingsTab",
