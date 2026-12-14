@@ -168,6 +168,7 @@ fn vod_xtream_100k(c: &mut Criterion) {
     }
     let staged = t.elapsed().as_secs_f64();
     b.db.commit_xtream_vod_stage(SID, false, g0, &cats, gen::T0_MS).expect("commit");
+    common::maybe_analyze(&b.db);
     eprintln!(
         "vod_xtream_100k: 102,000 titles stored in {:.2} s (staged {:.2} s, switched {:.2} s)",
         t.elapsed().as_secs_f64(),

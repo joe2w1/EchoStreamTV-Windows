@@ -76,8 +76,18 @@ pub fn build_db(size: gen::Size, with_epg: bool) -> BenchDb {
         let xml = xmltv_file(&dir.path().to_path_buf(), size);
         import_epg(&db, &xml, size);
     }
+    maybe_analyze(&db);
     let channel_ids = cat.channels.iter().map(|c| c.id.clone()).collect();
     BenchDb { db, dir, channel_ids }
+}
+
+/// With ECHOSTREAM_BENCH_ANALYZE=1, gives the database full table statistics (P2-18).
+pub fn maybe_analyze(db: &Database) {
+    if std::env::var("ECHOSTREAM_BENCH_ANALYZE").as_deref() == Ok("1") {
+        let t = std::time::Instant::now();
+        db.analyze_for_bench().expect("analyze");
+        eprintln!("ANALYZE: {:.2} s", t.elapsed().as_secs_f64());
+    }
 }
 
 /// Writes the size's XMLTV guide into `dir` and returns its path.

@@ -87,6 +87,31 @@ impl Drop for Checkpointer {
 
 /// Rows deleted per transaction when an old guide generation is cleaned up (P2-08).
 const EPG_DELETE_CHUNK: usize = 250;
+/// The guide import keeps a week of past programmes (`sync_epg_inner`); the daily retention job
+/// keeps a day more, so it never deletes what the next import writes again. A source whose
+/// channels offer catch-up further back keeps its guide that far, plus a day (P2-18).
+pub const GUIDE_KEEP_PAST_MS: i64 = 8 * 86_400_000;
+/// Recently played channels kept by the retention job; the app shows 40.
+pub const RECENTS_KEPT: i64 = 200;
+/// Index pages a search table's merge rewrites per bulk transaction (P2-18): 500 held the writer
+/// for up to 113 ms on a 1M-row guide in the debug build.
+const FTS_MERGE_PAGES: i64 = 50;
+/// Programmes the retention job deletes per bulk transaction: with 250, some held the writer for
+/// 150 ms on a 1M-row guide in the debug build (FTS5 merging its new segments at commit).
+const RETENTION_DELETE_CHUNK: usize = 100;
+
+/// What one run of the daily retention job removed (P2-18), and the longest it held the writer
+/// in one transaction of its guide deletes and of its search-index merges.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct RetentionReport {
+    pub guide_rows: usize,
+    pub vod_details: usize,
+    pub reminders: usize,
+    pub recents: usize,
+    pub longest_delete_ms: u64,
+    pub longest_merge_ms: u64,
+    pub merge_steps: usize,
+}
 /// Programmes written per transaction. The guide now goes straight into the indexed table and
 /// its search index, so a transaction is short enough that an interactive write queued behind
 /// it waits only briefly (P2-08, P2-11).
@@ -341,6 +366,14 @@ impl Database {
     /// of a transaction finishes it and stops at its next one.
     pub fn close_bulk_lane(&self) {
         self.bulk_closed.store(true, Ordering::SeqCst);
+    }
+
+    /// Benches only: full table statistics (ANALYZE), to compare the read paths' plans with
+    /// and without them (P2-18).
+    #[cfg(feature = "perf-fixtures")]
+    pub fn analyze_for_bench(&self) -> AppResult<()> {
+        self.writer.lock().execute_batch("ANALYZE")?;
+        Ok(())
     }
 
     /// Stops the background checkpoints (before the teardown's own TRUNCATE checkpoint).
@@ -990,7 +1023,7 @@ impl Database {
                 total += rowids.len();
             }
         }
-        Ok(total)
+        Ok(total) // the daily retention job merges the title search tables (P2-18)
     }
 
     /// Deletes the catalogue generations a crash or a teardown left behind (listed when the
@@ -2255,8 +2288,14 @@ impl Database {
                 .query_map(params![source_id, gen, EPG_DELETE_CHUNK as i64], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
                 .collect::<Result<_, _>>()?;
             if rows.is_empty() {
+                drop(tx);
+                drop(conn);
+                if total > 0 {
+                    self.compact_search_index("epg_fts")?;
+                }
                 return Ok(total);
             }
+            let _perf = tracing::info_span!("perf.gen_delete_tx", table = "epg_programs").entered();
             {
                 let mut fts_del = tx.prepare_cached(
                     "INSERT INTO epg_fts (epg_fts, rowid, title, category) VALUES ('delete', ?1, ?2, ?3)",
@@ -2456,8 +2495,9 @@ impl Database {
                 .query_map(params![source_id, is_series as i32, gen, VOD_DELETE_CHUNK as i64], |r| r.get(0))?
                 .collect::<Result<_, _>>()?;
             if rowids.is_empty() {
-                return Ok(total);
+                return Ok(total); // the daily retention job merges xtream_vod_fts (P2-18)
             }
+            let _perf = tracing::info_span!("perf.gen_delete_tx", table = "xtream_vod_titles").entered();
             {
                 let mut del_fts = tx.prepare_cached("DELETE FROM xtream_vod_fts WHERE rowid = ?1")?;
                 let mut del = tx.prepare_cached("DELETE FROM xtream_vod_titles WHERE rowid = ?1")?;
@@ -2670,7 +2710,10 @@ impl Database {
         // Up to 400 keys per statement, the list padded to a bucket size (repeating its last key)
         // so one cached statement per size serves every request. Each source's shown generation
         // leads the index, so rows a running import is staging are never read; CROSS JOIN keeps
-        // the sources as the outer loop whatever the table statistics say.
+        // the sources as the outer loop and INDEXED BY keeps the key index whatever the table
+        // statistics say: with ANALYZE's sampled statistics (analysis_limit) SQLite took the
+        // (source, gen) index instead and a 100-channel window on a 1M-row guide went from
+        // 1.7 ms to 352 ms (P2-18).
         let largest = GUIDE_KEY_BUCKETS[GUIDE_KEY_BUCKETS.len() - 1];
         for chunk in deduped.chunks(largest) {
             let size = GUIDE_KEY_BUCKETS.iter().copied().find(|b| *b >= chunk.len()).unwrap_or(largest);
@@ -2679,7 +2722,7 @@ impl Database {
                 "SELECT p.id, p.source_id, p.channel_tvg_id, p.title, p.description, p.start_utc_ms, p.stop_utc_ms,
                         p.category, p.episode, p.poster_url
                  FROM sources s
-                 CROSS JOIN epg_programs p ON p.gen = s.active_epg_gen AND p.source_id = s.id
+                 CROSS JOIN epg_programs p INDEXED BY idx_epg_gen_key ON p.gen = s.active_epg_gen AND p.source_id = s.id
                  WHERE p.channel_key IN ({placeholders}) AND p.stop_utc_ms > ? AND p.start_utc_ms < ?
                  ORDER BY p.start_utc_ms ASC"
             );
@@ -4368,6 +4411,134 @@ impl Database {
         let conn = self.write_interactive();
         conn.execute("UPDATE reminders SET fired = 1 WHERE id = ?1", params![id])?;
         Ok(())
+    }
+
+    /// Merges a search table's index into one segment, `FTS_MERGE_PAGES` per bulk transaction.
+    /// Every import adds a generation's search rows and deletes the previous one's; FTS5 keeps a
+    /// deleted entry in its segment until a merge rewrites that segment, so without this the
+    /// guide's index grew to six times its live size over 14 daily imports (P2-18). The guide's
+    /// index is merged after each guide import's cleanup; the title tables only by the daily
+    /// retention job: merging the trigram index of 100,000 VOD titles right after their refresh
+    /// held the writer long enough to take watchlist toggles from p99 43 ms to 178 ms.
+    /// Returns the steps that merged something and the longest step in ms.
+    pub fn compact_search_index(&self, name: &str) -> AppResult<(usize, u64)> {
+        self.compact_search_index_paced(name, false)
+    }
+
+    /// `compact_search_index`; with `paced`, waits as long as each step took before the next, so
+    /// the writer is free at least half the time (the daily job).
+    fn compact_search_index_paced(&self, name: &str, paced: bool) -> AppResult<(usize, u64)> {
+        debug_assert!(SEARCH_TABLES.iter().any(|(n, _)| *n == name), "{name}");
+        let (mut steps, mut longest) = (0usize, 0u64);
+        loop {
+            crate::jobs::check()?;
+            let conn = self.write_bulk()?;
+            let _perf = tracing::info_span!("perf.fts_merge_step", table = name).entered();
+            let t = Instant::now();
+            let before: i64 = conn.query_row("SELECT total_changes()", [], |r| r.get(0))?;
+            conn.execute(&format!("INSERT INTO {name} ({name}, rank) VALUES ('merge', -{FTS_MERGE_PAGES})"), [])?;
+            let after: i64 = conn.query_row("SELECT total_changes()", [], |r| r.get(0))?;
+            let took = t.elapsed();
+            longest = longest.max(took.as_millis() as u64);
+            // FTS5: a 'merge' that found work to do raises total_changes() by 2 or more.
+            if after - before < 2 {
+                return Ok((steps, longest));
+            }
+            steps += 1;
+            drop(_perf);
+            drop(conn);
+            if paced {
+                std::thread::sleep(took);
+            }
+        }
+    }
+
+    /// The daily retention job (P2-18): programmes past each source's cutoff, VOD details older
+    /// than `vod_details_ttl_ms`, reminders whose programme ended, and recents beyond the newest
+    /// `RECENTS_KEPT`.
+    pub fn run_retention(&self, now_ms: i64, vod_details_ttl_ms: i64) -> AppResult<RetentionReport> {
+        let (guide_rows, longest_delete_ms) = self.prune_old_guide(now_ms)?;
+        let vod_details = self.write_interactive().execute(
+            "DELETE FROM vod_details_cache WHERE cached_at_ms <= ?1",
+            params![now_ms - vod_details_ttl_ms],
+        )?;
+        let reminders = self.prune_expired_reminders(now_ms)?;
+        let recents = self.write_interactive().execute(
+            "DELETE FROM recents WHERE channel_id NOT IN
+               (SELECT channel_id FROM recents ORDER BY played_at_ms DESC LIMIT ?1)",
+            params![RECENTS_KEPT],
+        )?;
+        let (mut merge_steps, mut longest_merge_ms) = (0, 0);
+        for (name, _) in SEARCH_TABLES {
+            let (n, ms) = self.compact_search_index_paced(name, true)?;
+            merge_steps += n;
+            longest_merge_ms = longest_merge_ms.max(ms);
+        }
+        Ok(RetentionReport { guide_rows, vod_details, reminders, recents, longest_delete_ms, longest_merge_ms, merge_steps })
+    }
+
+    /// Deletes the programmes that ended before their source's cutoff: `GUIDE_KEEP_PAST_MS`
+    /// back, or the source's longest catch-up plus a day if that is further. A guide refreshed
+    /// every day loses nothing here (each import replaces it); this is for a source whose guide
+    /// stopped updating. The rows are listed by one read off the writer, then deleted
+    /// `RETENTION_DELETE_CHUNK` per bulk transaction, each checked again and unindexed first.
+    /// Returns the programmes deleted and the longest delete transaction in ms.
+    pub fn prune_old_guide(&self, now_ms: i64) -> AppResult<(usize, u64)> {
+        let cutoffs: Vec<(String, i64)> = {
+            let conn = self.read_conn();
+            let mut st = conn.prepare(
+                "SELECT s.id, COALESCE((SELECT MAX(c.catchup_days) FROM channel_rows c
+                                         WHERE c.source_id = s.id AND c.gen = s.active_catalog_gen), 0)
+                 FROM sources s",
+            )?;
+            let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+            let mut out = Vec::new();
+            for r in rows {
+                let (id, days) = r?;
+                let keep = GUIDE_KEEP_PAST_MS.max(days.clamp(0, 365).saturating_add(1).saturating_mul(86_400_000));
+                out.push((id, now_ms - keep));
+            }
+            out
+        };
+        let (mut total, mut longest) = (0, 0u64);
+        for (source_id, cutoff) in cutoffs {
+            let rowids: Vec<i64> = {
+                let conn = self.read_conn();
+                let mut st = conn.prepare("SELECT rowid FROM epg_programs WHERE source_id = ?1 AND stop_utc_ms < ?2")?;
+                let rows = st.query_map(params![source_id, cutoff], |r| r.get(0))?;
+                rows.collect::<Result<_, _>>()?
+            };
+            for chunk in rowids.chunks(RETENTION_DELETE_CHUNK) {
+                crate::jobs::check()?;
+                let mut conn = self.write_bulk()?;
+                let t = Instant::now();
+                let tx = conn.transaction()?;
+                let pending = epg_index_pending_range(&tx)?;
+                {
+                    let mut find = tx.prepare_cached(
+                        "SELECT title, category FROM epg_programs WHERE rowid = ?1 AND source_id = ?2 AND stop_utc_ms < ?3",
+                    )?;
+                    let mut fts_del = tx.prepare_cached(
+                        "INSERT INTO epg_fts (epg_fts, rowid, title, category) VALUES ('delete', ?1, ?2, ?3)",
+                    )?;
+                    let mut del = tx.prepare_cached("DELETE FROM epg_programs WHERE rowid = ?1")?;
+                    for id in chunk {
+                        let row: Option<(String, String)> = find
+                            .query_row(params![id, source_id, cutoff], |r| Ok((r.get(0)?, r.get(1)?)))
+                            .optional()?;
+                        let Some((title, category)) = row else { continue }; // gone or re-listed since
+                        if epg_row_indexed(pending, *id) {
+                            fts_del.execute(params![id, title, category])?;
+                        }
+                        del.execute(params![id])?;
+                        total += 1;
+                    }
+                }
+                tx.commit()?;
+                longest = longest.max(t.elapsed().as_millis() as u64);
+            }
+        }
+        Ok((total, longest)) // run_retention merges the search indexes next
     }
 
     pub fn prune_expired_reminders(&self, now_ms: i64) -> AppResult<usize> {
@@ -8546,6 +8717,157 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A source's guide: `channels` channels with 30-minute programmes from `from_ms` to `to_ms`.
+    fn guide_days(source: &str, channels: usize, from_ms: i64, to_ms: i64) -> Vec<EpgProgram> {
+        let mut out = Vec::new();
+        for c in 0..channels {
+            let mut t = from_ms;
+            while t < to_ms {
+                out.push(EpgProgram {
+                    id: format!("{source}:{c}:{t}"),
+                    source_id: source.into(),
+                    channel_tvg_id: format!("ch{c}"),
+                    title: format!("Programme {} on {c}", t / 1_800_000 % 97),
+                    description: "A few words about it".into(),
+                    start_utc_ms: t,
+                    stop_utc_ms: t + 1_800_000,
+                    category: if c % 3 == 0 { "News".into() } else { "Film".into() },
+                    episode: String::new(),
+                    poster_url: String::new(),
+                });
+                t += 1_800_000;
+            }
+        }
+        out
+    }
+
+    fn import_guide(db: &Database, source: &str, progs: &[EpgProgram]) {
+        let g = db.begin_epg_stage(source).unwrap();
+        for chunk in progs.chunks(5_000) {
+            db.stage_epg_batch(g, chunk).unwrap();
+        }
+        db.commit_epg_stage(source, g).unwrap();
+    }
+
+    #[test]
+    fn retention_keeps_each_sources_window_and_the_newest_recents() {
+        const DAY: i64 = 86_400_000;
+        let now = 100 * DAY;
+        let db = Database::open_in_memory().unwrap();
+        db.upsert_source(&make_test_source("s1")).unwrap();
+        db.upsert_source(&make_test_source("s2")).unwrap();
+        // s2 has a channel with two weeks of catch-up
+        let mut ch = make_test_channel("s2:1", "s2", "s2|g", "G", "Catch Up", "1", "ch0");
+        ch.catchup_days = 14;
+        db.replace_catalog(
+            "s2",
+            &[GroupInsert { id: "s2|g".into(), source_id: "s2".into(), raw_id: "g".into(), name: "G".into(), order_index: 0 }],
+            &[ch],
+            1000,
+        )
+        .unwrap();
+        // guides last imported 20 days ago, covering 30 days back to 2 days ahead of then
+        import_guide(&db, "s1", &guide_days("s1", 3, now - 50 * DAY, now - 18 * DAY));
+        import_guide(&db, "s1", &guide_days("s1", 3, now - 50 * DAY, now - 18 * DAY)); // two generations' worth of churn
+        import_guide(&db, "s2", &guide_days("s2", 3, now - 50 * DAY, now + 2 * DAY));
+        let before = |src: &str, cutoff: i64| {
+            count(&db, &format!("SELECT COUNT(*) FROM epg_programs WHERE source_id = '{src}' AND stop_utc_ms < {cutoff}"))
+        };
+        let s1_old = before("s1", now - 8 * DAY);
+        let s2_old = before("s2", now - 15 * DAY);
+        assert!(s1_old > 0 && s2_old > 0);
+        let s1_total = count(&db, "SELECT COUNT(*) FROM epg_programs WHERE source_id = 's1'");
+        let s2_total = count(&db, "SELECT COUNT(*) FROM epg_programs WHERE source_id = 's2'");
+
+        // VOD details: one stale, one fresh; reminders: one over, one ahead; 250 recents
+        {
+            let w = db.writer.lock();
+            w.execute_batch(&format!(
+                "INSERT INTO vod_details_cache (cache_key, source_id, kind, item_id, payload_json, cached_at_ms)
+                   VALUES ('old', 's1', 'movie', '1', '{{}}', {}), ('new', 's1', 'movie', '2', '{{}}', {});",
+                now - 8 * DAY,
+                now - DAY
+            ))
+            .unwrap();
+            for i in 0..250i64 {
+                w.execute("INSERT INTO recents (channel_id, played_at_ms) VALUES (?1, ?2)", params![format!("c{i}"), i]).unwrap();
+            }
+        }
+        for (id, stop) in [("r1", now - 1), ("r2", now + DAY)] {
+            db.add_reminder(&ReminderItem {
+                id: id.into(), channel_id: "s1:1".into(), channel_ref: String::new(), channel_name: "C".into(),
+                title: "T".into(), start_utc_ms: stop - 1_800_000, stop_utc_ms: stop, fired: false,
+            })
+            .unwrap();
+        }
+
+        let r = db.run_retention(now, 7 * DAY).unwrap();
+        assert_eq!(
+            (r.guide_rows, r.vod_details, r.reminders, r.recents),
+            ((s1_old + s2_old) as usize, 1, 1, 50)
+        );
+        // s1 keeps 8 days back, s2 its 14 days of catch-up plus one
+        assert_eq!(before("s1", now - 8 * DAY), 0);
+        assert_eq!(before("s2", now - 15 * DAY), 0);
+        assert_eq!(count(&db, "SELECT COUNT(*) FROM epg_programs WHERE source_id = 's1'"), s1_total - s1_old);
+        assert_eq!(count(&db, "SELECT COUNT(*) FROM epg_programs WHERE source_id = 's2'"), s2_total - s2_old);
+        assert!(count(&db, &format!("SELECT COUNT(*) FROM epg_programs WHERE source_id = 's2' AND stop_utc_ms < {}", now - 8 * DAY)) > 0);
+        assert_epg_index_matches(&db);
+        assert_eq!(epg_indexed(&db), count(&db, "SELECT COUNT(*) FROM epg_programs"));
+        assert_eq!(count(&db, "SELECT COUNT(*) FROM vod_details_cache WHERE cache_key = 'new'"), 1);
+        assert_eq!(count(&db, "SELECT COUNT(*) FROM recents"), 200);
+        assert_eq!(count(&db, "SELECT MIN(played_at_ms) FROM recents"), 50);
+        assert_eq!(db.list_reminders().unwrap().iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["r2"]);
+        // a second run finds nothing to delete or merge
+        let again = db.run_retention(now, 7 * DAY).unwrap();
+        assert_eq!((again.guide_rows, again.vod_details, again.reminders, again.recents, again.merge_steps), (0, 0, 0, 0, 0));
+    }
+
+    #[test]
+    fn fourteen_daily_imports_keep_the_database_size_steady() {
+        const DAY: i64 = 86_400_000;
+        let dir = std::env::temp_dir().join(format!("echostream_retention_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("r.db");
+        let db = Database::open(&path).unwrap();
+        db.upsert_source(&make_test_source("s1")).unwrap();
+        let group = [GroupInsert { id: "s1|g".into(), source_id: "s1".into(), raw_id: "g".into(), name: "G".into(), order_index: 0 }];
+        let mut sizes = Vec::new();
+        for day in 0..14i64 {
+            let now = 1_000 * DAY + day * DAY;
+            // the daily playlist refresh: 3,000 channels, a few renamed each day
+            let channels: Vec<ChannelInsert> = (0..3_000)
+                .map(|i| {
+                    let name = if i % 50 == day as usize { format!("Renamed {i} day {day}") } else { format!("Channel {i} HD") };
+                    make_test_channel(&format!("s1:{i}"), "s1", "s1|g", "G", &name, &i.to_string(), &format!("ch{i}"))
+                })
+                .collect();
+            db.replace_catalog("s1", &group, &channels, now).unwrap();
+            // what the guide sync keeps: a week back to two days ahead
+            import_guide(&db, "s1", &guide_days("s1", 40, now - 7 * DAY, now + 2 * DAY));
+            db.run_retention(now, 7 * DAY).unwrap();
+            db.checkpoint_wal().unwrap();
+            let bytes = std::fs::metadata(&path).unwrap().len();
+            let rows = count(&db, "SELECT COUNT(*) FROM epg_programs");
+            let free = count(&db, "SELECT freelist_count FROM pragma_freelist_count");
+            let fts = |t: &str| count(&db, &format!("SELECT COALESCE(SUM(length(block)), 0) FROM {t}_data"));
+            eprintln!(
+                "day {:2}: {:>9} bytes, {} programmes, {} free pages; search index bytes: guide {}, channels {}",
+                day + 1, bytes, rows, free, fts("epg_fts"), fts("channels_fts")
+            );
+            sizes.push(bytes as f64);
+        }
+        assert_epg_index_matches(&db);
+        // Day 1 holds one generation; from day 2 on an import writes the next beside the shown
+        // one and frees the old one, so the file holds two and then reuses its free pages.
+        let base = sizes[1];
+        for (d, s) in sizes.iter().enumerate().skip(1) {
+            assert!((s / base - 1.0).abs() <= 0.10, "day {}: {} bytes vs {} on day 2", d + 1, s, base);
+        }
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

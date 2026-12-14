@@ -7,9 +7,13 @@
 //! so a source that never answers holds one slot and delays no other source. A source whose
 //! refresh failed is not tried again for [`RETRY_BACKOFF`]. Each commit emits
 //! `catalog-updated` (see `JobManager::catalog_updated`), which the renderer reloads on.
+//!
+//! The same loop runs the daily retention job (P2-18): first checked five minutes after launch,
+//! then every minute, and run when the last run stored in the settings is a day old.
 
 use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Manager};
@@ -24,6 +28,19 @@ const CATALOG_FIRST: Duration = Duration::from_secs(20);
 const VOD_FIRST: Duration = Duration::from_secs(60);
 const TICK: Duration = Duration::from_secs(60);
 pub const RETRY_BACKOFF: Duration = Duration::from_secs(15 * 60);
+const MAINTENANCE_FIRST: Duration = Duration::from_secs(5 * 60);
+const MAINTENANCE_EVERY_MS: i64 = 86_400_000;
+const MAINTENANCE_LAST_KEY: &str = "maintenance_last_ms";
+
+/// When the first retention check runs. Debug builds read `ECHOSTREAM_DEBUG_MAINTENANCE_AFTER_S`
+/// (app tests).
+fn maintenance_first() -> Duration {
+    #[cfg(debug_assertions)]
+    if let Some(s) = std::env::var("ECHOSTREAM_DEBUG_MAINTENANCE_AFTER_S").ok().and_then(|v| v.parse().ok()) {
+        return Duration::from_secs(s);
+    }
+    MAINTENANCE_FIRST
+}
 
 #[derive(Default)]
 struct Book {
@@ -40,9 +57,11 @@ pub fn spawn(app: AppHandle) {
         let start = tokio::time::Instant::now();
         let mut next_catalog = start + CATALOG_FIRST;
         let mut next_vod = start + VOD_FIRST;
+        let mut next_maintenance = start + maintenance_first();
+        let maintenance = Arc::new(Maintenance::default());
         let mut first = true;
         loop {
-            tokio::time::sleep_until(next_catalog.min(next_vod)).await;
+            tokio::time::sleep_until(next_catalog.min(next_vod).min(next_maintenance)).await;
             let state = app.state::<AppState>();
             if state.jobs.is_closing() {
                 return;
@@ -57,7 +76,66 @@ pub fn spawn(app: AppHandle) {
                 vod_pass(&app, &sem, &book).await;
                 next_vod = now + TICK;
             }
+            if now >= next_maintenance {
+                maintenance_pass(&app, &maintenance);
+                next_maintenance = now + TICK;
+            }
         }
+    });
+}
+
+#[derive(Default)]
+struct Maintenance {
+    running: AtomicBool,
+    /// Not before: set when a run failed.
+    retry_at: Mutex<Option<Instant>>,
+}
+
+/// Starts the retention job in its own task if a day has passed since its last run.
+fn maintenance_pass(app: &AppHandle, m: &Arc<Maintenance>) {
+    if m.retry_at.lock().is_some_and(|t| Instant::now() < t) || m.running.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let (app, m) = (app.clone(), Arc::clone(m));
+    tauri::async_runtime::spawn(async move {
+        let state = app.state::<AppState>();
+        let db = Arc::clone(&state.db);
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let t0 = Instant::now();
+        let res = commands::run_blocking(move || {
+            let last: i64 = db.get_setting(MAINTENANCE_LAST_KEY)?.unwrap_or(0);
+            if now_ms - last < MAINTENANCE_EVERY_MS {
+                return Ok(None);
+            }
+            let r = db.run_retention(now_ms, commands::VOD_DETAILS_CACHE_TTL_MS)?;
+            db.set_setting(MAINTENANCE_LAST_KEY, &now_ms)?;
+            Ok(Some(r))
+        })
+        .await;
+        match res {
+            Ok(Some(r)) => state.player.push_log(&format!(
+                "Daily maintenance in {} ms: removed {} old guide programmes, {} expired VOD details, {} past reminders, {} old recents; search index merged in {} steps; longest writer transaction: delete {} ms, merge {} ms",
+                t0.elapsed().as_millis(),
+                r.guide_rows,
+                r.vod_details,
+                r.reminders,
+                r.recents,
+                r.merge_steps,
+                r.longest_delete_ms,
+                r.longest_merge_ms
+            )),
+            Ok(None) => {}
+            Err(e) => {
+                *m.retry_at.lock() = Some(Instant::now() + RETRY_BACKOFF);
+                state.player.push_log(&format!(
+                    "Daily maintenance failed after {} ms: {}; next try in {} min",
+                    t0.elapsed().as_millis(),
+                    e,
+                    RETRY_BACKOFF.as_secs() / 60
+                ));
+            }
+        }
+        m.running.store(false, Ordering::SeqCst);
     });
 }
 
