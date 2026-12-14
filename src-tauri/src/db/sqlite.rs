@@ -117,7 +117,7 @@ pub struct RetentionReport {
 /// it waits only briefly (P2-08, P2-11).
 const EPG_WRITE_CHUNK: usize = 1_000;
 /// Xtream VOD titles written per transaction, and old ones deleted per transaction (P2-09).
-const VOD_WRITE_CHUNK: usize = 1_000;
+const VOD_WRITE_CHUNK: usize = 500;
 const VOD_DELETE_CHUNK: usize = 250;
 
 thread_local! {
@@ -2360,6 +2360,7 @@ impl Database {
     ) -> AppResult<()> {
         for (i, chunk) in titles.chunks(VOD_WRITE_CHUNK).enumerate() {
             let mut conn = self.write_bulk()?;
+            let _perf = tracing::info_span!("perf.gen_insert_tx", table = "xtream_vod_titles").entered();
             let tx = conn.transaction()?;
             insert_xtream_vod_titles_tx(&tx, source_id, is_series, gen, chunk, start_order + i * VOD_WRITE_CHUNK, cat_names)?;
             tx.commit()?;

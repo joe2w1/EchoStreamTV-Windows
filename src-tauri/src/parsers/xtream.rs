@@ -184,6 +184,208 @@ pub async fn check_provider_status(
     }
 }
 
+/// A JSON scalar as text, read the way `value_as_str` reads a `Value`: strings trimmed, numbers
+/// printed, anything else empty. Providers send ids and numbers either way (P2-20).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Text(pub String);
+
+impl Text {
+    /// What `value_as_i64` reads from the same JSON value.
+    pub fn as_i64(&self) -> Option<i64> {
+        self.0.parse().ok()
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for Text {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = Text;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("a JSON value")
+            }
+            fn visit_str<E>(self, v: &str) -> Result<Text, E> {
+                Ok(Text(v.trim().to_string()))
+            }
+            fn visit_string<E>(self, v: String) -> Result<Text, E> {
+                Ok(if v.trim().len() == v.len() { Text(v) } else { Text(v.trim().to_string()) })
+            }
+            fn visit_i64<E>(self, v: i64) -> Result<Text, E> {
+                Ok(Text(v.to_string()))
+            }
+            fn visit_u64<E>(self, v: u64) -> Result<Text, E> {
+                Ok(Text(v.to_string()))
+            }
+            fn visit_f64<E>(self, v: f64) -> Result<Text, E> {
+                Ok(Text(serde_json::Number::from_f64(v).map(|n| n.to_string()).unwrap_or_default()))
+            }
+            fn visit_bool<E>(self, _v: bool) -> Result<Text, E> {
+                Ok(Text::default())
+            }
+            fn visit_unit<E>(self) -> Result<Text, E> {
+                Ok(Text::default())
+            }
+            fn visit_none<E>(self) -> Result<Text, E> {
+                Ok(Text::default())
+            }
+            fn visit_some<D2: Deserializer<'de>>(self, d: D2) -> Result<Text, D2::Error> {
+                <Text as serde::Deserialize>::deserialize(d)
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Text, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(Text::default())
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Text, A::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(Text::default())
+            }
+        }
+        d.deserialize_any(V)
+    }
+}
+
+/// One element of a `get_live_streams`, `get_vod_streams` or `get_series` list: only the
+/// fields the app reads, each as [`Text`]. Read straight from the stream instead of through a
+/// `serde_json::Value` per item (P2-20). A repeated key keeps its last value and an element
+/// that is not an object reads as empty, as with `Value`.
+#[derive(Debug, Default)]
+pub struct XtreamItem {
+    pub stream_id: Text,
+    pub series_id: Text,
+    pub name: Text,
+    pub category_id: Text,
+    pub category_name: Text,
+    pub tv_archive: Text,
+    pub tv_archive_duration: Text,
+    pub stream_icon: Text,
+    pub epg_channel_id: Text,
+    pub num: Text,
+    pub year: Text,
+    pub releasedate: Text,
+    pub release_date_camel: Text,
+    pub release_date: Text,
+    pub container_extension: Text,
+    pub cover: Text,
+    pub rating: Text,
+    pub plot: Text,
+    pub added: Text,
+    pub last_modified: Text,
+}
+
+impl<'de> serde::Deserialize<'de> for XtreamItem {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        enum Key {
+            StreamId, SeriesId, Name, CategoryId, CategoryName, TvArchive, TvArchiveDuration,
+            StreamIcon, EpgChannelId, Num, Year, Releasedate, ReleaseDateCamel, ReleaseDate,
+            ContainerExtension, Cover, Rating, Plot, Added, LastModified, Other,
+        }
+        impl<'de> serde::Deserialize<'de> for Key {
+            fn deserialize<D2: Deserializer<'de>>(d: D2) -> Result<Self, D2::Error> {
+                struct KV;
+                impl<'de> Visitor<'de> for KV {
+                    type Value = Key;
+                    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                        f.write_str("a key")
+                    }
+                    fn visit_str<E>(self, k: &str) -> Result<Key, E> {
+                        Ok(match k {
+                            "stream_id" => Key::StreamId,
+                            "series_id" => Key::SeriesId,
+                            "name" => Key::Name,
+                            "category_id" => Key::CategoryId,
+                            "category_name" => Key::CategoryName,
+                            "tv_archive" => Key::TvArchive,
+                            "tv_archive_duration" => Key::TvArchiveDuration,
+                            "stream_icon" => Key::StreamIcon,
+                            "epg_channel_id" => Key::EpgChannelId,
+                            "num" => Key::Num,
+                            "year" => Key::Year,
+                            "releasedate" => Key::Releasedate,
+                            "releaseDate" => Key::ReleaseDateCamel,
+                            "release_date" => Key::ReleaseDate,
+                            "container_extension" => Key::ContainerExtension,
+                            "cover" => Key::Cover,
+                            "rating" => Key::Rating,
+                            "plot" => Key::Plot,
+                            "added" => Key::Added,
+                            "last_modified" => Key::LastModified,
+                            _ => Key::Other,
+                        })
+                    }
+                }
+                d.deserialize_str(KV)
+            }
+        }
+
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = XtreamItem;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("a JSON value")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<XtreamItem, A::Error> {
+                let mut it = XtreamItem::default();
+                while let Some(k) = map.next_key::<Key>()? {
+                    let slot = match k {
+                        Key::StreamId => &mut it.stream_id,
+                        Key::SeriesId => &mut it.series_id,
+                        Key::Name => &mut it.name,
+                        Key::CategoryId => &mut it.category_id,
+                        Key::CategoryName => &mut it.category_name,
+                        Key::TvArchive => &mut it.tv_archive,
+                        Key::TvArchiveDuration => &mut it.tv_archive_duration,
+                        Key::StreamIcon => &mut it.stream_icon,
+                        Key::EpgChannelId => &mut it.epg_channel_id,
+                        Key::Num => &mut it.num,
+                        Key::Year => &mut it.year,
+                        Key::Releasedate => &mut it.releasedate,
+                        Key::ReleaseDateCamel => &mut it.release_date_camel,
+                        Key::ReleaseDate => &mut it.release_date,
+                        Key::ContainerExtension => &mut it.container_extension,
+                        Key::Cover => &mut it.cover,
+                        Key::Rating => &mut it.rating,
+                        Key::Plot => &mut it.plot,
+                        Key::Added => &mut it.added,
+                        Key::LastModified => &mut it.last_modified,
+                        Key::Other => {
+                            map.next_value::<IgnoredAny>()?;
+                            continue;
+                        }
+                    };
+                    *slot = map.next_value::<Text>()?;
+                }
+                Ok(it)
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<XtreamItem, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(XtreamItem::default())
+            }
+            fn visit_str<E>(self, _v: &str) -> Result<XtreamItem, E> {
+                Ok(XtreamItem::default())
+            }
+            fn visit_i64<E>(self, _v: i64) -> Result<XtreamItem, E> {
+                Ok(XtreamItem::default())
+            }
+            fn visit_u64<E>(self, _v: u64) -> Result<XtreamItem, E> {
+                Ok(XtreamItem::default())
+            }
+            fn visit_f64<E>(self, _v: f64) -> Result<XtreamItem, E> {
+                Ok(XtreamItem::default())
+            }
+            fn visit_bool<E>(self, _v: bool) -> Result<XtreamItem, E> {
+                Ok(XtreamItem::default())
+            }
+            fn visit_unit<E>(self) -> Result<XtreamItem, E> {
+                Ok(XtreamItem::default())
+            }
+            fn visit_none<E>(self) -> Result<XtreamItem, E> {
+                Ok(XtreamItem::default())
+            }
+        }
+        d.deserialize_any(V)
+    }
+}
+
 fn value_as_i64(v: Option<&Value>) -> Option<i64> {
     match v? {
         Value::Number(n) => n.as_i64(),
@@ -323,8 +525,8 @@ pub async fn test_xtream_connection_with_headers(
 /// reaches the parser as an I/O error, never as a clean end of file, so a cut-off body cannot
 /// be mistaken for a short one (P1-01).
 pub struct ChannelReader {
-    rx: tokio::sync::mpsc::Receiver<Result<Vec<u8>, String>>,
-    buf: Vec<u8>,
+    rx: tokio::sync::mpsc::Receiver<Result<bytes::Bytes, String>>,
+    buf: bytes::Bytes,
     pos: usize,
 }
 
@@ -334,9 +536,9 @@ impl ChannelReader {
     pub fn from_chunks(chunks: Vec<Result<Vec<u8>, String>>) -> Self {
         let (tx, rx) = tokio::sync::mpsc::channel(chunks.len().max(1));
         for c in chunks {
-            tx.try_send(c).expect("channel sized for every chunk");
+            tx.try_send(c.map(bytes::Bytes::from)).expect("channel sized for every chunk");
         }
-        ChannelReader { rx, buf: Vec::new(), pos: 0 }
+        ChannelReader { rx, buf: bytes::Bytes::new(), pos: 0 }
     }
 }
 
@@ -375,7 +577,7 @@ impl Read for ChannelReader {
 pub fn spawn_response_reader(
     mut resp: reqwest::Response,
 ) -> (ChannelReader, tokio::task::JoinHandle<Result<(), String>>) {
-    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Vec<u8>, String>>(16);
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<bytes::Bytes, String>>(16);
     // Inside a job (P2-12) the pump reports downloaded bytes against Content-Length and stops
     // the download as soon as the job is cancelled; the reader then fails like a cut-off body.
     let job = crate::jobs::current();
@@ -403,7 +605,7 @@ pub fn spawn_response_reader(
                     if let Some(j) = &job {
                         j.progress(got, total);
                     }
-                    if tx.send(Ok(chunk.to_vec())).await.is_err() {
+                    if tx.send(Ok(chunk)).await.is_err() {
                         return Ok(());
                     }
                 }
@@ -420,22 +622,27 @@ pub fn spawn_response_reader(
     (
         ChannelReader {
             rx,
-            buf: Vec::new(),
+            buf: bytes::Bytes::new(),
             pos: 0,
         },
         handle,
     )
 }
 
-pub fn stream_json_array<R: Read, F: FnMut(Value) -> AppResult<()>>(
-    reader: R,
-    mut on_item: F,
-) -> AppResult<usize> {
-    struct ArraySeed<'a, F>(&'a mut F);
+/// Calls `on_item` for each element of a top-level JSON array read from `reader`, one at a
+/// time; a body that is not an array (an error object, `null`) has no elements.
+pub fn stream_json_array<T, R, F>(reader: R, mut on_item: F) -> AppResult<usize>
+where
+    T: serde::de::DeserializeOwned,
+    R: Read,
+    F: FnMut(T) -> AppResult<()>,
+{
+    struct ArraySeed<'a, T, F>(&'a mut F, std::marker::PhantomData<T>);
 
-    impl<'de, 'a, F> DeserializeSeed<'de> for ArraySeed<'a, F>
+    impl<'de, 'a, T, F> DeserializeSeed<'de> for ArraySeed<'a, T, F>
     where
-        F: FnMut(Value) -> AppResult<()>,
+        T: serde::de::DeserializeOwned,
+        F: FnMut(T) -> AppResult<()>,
     {
         type Value = usize;
 
@@ -443,11 +650,12 @@ pub fn stream_json_array<R: Read, F: FnMut(Value) -> AppResult<()>>(
         where
             D: Deserializer<'de>,
         {
-            struct SeqVisitor<'a, F>(&'a mut F);
+            struct SeqVisitor<'a, T, F>(&'a mut F, std::marker::PhantomData<T>);
 
-            impl<'de, 'a, F> Visitor<'de> for SeqVisitor<'a, F>
+            impl<'de, 'a, T, F> Visitor<'de> for SeqVisitor<'a, T, F>
             where
-                F: FnMut(Value) -> AppResult<()>,
+                T: serde::de::DeserializeOwned,
+                F: FnMut(T) -> AppResult<()>,
             {
                 type Value = usize;
 
@@ -460,7 +668,7 @@ pub fn stream_json_array<R: Read, F: FnMut(Value) -> AppResult<()>>(
                     A: SeqAccess<'de>,
                 {
                     let mut count = 0usize;
-                    while let Some(val) = seq.next_element::<Value>()? {
+                    while let Some(val) = seq.next_element::<T>()? {
                         (self.0)(val).map_err(serde::de::Error::custom)?;
                         count += 1;
                     }
@@ -497,17 +705,114 @@ pub fn stream_json_array<R: Read, F: FnMut(Value) -> AppResult<()>>(
                 }
             }
 
-            deserializer.deserialize_any(SeqVisitor(self.0))
+            deserializer.deserialize_any(SeqVisitor(self.0, std::marker::PhantomData))
         }
     }
 
     let buf_reader = BufReader::with_capacity(64 * 1024, reader);
     let mut de = serde_json::Deserializer::from_reader(buf_reader);
-    match ArraySeed(&mut on_item).deserialize(&mut de) {
+    match ArraySeed(&mut on_item, std::marker::PhantomData).deserialize(&mut de) {
         Ok(count) => Ok(count),
         Err(e) if e.is_eof() && e.line() <= 1 && e.column() == 0 => Ok(0),
         Err(e) => Err(AppError::Invalid(format!("JSON stream parse error: {e}"))),
     }
+}
+
+/// Parses a `get_live_streams` body into channels, adding a group for each category the
+/// category list did not name.
+pub fn parse_live_streams<R: Read>(
+    reader: R,
+    source_id: &str,
+    user_agent: &str,
+    referrer: &str,
+    mut groups: Vec<GroupInsert>,
+    mut seen_group_ids: std::collections::HashSet<String>,
+    mut group_names: std::collections::HashMap<String, String>,
+) -> AppResult<(Vec<GroupInsert>, Vec<ChannelInsert>)> {
+    let (source_id_owned, ua_owned, ref_owned) = (source_id.to_string(), user_agent.to_string(), referrer.to_string());
+    let mut channels = Vec::new();
+    let mut seen_stream_ids = std::collections::HashSet::new();
+    let mut idx = 0usize;
+
+    stream_json_array(reader, |item: XtreamItem| {
+        let cur_idx = idx;
+        idx += 1;
+        let XtreamItem {
+            stream_id: Text(sid),
+            name: Text(name),
+            category_id: Text(cid),
+            category_name,
+            tv_archive,
+            tv_archive_duration,
+            stream_icon,
+            epg_channel_id,
+            num,
+            ..
+        } = item;
+        if sid.is_empty() || name.is_empty() {
+            return Ok(());
+        }
+        let (raw_cid, group_id) = if cid.is_empty() {
+            ("general".to_string(), format!("{source_id_owned}|general"))
+        } else {
+            (cid.clone(), format!("{source_id_owned}|{cid}"))
+        };
+        let group_title = if let Some(existing_name) = group_names.get(&raw_cid) {
+            existing_name.clone()
+        } else {
+            let derived = category_name.0;
+            let fallback_name = if !derived.is_empty() {
+                derived
+            } else if raw_cid == "general" || raw_cid == "0" {
+                "General".to_string()
+            } else {
+                format!("Category {raw_cid}")
+            };
+            group_names.insert(raw_cid.clone(), fallback_name.clone());
+            if seen_group_ids.insert(group_id.clone()) {
+                groups.push(GroupInsert {
+                    id: group_id.clone(),
+                    source_id: source_id_owned.clone(),
+                    raw_id: raw_cid.clone(),
+                    name: fallback_name.clone(),
+                    order_index: groups.len() as i32,
+                });
+            }
+            fallback_name
+        };
+        let tv_archive = tv_archive.as_i64().unwrap_or(0) as i32;
+        let tv_arch_dur = tv_archive_duration.as_i64().unwrap_or(0) as i32;
+        let days = archive_days(tv_archive, tv_arch_dur);
+
+        let ch_id = if seen_stream_ids.insert(sid.clone()) {
+            format!("{source_id_owned}:{sid}")
+        } else {
+            format!("{source_id_owned}:{sid}:{cur_idx}")
+        };
+
+        channels.push(ChannelInsert {
+            id: ch_id,
+            source_id: source_id_owned.clone(),
+            group_id,
+            group_title,
+            provider_name: name.clone(),
+            stream_id: sid,
+            raw_m3u_url: None,
+            logo_url: stream_icon.0,
+            tvg_id: epg_channel_id.0,
+            tvg_name: name,
+            channel_number: num.as_i64().unwrap_or(0) as i32,
+            user_agent: ua_owned.clone(),
+            http_referrer: ref_owned.clone(),
+            catchup_type: if days > 0 { "xc".into() } else { String::new() },
+            catchup_days: days,
+            catchup_source: String::new(),
+            tvg_shift_minutes: 0,
+        });
+        Ok(())
+    })?;
+
+    Ok((groups, channels))
 }
 
 pub async fn fetch_live_catalog(
@@ -524,8 +829,13 @@ pub async fn fetch_live_catalog(
     let cats_url = format!("{base}/player_api.php?username={u}&password={p}&action=get_live_categories");
     let streams_url = format!("{base}/player_api.php?username={u}&password={p}&action=get_live_streams");
 
-    let cats_json = get_json_with_headers(client, &cats_url, user_agent, referrer).await.ok();
-    let streams_resp = send_with_headers(client, &streams_url, user_agent, referrer).await?;
+    // Both requests at once (P2-20); the category list is optional, as before.
+    let (cats_json, streams_resp) = tokio::join!(
+        get_json_with_headers(client, &cats_url, user_agent, referrer),
+        send_with_headers(client, &streams_url, user_agent, referrer),
+    );
+    let cats_json = cats_json.ok();
+    let streams_resp = streams_resp?;
 
     let mut groups = Vec::new();
     let mut seen_group_ids = std::collections::HashSet::new();
@@ -558,80 +868,7 @@ pub async fn fetch_live_catalog(
     let ref_owned = referrer.to_string();
 
     let parse_handle = tokio::task::spawn_blocking(move || {
-        let mut channels = Vec::new();
-        let mut seen_stream_ids = std::collections::HashSet::new();
-        let mut idx = 0usize;
-
-        stream_json_array(reader, |item| {
-            let cur_idx = idx;
-            idx += 1;
-            let sid = value_as_str(item.get("stream_id"));
-            let name = value_as_str(item.get("name"));
-            if sid.is_empty() || name.is_empty() {
-                return Ok(());
-            }
-            let cid = value_as_str(item.get("category_id"));
-            let (raw_cid, group_id) = if cid.is_empty() {
-                ("general".to_string(), format!("{source_id_owned}|general"))
-            } else {
-                (cid.clone(), format!("{source_id_owned}|{cid}"))
-            };
-            let group_title = if let Some(existing_name) = group_names.get(&raw_cid) {
-                existing_name.clone()
-            } else {
-                let derived = value_as_str(item.get("category_name"));
-                let fallback_name = if !derived.is_empty() {
-                    derived
-                } else if raw_cid == "general" || raw_cid == "0" {
-                    "General".to_string()
-                } else {
-                    format!("Category {raw_cid}")
-                };
-                group_names.insert(raw_cid.clone(), fallback_name.clone());
-                if seen_group_ids.insert(group_id.clone()) {
-                    groups.push(GroupInsert {
-                        id: group_id.clone(),
-                        source_id: source_id_owned.clone(),
-                        raw_id: raw_cid.clone(),
-                        name: fallback_name.clone(),
-                        order_index: groups.len() as i32,
-                    });
-                }
-                fallback_name
-            };
-            let tv_archive = value_as_i64(item.get("tv_archive")).unwrap_or(0) as i32;
-            let tv_arch_dur = value_as_i64(item.get("tv_archive_duration")).unwrap_or(0) as i32;
-            let days = archive_days(tv_archive, tv_arch_dur);
-
-            let ch_id = if seen_stream_ids.insert(sid.clone()) {
-                format!("{source_id_owned}:{sid}")
-            } else {
-                format!("{source_id_owned}:{sid}:{cur_idx}")
-            };
-
-            channels.push(ChannelInsert {
-                id: ch_id,
-                source_id: source_id_owned.clone(),
-                group_id,
-                group_title,
-                provider_name: name.clone(),
-                stream_id: sid,
-                raw_m3u_url: None,
-                logo_url: value_as_str(item.get("stream_icon")),
-                tvg_id: value_as_str(item.get("epg_channel_id")),
-                tvg_name: name,
-                channel_number: value_as_i64(item.get("num")).unwrap_or(0) as i32,
-                user_agent: ua_owned.clone(),
-                http_referrer: ref_owned.clone(),
-                catchup_type: if days > 0 { "xc".into() } else { String::new() },
-                catchup_days: days,
-                catchup_source: String::new(),
-                tvg_shift_minutes: 0,
-            });
-            Ok(())
-        })?;
-
-        Ok::<(Vec<GroupInsert>, Vec<ChannelInsert>), AppError>((groups, channels))
+        parse_live_streams(reader, &source_id_owned, &ua_owned, &ref_owned, groups, seen_group_ids, group_names)
     });
 
     let parse_res = parse_handle
@@ -683,24 +920,25 @@ async fn get_json_with_headers(
         .map_err(AppError::from)
 }
 
-fn parse_vod_title_from_value(item: &Value, is_series: bool) -> Option<VodTitle> {
-    let id = value_as_str(if is_series {
-        item.get("series_id")
-    } else {
-        item.get("stream_id")
-    });
-    let name = value_as_str(item.get("name"));
+fn vod_title(item: XtreamItem, is_series: bool) -> Option<VodTitle> {
+    let XtreamItem {
+        stream_id, series_id, name, year, releasedate, release_date_camel, release_date,
+        container_extension, cover, stream_icon, rating, plot, category_id, added, last_modified, ..
+    } = item;
+    let id = if is_series { series_id.0 } else { stream_id.0 };
+    let name = name.0;
     if id.is_empty() || name.is_empty() {
         return None;
     }
-    let year = value_as_str(item.get("year"))
-        .if_empty_then(|| value_as_str(item.get("releasedate")))
-        .if_empty_then(|| value_as_str(item.get("releaseDate")))
-        .if_empty_then(|| value_as_str(item.get("release_date")))
+    let year = year
+        .0
+        .if_empty_then(|| releasedate.0)
+        .if_empty_then(|| release_date_camel.0)
+        .if_empty_then(|| release_date.0)
         .chars()
         .take(4)
         .collect::<String>();
-    let raw_ext = value_as_str(item.get("container_extension"));
+    let raw_ext = container_extension.0;
     let ext = if !is_series && raw_ext.is_empty() {
         "mp4".to_string()
     } else {
@@ -709,19 +947,26 @@ fn parse_vod_title_from_value(item: &Value, is_series: bool) -> Option<VodTitle>
     Some(VodTitle {
         id,
         name,
-        poster: value_as_str(if is_series {
-            item.get("cover")
-        } else {
-            item.get("stream_icon")
-        }),
-        rating: value_as_str(item.get("rating")),
+        poster: if is_series { cover.0 } else { stream_icon.0 },
+        rating: rating.0,
         year,
         ext,
-        plot: value_as_str(item.get("plot")),
+        plot: plot.0,
         is_series,
-        category_id: value_as_str(item.get("category_id")),
-        added: value_as_str(item.get("added"))
-            .if_empty_then(|| value_as_str(item.get("last_modified"))),
+        category_id: category_id.0,
+        added: added.0.if_empty_then(|| last_modified.0),
+    })
+}
+
+/// Parses a `get_vod_streams` / `get_series` body; items without an id or name are skipped.
+pub fn parse_vod_titles<R: Read>(
+    reader: R,
+    is_series: bool,
+    mut on_title: impl FnMut(VodTitle) -> AppResult<()>,
+) -> AppResult<usize> {
+    stream_json_array(reader, |item: XtreamItem| match vod_title(item, is_series) {
+        Some(title) => on_title(title),
+        None => Ok(()),
     })
 }
 
@@ -777,7 +1022,8 @@ pub async fn fetch_vod_titles(
     let mut out = Vec::new();
     if let Some(arr) = json.as_array() {
         for item in arr.iter().take(400) {
-            if let Some(title) = parse_vod_title_from_value(item, is_series) {
+            let item = <XtreamItem as serde::Deserialize>::deserialize(item).unwrap_or_default();
+            if let Some(title) = vod_title(item, is_series) {
                 out.push(title);
             }
         }
@@ -832,8 +1078,8 @@ pub async fn sync_xtream_vod_cache(
             let mut batch: Vec<VodTitle> = Vec::with_capacity(5000);
             let mut start_order = 0usize;
             let mut total_titles = 0usize;
-            stream_json_array(reader, |item| {
-                if let Some(title) = parse_vod_title_from_value(&item, is_series) {
+            parse_vod_titles(reader, is_series, |title| {
+                {
                     batch.push(title);
                     if batch.len() >= 5000 {
                         crate::jobs::check()?; // Cancel lands between batches (P2-12)
@@ -1545,7 +1791,7 @@ mod tests {
         assert!(res.is_err(), "XMLTV: {res:?}");
 
         let json = "[{\"stream_id\":1,\"name\":\"A\"},{\"stream_id\":2,";
-        assert!(stream_json_array(cut_off(json), |_| Ok(())).is_err());
+        assert!(stream_json_array(cut_off(json), |_: XtreamItem| Ok(())).is_err());
     }
 
     #[test]
@@ -1600,12 +1846,82 @@ mod tests {
         }
     }
 
+    /// P2-20: every field of the typed item reads what `value_as_str` / `value_as_i64` read from
+    /// the same element, for numbers, floats, padded strings, nulls, nested values, repeated
+    /// keys and elements that are not objects.
+    #[test]
+    fn typed_items_read_what_the_value_path_read() {
+        let body = r#"[
+            {"stream_id":101,"name":"  A  ","category_id":"7","tv_archive":1,"tv_archive_duration":"5","num":3,"stream_icon":null,"epg_channel_id":"a.uk"},
+            {"stream_id":"102","name":"B","category_id":7,"tv_archive":"1","tv_archive_duration":7.0,"num":"  4 ","rating":7.25,"added":"1600000000"},
+            {"stream_id":18446744073709551615,"name":"C","num":-2,"rating":"8","year":2019,"plot":{"x":1},"cover":[1,2],"container_extension":true},
+            {"series_id":9,"name":"D","releaseDate":"2021-05-01","release_date":"1999","last_modified":1700000000,"name":"D2","num":1e3},
+            {"stream_id":5,"name":"","category_name":"Sport"},
+            "not an object", 17, null, [1,2],
+            {"stream_id":"  ","name":"E","tv_archive":"x","num":"3.5","releasedate":" 2020-01-01 "}
+        ]"#;
+        let values: Vec<Value> = serde_json::from_str(body).unwrap();
+        let mut items: Vec<XtreamItem> = Vec::new();
+        stream_json_array(body.as_bytes(), |it: XtreamItem| {
+            items.push(it);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(items.len(), values.len());
+        let fields: [(&str, fn(&XtreamItem) -> &Text); 20] = [
+            ("stream_id", |i| &i.stream_id), ("series_id", |i| &i.series_id), ("name", |i| &i.name),
+            ("category_id", |i| &i.category_id), ("category_name", |i| &i.category_name),
+            ("tv_archive", |i| &i.tv_archive), ("tv_archive_duration", |i| &i.tv_archive_duration),
+            ("stream_icon", |i| &i.stream_icon), ("epg_channel_id", |i| &i.epg_channel_id), ("num", |i| &i.num),
+            ("year", |i| &i.year), ("releasedate", |i| &i.releasedate), ("releaseDate", |i| &i.release_date_camel),
+            ("release_date", |i| &i.release_date), ("container_extension", |i| &i.container_extension),
+            ("cover", |i| &i.cover), ("rating", |i| &i.rating), ("plot", |i| &i.plot), ("added", |i| &i.added),
+            ("last_modified", |i| &i.last_modified),
+        ];
+        for (k, (v, it)) in values.iter().zip(&items).enumerate() {
+            for (name, get) in fields {
+                assert_eq!(get(it).0, value_as_str(v.get(name)), "element {k}, {name}");
+                assert_eq!(get(it).as_i64(), value_as_i64(v.get(name)), "element {k}, {name} as a number");
+            }
+        }
+        // A repeated key keeps the last value, as serde_json's map does.
+        assert_eq!(items[3].name.0, "D2");
+    }
+
+    /// P2-20: the live and VOD parsers on a mixed body.
+    #[test]
+    fn live_and_vod_lists_parse_from_typed_items() {
+        let live = r#"[{"stream_id":1,"name":"One","category_id":"4","tv_archive":1,"tv_archive_duration":"3","num":"12","stream_icon":"http://l/1.png","epg_channel_id":"one.uk"},
+                       {"stream_id":"1","name":"One again","category_name":"Extra","category_id":"9"},
+                       {"stream_id":2,"name":""}, "x"]"#;
+        let (groups, ch) = parse_live_streams(
+            live.as_bytes(), "s", "ua", "ref", Vec::new(), std::collections::HashSet::new(), std::collections::HashMap::new(),
+        )
+        .unwrap();
+        assert_eq!(ch.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), vec!["s:1", "s:1:1"]);
+        assert_eq!((ch[0].channel_number, ch[0].catchup_days, ch[0].catchup_type.as_str()), (12, 3, "xc"));
+        assert_eq!((ch[0].logo_url.as_str(), ch[0].tvg_id.as_str(), ch[0].group_title.as_str()), ("http://l/1.png", "one.uk", "Category 4"));
+        assert_eq!(ch[1].group_title, "Extra");
+        assert_eq!(groups.iter().map(|g| g.raw_id.as_str()).collect::<Vec<_>>(), vec!["4", "9"]);
+
+        let vod = r#"[{"stream_id":7,"name":"M","releaseDate":"2011-02-03","rating":6.5,"stream_icon":"p","last_modified":"9"},
+                      {"series_id":8,"name":"S","cover":"c","year":"1990"},{"stream_id":9}]"#;
+        let mut movies = Vec::new();
+        assert_eq!(parse_vod_titles(vod.as_bytes(), false, |t| { movies.push(t); Ok(()) }).unwrap(), 3);
+        assert_eq!(movies.len(), 1);
+        let m = &movies[0];
+        assert_eq!((m.id.as_str(), m.year.as_str(), m.rating.as_str(), m.ext.as_str(), m.poster.as_str(), m.added.as_str()), ("7", "2011", "6.5", "mp4", "p", "9"));
+        let mut series = Vec::new();
+        parse_vod_titles(vod.as_bytes(), true, |t| { series.push(t); Ok(()) }).unwrap();
+        assert_eq!(series.iter().map(|t| (t.id.as_str(), t.poster.as_str(), t.year.as_str(), t.ext.as_str())).collect::<Vec<_>>(), vec![("8", "c", "1990", "")]);
+    }
+
     #[test]
     fn stream_json_array_handles_arrays_and_non_arrays() {
         let mut items = Vec::new();
         let count = stream_json_array(
             std::io::Cursor::new(br#"[{"id":1},{"id":2}]"#),
-            |v| {
+            |v: Value| {
                 items.push(v);
                 Ok(())
             },
@@ -1615,15 +1931,15 @@ mod tests {
         assert_eq!(items.len(), 2);
 
         assert_eq!(
-            stream_json_array(std::io::Cursor::new(b""), |_| Ok(())).unwrap(),
+            stream_json_array(std::io::Cursor::new(b""), |_: XtreamItem| Ok(())).unwrap(),
             0
         );
         assert_eq!(
-            stream_json_array(std::io::Cursor::new(br#"{"user_info":{}}"#), |_| Ok(())).unwrap(),
+            stream_json_array(std::io::Cursor::new(br#"{"user_info":{}}"#), |_: XtreamItem| Ok(())).unwrap(),
             0
         );
         assert_eq!(
-            stream_json_array(std::io::Cursor::new(b"null"), |_| Ok(())).unwrap(),
+            stream_json_array(std::io::Cursor::new(b"null"), |_: XtreamItem| Ok(())).unwrap(),
             0
         );
     }

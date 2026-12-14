@@ -73,6 +73,11 @@ name = "tails"
 harness = false
 required-features = ["perf-fixtures"]
 
+[[bench]]
+name = "xtream"
+harness = false
+required-features = ["perf-fixtures"]
+
 [[example]]
 name = "gen_fixtures"
 required-features = ["perf-fixtures"]
