@@ -738,7 +738,8 @@ export function createQuickGuide(
     activeMenu = menu;
     document.body.appendChild(menu);
 
-    const topMin = store.get().fullscreen ? 8 : 44;
+    // Below the title bar, which is on screen whenever menus are (P3-19).
+    const topMin = 44;
     const pad = 8;
     menu.style.maxHeight = `${Math.max(120, window.innerHeight - topMin - pad)}px`;
     menu.style.overflowY = "auto";

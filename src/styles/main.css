@@ -1,6 +1,7 @@
 :root {
   --bg-obsidian: #04070d;
   --glass-bg: rgba(11, 16, 26, 0.78);
+  --glass-bg-solid: rgba(11, 16, 26, 0.9);
   --glass-bg-heavy: rgba(8, 12, 20, 0.92);
   --glass-surface: rgba(255, 255, 255, 0.06);
   --glass-surface-hover: rgba(255, 255, 255, 0.12);
@@ -28,6 +29,7 @@
 
 body.high-contrast {
   --glass-bg: rgba(5, 8, 14, 0.94);
+  --glass-bg-solid: rgba(5, 8, 14, 0.94);
   --hairline: rgba(255, 255, 255, 0.28);
   --text-secondary: rgba(248, 250, 252, 0.92);
   --focus-ring: 0 0 0 3px #ffffff, 0 0 0 5px var(--accent-cyan);
@@ -63,17 +65,16 @@ body.video-active {
   display: none !important;
 }
 
+/* P3-20: panels and pills are solid surfaces. A backdrop blur over live video is redone by the
+   compositor for every video frame; the slightly more opaque background keeps the look. */
 .glass-panel {
-  background: var(--glass-bg);
-  backdrop-filter: blur(22px) saturate(145%);
-  -webkit-backdrop-filter: blur(22px) saturate(145%);
+  background: var(--glass-bg-solid);
   border: 1px solid var(--hairline);
   box-shadow: var(--shadow-elevated);
 }
 
 .glass-pill {
-  background: rgba(10, 15, 25, 0.78);
-  backdrop-filter: blur(16px) saturate(140%);
+  background: rgba(10, 15, 25, 0.88);
   border: 1px solid var(--hairline);
   border-radius: var(--radius-pill);
 }
@@ -90,8 +91,7 @@ body.video-active {
   align-items: center;
   justify-content: space-between;
   padding: 0 10px 0 14px;
-  background: rgba(6, 10, 18, 0.72);
-  backdrop-filter: blur(14px);
+  background: rgba(6, 10, 18, 0.9);
   border-bottom: 1px solid rgba(255, 255, 255, 0.08);
   transition: opacity 0.25s ease, transform 0.25s ease;
 }
@@ -243,8 +243,10 @@ body.is-fullscreen.hud-hidden .titlebar {
   pointer-events: none;
 }
 
+/* P3-19: the title bar stays visible with the HUD in fullscreen (it hides with it), so the shell
+   stays below it; the top HUD is never under the bar. */
 body.is-fullscreen .app-shell {
-  inset: 0;
+  inset: 36px 0 0 0;
   padding: 20px 26px;
 }
 
@@ -366,7 +368,8 @@ body.is-fullscreen .app-shell {
   overflow-y: auto;
   overflow-x: hidden;
   scrollbar-width: thin;
-  transition: width 0.22s var(--ease-tv), opacity 0.25s ease, visibility 0.25s ease;
+  /* P3-20: the width changes without animation (a width transition re-lays out every frame). */
+  transition: opacity 0.25s ease, visibility 0.25s ease;
 }
 
 .left-rail:hover,
@@ -534,7 +537,7 @@ body.is-fullscreen .app-shell {
   cursor: pointer;
   white-space: nowrap;
   font-size: calc(12.5px * var(--text-scale));
-  transition: all 0.15s ease;
+  transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
 }
 
 .chip:hover {
@@ -1110,8 +1113,12 @@ body.is-fullscreen .app-shell {
 }
 
 .progress-fill {
+  width: 100%;
   height: 100%;
   background: linear-gradient(90deg, var(--accent-cyan), var(--accent-emerald));
+  /* P3-12/P3-20: the banner sets transform: scaleX(fraction); scaling is composited, no layout. */
+  transform-origin: left center;
+  will-change: transform;
 }
 
 /* Auto-hide HUD */
@@ -1197,8 +1204,7 @@ body.hud-hidden .left-rail,
   right: 0;
   bottom: 0;
   z-index: 650;
-  background: rgba(3, 6, 12, 0.72);
-  backdrop-filter: blur(8px);
+  background: rgba(3, 6, 12, 0.8);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -1681,7 +1687,6 @@ body.is-fullscreen.hud-hidden .modal-backdrop {
   color: var(--accent-emerald);
   font-size: calc(11px * var(--text-scale));
   font-weight: 700;
-  backdrop-filter: blur(8px);
 }
 
 .vod-upnext-banner {
@@ -1693,8 +1698,6 @@ body.is-fullscreen.hud-hidden .modal-backdrop {
   padding: 14px 16px;
   border-radius: var(--radius-lg);
   background: var(--glass-bg-heavy);
-  backdrop-filter: blur(20px) saturate(145%);
-  -webkit-backdrop-filter: blur(20px) saturate(145%);
   border: 1px solid var(--accent-cyan);
   box-shadow: var(--shadow-elevated);
   display: flex;
@@ -1889,9 +1892,11 @@ body.is-fullscreen.hud-hidden .modal-backdrop {
 }
 
 .countdown-modal-fill {
+  width: 100%;
   height: 100%;
   background: linear-gradient(90deg, var(--accent-cyan), var(--accent-emerald));
-  transition: width 0.25s linear;
+  transform-origin: left center;
+  transition: transform 0.25s linear;
 }
 
 /* P2-24: shown while the library database is updated after an upgrade; under the title bar. */
@@ -1950,15 +1955,17 @@ body.starting-up .titlebar-source-badge {
   position: absolute;
   top: 0;
   bottom: 0;
+  left: 0;
   width: 35%;
   border-radius: var(--radius-pill);
   background: var(--accent-cyan);
   animation: startup-bar-sweep 1.6s ease-in-out infinite;
 }
 
+/* P3-20: moved with transform (35% wide: -100% of itself is -35% of the bar, 286% is 100%). */
 @keyframes startup-bar-sweep {
-  from { left: -35%; }
-  to { left: 100%; }
+  from { transform: translateX(-100%); }
+  to { transform: translateX(286%); }
 }
 
 @media (prefers-reduced-motion: reduce) {
