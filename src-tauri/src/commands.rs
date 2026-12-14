@@ -895,11 +895,12 @@ pub fn m3u_catalog_inserts(
             order_index: idx as i32,
         })
         .collect();
+    let ids = m3u::stable_channel_ids(sid, parsed_channels);
     let channels: Vec<ChannelInsert> = parsed_channels
         .iter()
-        .enumerate()
-        .map(|(idx, ch)| ChannelInsert {
-            id: format!("{sid}:{}:{}", ch.stream_id, idx),
+        .zip(ids)
+        .map(|(ch, id)| ChannelInsert {
+            id,
             source_id: sid.to_string(),
             group_id: m3u::m3u_group_id(sid, &ch.group),
             group_title: ch.group.clone(),

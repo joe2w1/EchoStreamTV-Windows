@@ -299,6 +299,51 @@ fn parse_shift_minutes(s: &str) -> i32 {
     0
 }
 
+/// Each playlist channel's id (P2-16): `{sid}:{hash}` of its stream URL's last path segment,
+/// tvg-id and name, so adding, removing or moving other channels keeps it. The URL's scheme,
+/// host, port, other path segments, query and fragment are left out: a host move, a password
+/// change (Xtream-style paths carry the login) or a rotating token keeps the id, and no login
+/// reaches an id. Channels alike in all three get `#2`, `#3`… in playlist order.
+pub fn stable_channel_ids(sid: &str, channels: &[ParsedM3uChannel]) -> Vec<String> {
+    let mut seen: HashMap<u64, u32> = HashMap::with_capacity(channels.len());
+    channels
+        .iter()
+        .map(|ch| {
+            let h = channel_identity_hash(&ch.url, &ch.tvg_id, &ch.name);
+            let n = seen.entry(h).or_insert(0);
+            *n += 1;
+            if *n == 1 {
+                format!("{sid}:{h:016x}")
+            } else {
+                format!("{sid}:{h:016x}#{n}")
+            }
+        })
+        .collect()
+}
+
+/// The last path segment of a stream URL, without query or fragment (`stable_channel_ids`).
+fn identity_segment(url: &str) -> &str {
+    let u = url.trim();
+    let u = u.split(['?', '#']).next().unwrap_or(u);
+    let path = match u.find("://") {
+        Some(i) => u[i + 3..].find('/').map(|j| &u[i + 3 + j..]).unwrap_or(""),
+        None => u,
+    };
+    path.trim_end_matches('/').rsplit('/').next().unwrap_or("")
+}
+
+/// 64-bit FNV-1a over the identity segment, tvg-id and name, each ended by a 0 byte.
+fn channel_identity_hash(url: &str, tvg_id: &str, name: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for part in [identity_segment(url), tvg_id.trim(), name.trim()] {
+        for b in part.bytes().chain(std::iter::once(0u8)) {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    h
+}
+
 pub fn extract_stream_id(url: &str) -> String {
     let no_query = url.split(['?', '#']).next().unwrap_or(url);
     let last_seg = no_query.rsplit('/').next().unwrap_or("");
@@ -938,6 +983,27 @@ pub fn build_group_order(channels: &[ParsedM3uChannel]) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn channel_ids_do_not_depend_on_playlist_position() {
+        let entry = |name: &str, tvg: &str, url: &str| format!("#EXTINF:-1 tvg-id=\"{tvg}\" group-title=\"G\",{name}\n{url}\n");
+        let a = entry("Alpha", "a.tv", "http://h1/live/u/p/1.ts");
+        let b = entry("Beta", "b.tv", "http://h1/live/u/p/2.ts");
+        let ids = |text: &str| super::stable_channel_ids("s", &super::parse_m3u(text).channels);
+        let before = ids(&format!("#EXTM3U\n{a}{b}"));
+        let after = ids(&format!("#EXTM3U\n{}{a}{b}", entry("New", "n.tv", "http://h1/live/u/p/9.ts")));
+        assert_eq!(after[1..], before[..]);
+        // A host move, a password change or a rotating token keeps the id; another name does not.
+        let moved = ids(&format!("#EXTM3U\n{}", entry("Alpha", "a.tv", "https://h2:8443/live/u/newpass/1.ts?token=x")));
+        assert_eq!(moved[0], before[0]);
+        let renamed = ids(&format!("#EXTM3U\n{}", entry("Alpha HD", "a.tv", "http://h1/live/u/p/1.ts")));
+        assert_ne!(renamed[0], before[0]);
+        // Duplicates are numbered in playlist order.
+        let dup = ids(&format!("#EXTM3U\n{a}{b}{a}"));
+        assert_eq!(dup[0], before[0]);
+        assert_eq!(dup[2], format!("{}#2", before[0]));
+        assert!(before[0].starts_with("s:") && before[0].len() == 2 + 16);
+    }
+
     use super::*;
 
     fn headers_of(raw: &str) -> Vec<(String, String)> {
@@ -1056,6 +1122,10 @@ mod tests {
         assert!(parsed.channels[2].stream_id.starts_with('h'));
 
         assert_eq!(extract_stream_id("http://h/live/u/p/1234.ts"), "1234");
+        assert_eq!(identity_segment("http://u:p@h:80/live/u/p/1234.ts?token=9#x"), "1234.ts");
+        assert_eq!(identity_segment("https://cdn.example/hls/news/"), "news");
+        assert_eq!(identity_segment("http://h:8080"), "");
+        assert_eq!(identity_segment("rtp://239.0.0.1:1234"), "");
         assert_eq!(extract_stream_id("http://h/live/u/p/1234"), "1234");
         assert_eq!(extract_stream_id("http://h/live/u/p/1234.m3u8?x=1"), "1234");
         assert!(extract_stream_id("http://h/hls/live.m3u8").starts_with('h'));

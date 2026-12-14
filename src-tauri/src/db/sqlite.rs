@@ -916,6 +916,10 @@ impl Database {
                 "UPDATE sources SET active_catalog_gen = ?2, ch_count = ?3 WHERE id = ?1",
                 params![source_id, g, n],
             )?;
+            let moved = remap_channel_ids_tx(&tx, source_id, shown_catalog, g)?;
+            if moved > 0 {
+                tracing::info!(source_id, moved, "stored channel ids moved to the new catalogue");
+            }
         }
         if let (Some(g), Some((counted_shown, old_n, new_n))) = (vod_gen, vod_counts) {
             tx.execute("UPDATE sources SET active_m3u_vod_gen = ?2 WHERE id = ?1", params![source_id, g])?;
@@ -6046,6 +6050,97 @@ fn upsert_channel_edit_tx(
     Ok(())
 }
 
+/// After a catalogue switch, points the channel ids the app stores (last and previous channel,
+/// recents, reminders, recordings, Multi-View tiles) that are in the outgoing generation but not
+/// the incoming one at the incoming row with the same channel reference (P2-16): the one-time
+/// switch to stable M3U ids, and a channel whose stream URL changed. Returns the ids moved.
+fn remap_channel_ids_tx(tx: &rusqlite::Transaction<'_>, source_id: &str, old_gen: i64, new_gen: i64) -> AppResult<usize> {
+    if old_gen == new_gen {
+        return Ok(0);
+    }
+    let setting = |key: &str| -> AppResult<Option<String>> {
+        Ok(tx
+            .query_row("SELECT value_json FROM app_settings WHERE key = ?1", params![key], |r| r.get(0))
+            .optional()?)
+    };
+    let last: Option<String> = setting("last_channel_id")?.and_then(|j| serde_json::from_str(&j).ok());
+    let prev: Option<String> = setting("prev_channel_id")?.and_then(|j| serde_json::from_str(&j).ok());
+    let mut multiview: Option<crate::models::MultiViewPersistedState> =
+        setting("multiview_state_v1")?.and_then(|j| serde_json::from_str(&j).ok());
+
+    let mut stored: HashSet<String> = HashSet::new();
+    for sql in [
+        "SELECT channel_id FROM recents",
+        "SELECT channel_id FROM reminders",
+        "SELECT channel_id FROM recordings",
+    ] {
+        for id in tx.prepare(sql)?.query_map([], |r| r.get::<_, String>(0))? {
+            stored.insert(id?);
+        }
+    }
+    stored.extend(last.iter().chain(prev.iter()).cloned());
+    if let Some(mv) = &multiview {
+        stored.extend(mv.channel_ids.iter().flatten().cloned());
+    }
+
+    let mut map: HashMap<String, String> = HashMap::new();
+    {
+        let mut old_ref =
+            tx.prepare_cached("SELECT channel_ref FROM channel_rows WHERE id = ?1 AND gen = ?2 AND source_id = ?3")?;
+        let mut in_new = tx.prepare_cached("SELECT 1 FROM channel_rows WHERE id = ?1 AND gen = ?2")?;
+        let mut new_id = tx.prepare_cached(
+            "SELECT id FROM channel_rows WHERE channel_ref = ?1 AND gen = ?2 AND source_id = ?3 ORDER BY rowid LIMIT 1",
+        )?;
+        for id in &stored {
+            let Some(cref) = old_ref.query_row(params![id, old_gen, source_id], |r| r.get::<_, String>(0)).optional()?
+            else {
+                continue;
+            };
+            if cref.is_empty() || in_new.exists(params![id, new_gen])? {
+                continue;
+            }
+            if let Some(n) = new_id.query_row(params![cref, new_gen, source_id], |r| r.get::<_, String>(0)).optional()? {
+                map.insert(id.clone(), n);
+            }
+        }
+    }
+    if map.is_empty() {
+        return Ok(0);
+    }
+    for (old, new) in &map {
+        tx.execute(
+            "INSERT INTO recents (channel_id, played_at_ms) SELECT ?2, played_at_ms FROM recents WHERE channel_id = ?1
+             ON CONFLICT(channel_id) DO UPDATE SET played_at_ms = MAX(played_at_ms, excluded.played_at_ms)",
+            params![old, new],
+        )?;
+        tx.execute("DELETE FROM recents WHERE channel_id = ?1", params![old])?;
+        tx.execute("UPDATE reminders SET channel_id = ?2 WHERE channel_id = ?1", params![old, new])?;
+        tx.execute("UPDATE recordings SET channel_id = ?2 WHERE channel_id = ?1", params![old, new])?;
+    }
+    let mut put = tx.prepare(
+        "INSERT INTO app_settings (key, value_json) VALUES (?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json",
+    )?;
+    for (key, value) in [("last_channel_id", &last), ("prev_channel_id", &prev)] {
+        if let Some(n) = value.as_ref().and_then(|v| map.get(v)) {
+            put.execute(params![key, serde_json::to_string(n)?])?;
+        }
+    }
+    if let Some(mv) = multiview.as_mut() {
+        let mut changed = false;
+        for slot in mv.channel_ids.iter_mut().flatten() {
+            if let Some(n) = map.get(slot.as_str()) {
+                *slot = n.clone();
+                changed = true;
+            }
+        }
+        if changed {
+            put.execute(params!["multiview_state_v1", serde_json::to_string(mv)?])?;
+        }
+    }
+    Ok(map.len())
+}
+
 /// Recomputes the stored channel references (P2-15): all rows, or one source's after its type or
 /// host changed. Returns the rows read.
 fn fill_channel_refs_tx(tx: &rusqlite::Transaction<'_>, source_id: Option<&str>) -> AppResult<usize> {
@@ -7473,6 +7568,105 @@ mod tests {
         assert!(b.is_hidden && b.is_favorite == false);
         assert_eq!(fts_name(&db, "s1:2"), "Beta Renamed");
         assert!(db.list_channels(true).unwrap().iter().find(|c| c.id == "s1:1").unwrap().is_favorite);
+    }
+
+    #[test]
+    fn stored_channel_ids_follow_a_playlist_refresh() {
+        let db = Database::open_in_memory().unwrap();
+        let src = SourceSummary {
+            source_type: SourceType::M3u,
+            display_host: "list.test".into(),
+            ..make_test_source("m1")
+        };
+        db.upsert_source(&src).unwrap();
+        let entry = |name: &str, tvg: &str, n: u32| {
+            format!("#EXTINF:-1 tvg-id=\"{tvg}\" group-title=\"G\",{name}\nhttp://list.test/live/u/p/{n}.ts\n")
+        };
+        let three = format!("{}{}{}", entry("Alpha", "a.tv", 1), entry("Beta", "b.tv", 2), entry("Gamma", "c.tv", 3));
+        let load = |text: &str, old_style: bool| {
+            let parsed = crate::parsers::m3u::parse_m3u(text);
+            let (g, mut c) = crate::commands::m3u_catalog_inserts("m1", &parsed.channels, "", "");
+            if old_style {
+                for (i, ch) in c.iter_mut().enumerate() {
+                    ch.id = format!("m1:{}:{}", ch.stream_id, i);
+                }
+            }
+            db.replace_catalog("m1", &g, &c, 1000).unwrap();
+        };
+        let name_of = |id: &str| db.get_channel_by_id(id).unwrap().map(|c| c.provider_name);
+
+        // A profile from before stable ids: ids carry the playlist position.
+        load(&format!("#EXTM3U\n{three}"), true);
+        db.set_setting("last_channel_id", &"m1:2:1").unwrap();
+        db.set_setting("prev_channel_id", &"m1:3:2").unwrap();
+        db.record_recent_channel("m1:1:0", 5).unwrap();
+        db.record_recent_channel("m1:2:1", 6).unwrap();
+        db.add_reminder(&ReminderItem {
+            id: "rem1".into(),
+            channel_id: "m1:3:2".into(),
+            channel_ref: String::new(),
+            channel_name: "Gamma".into(),
+            title: "Show".into(),
+            start_utc_ms: i64::MAX - 10,
+            stop_utc_ms: i64::MAX - 5,
+            fired: false,
+        })
+        .unwrap();
+        db.writer
+            .lock()
+            .execute(
+                "INSERT INTO recordings (id, channel_id, channel_name, source_id, title, start_utc_ms, stop_utc_ms)
+                 VALUES ('rec1', 'm1:1:0', 'Alpha', 'm1', 'Rec', 1, 2)",
+                [],
+            )
+            .unwrap();
+        db.set_setting(
+            "multiview_state_v1",
+            &crate::models::MultiViewPersistedState {
+                layout: "2x2".into(),
+                channel_ids: vec![Some("m1:2:1".into()), None, Some("elsewhere:1".into())],
+                audio_tile: 0,
+            },
+        )
+        .unwrap();
+
+        // The first refresh switches to stable ids and moves every stored id.
+        load(&format!("#EXTM3U\n{}{three}", entry("New One", "n1.tv", 9)), false);
+        let last: String = db.get_setting("last_channel_id").unwrap().unwrap();
+        let prev: String = db.get_setting("prev_channel_id").unwrap().unwrap();
+        assert_eq!(name_of(&last).as_deref(), Some("Beta"));
+        assert_eq!(name_of(&prev).as_deref(), Some("Gamma"));
+        let recents: Vec<String> = db
+            .writer
+            .lock()
+            .prepare("SELECT channel_id FROM recents ORDER BY played_at_ms")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        let names: Vec<_> = recents.iter().map(|id| name_of(id)).collect();
+        assert_eq!(names, [Some("Alpha".to_string()), Some("Beta".to_string())]);
+        let (rem, rec): (String, String) = db
+            .writer
+            .lock()
+            .query_row(
+                "SELECT (SELECT channel_id FROM reminders WHERE id = 'rem1'), (SELECT channel_id FROM recordings WHERE id = 'rec1')",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(name_of(&rem).as_deref(), Some("Gamma"));
+        assert_eq!(name_of(&rec).as_deref(), Some("Alpha"));
+        let mv: crate::models::MultiViewPersistedState = db.get_setting("multiview_state_v1").unwrap().unwrap();
+        assert_eq!(name_of(mv.channel_ids[0].as_deref().unwrap()).as_deref(), Some("Beta"));
+        assert_eq!(mv.channel_ids[1], None);
+        assert_eq!(mv.channel_ids[2].as_deref(), Some("elsewhere:1"));
+
+        // Another channel at the top: the ids stay, so nothing needs moving.
+        load(&format!("#EXTM3U\n{}{}{three}", entry("New Two", "n2.tv", 8), entry("New One", "n1.tv", 9)), false);
+        assert_eq!(db.get_setting::<String>("last_channel_id").unwrap().as_deref(), Some(last.as_str()));
+        assert_eq!(name_of(&last).as_deref(), Some("Beta"));
     }
 
     #[test]
