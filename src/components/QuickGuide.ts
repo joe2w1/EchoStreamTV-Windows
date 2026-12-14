@@ -1,11 +1,13 @@
 import { api } from "../api/tauri";
-import { store } from "../state/store";
+import { store, type AppStoreState } from "../state/store";
 import type { ChannelItem, EpgProgram, LiveSortMode } from "../types";
 import { clear, el, formatTime, showToast } from "../utils/dom";
 import { promptParentalPin } from "./PinModal";
 
 const getRowHeight = () => Math.max(84, Math.round(84 * Math.max(1, store.get().display.textScale || 1)));
 const EPG_CACHE_TTL_MS = 60_000;
+/** Pause in typing before the channel filter runs (P3-06). */
+const FILTER_DEBOUNCE_MS = 150;
 const FALLBACK_MAX_CONCURRENT = 4;
 /** Same order as `localeCompare` without arguments, without building a collator per call. */
 const nameCollator = new Intl.Collator();
@@ -103,7 +105,7 @@ export function createQuickGuide(
     if (h === viewportHeight) return;
     viewportHeight = h;
     // A taller pane (window resized) needs rows below the ones already drawn.
-    if (store.get().activeView === "quick-guide") renderVirtualRows();
+    if (store.get().activeView === "quick-guide") queueRowsDraw();
   }).observe(chViewport);
   let scrollEpgTimer: number | null = null;
 
@@ -455,127 +457,179 @@ export function createQuickGuide(
     markActiveGroup(s.selectedGroupId);
   };
 
+  // Rows on screen, by list index (P3-06): a scroll keeps the rows still in range and builds only
+  // the new ones; a data change (`renderVirtualRows`) rebuilds them all.
+  let shownRows = new Map<number, HTMLElement>();
+  let shownStart = -1;
+  let shownEnd = -1;
+  let rowsStale = true;
+  let drawQueued = false;
+
+  /** Re-draws every row now (the list or its data changed). */
   const renderVirtualRows = () => {
+    rowsStale = true;
+    drawRows();
+  };
+
+  /** Scrolls and resizes: at most one draw per animation frame (P3-06). */
+  const queueRowsDraw = () => {
+    if (drawQueued) return;
+    drawQueued = true;
+    requestAnimationFrame(() => {
+      drawQueued = false;
+      drawRows();
+    });
+  };
+
+  const drawRows = () => {
     const s = store.get();
     const rowH = getRowHeight();
-    clear(spacer);
-    spacer.style.height = `${filteredChannels.length * rowH}px`;
+    const height = `${filteredChannels.length * rowH}px`;
+    if (spacer.style.height !== height) spacer.style.height = height;
 
     if (filteredChannels.length === 0) {
+      clear(spacer);
+      shownRows = new Map();
+      shownStart = shownEnd = -1;
+      rowsStale = false;
       const empty = el("p", "panel-subtitle", s.sources.length === 0 ? "No accounts linked yet. Open Settings → Accounts to add one." : "No channels match this filter.");
       empty.style.padding = "20px";
       spacer.appendChild(empty);
       return;
     }
 
-    const nowMs = Date.now();
     const scrollTop = viewportTop;
     const viewH = viewportHeight || 520;
     const startIdx = Math.max(0, Math.floor(scrollTop / rowH) - 3);
     const endIdx = Math.min(filteredChannels.length - 1, Math.ceil((scrollTop + viewH) / rowH) + 3);
+    if (!rowsStale && startIdx === shownStart && endIdx === shownEnd) return;
 
-    for (let i = startIdx; i <= endIdx; i++) {
-      const ch = filteredChannels[i];
-      const row = el(
-        "div",
-        ch.id === s.currentChannelId ? "channel-row playing" : "channel-row"
-      );
-      row.dataset.channelId = ch.id;
-      row.style.top = `${i * rowH}px`;
-      row.style.height = `${rowH - 6}px`;
-
-      if (ch.logoUrl) {
-        const img = el("img", "ch-logo") as HTMLImageElement;
-        img.src = ch.logoUrl;
-        img.alt = "";
-        img.onerror = () => (img.style.display = "none");
-        row.appendChild(img);
-      } else {
-        const ph = el("div", "ch-logo", ch.displayName.slice(0, 2).toUpperCase());
-        ph.style.display = "grid";
-        ph.style.placeItems = "center";
-        ph.style.fontWeight = "700";
-        ph.style.fontSize = "12px";
-        row.appendChild(ph);
-      }
-
-      const meta = el("div", "ch-meta");
-      const nameTxt = `${ch.channelNumber > 0 ? ch.channelNumber + " · " : ""}${ch.displayName}`;
-      const cached = nowNextCache.get(ch.id);
-
-      let subTxt = `${ch.groupTitle}${ch.catchupDays > 0 ? ` · ↺ ${ch.catchupDays}d Catch-up` : ""}`;
-      let nextTxt = "";
-      let pct = 0;
-
-      if (cached?.now) {
-        subTxt = `Now: ${cached.now.title} (${formatTime(cached.nowStartMs)}–${formatTime(cached.nowStopMs)})`;
-        if (cached.next) {
-          nextTxt = `Next: ${cached.next.title} (${formatTime(cached.nextStartMs)})`;
-        }
-        const dur = Math.max(1, cached.nowStopMs - cached.nowStartMs);
-        pct = Math.max(0, Math.min(100, ((nowMs - cached.nowStartMs) / dur) * 100));
-      } else if (cached?.next) {
-        subTxt = `Next: ${cached.next.title} (${formatTime(cached.nextStartMs)})`;
-      }
-
-      const progBar = el("div", "qg-epg-progress");
-      progBar.style.width = "100%";
-      progBar.style.height = "3px";
-      progBar.style.borderRadius = "99px";
-      progBar.style.background = "rgba(255, 255, 255, 0.12)";
-      progBar.style.overflow = "hidden";
-      progBar.style.marginTop = "4px";
-
-      const progFill = el("div", "qg-epg-progress-fill");
-      progFill.style.height = "100%";
-      progFill.style.width = `${pct}%`;
-      progFill.style.background = "linear-gradient(90deg, var(--accent-cyan), var(--accent-emerald))";
-      progBar.appendChild(progFill);
-
-      meta.append(
-        el("div", "ch-name", nameTxt),
-        el("div", "ch-sub", subTxt),
-      );
-      if (nextTxt) {
-        const nextEl = el("div", "ch-sub", nextTxt);
-        nextEl.style.opacity = "0.78";
-        meta.appendChild(nextEl);
-      }
-      meta.appendChild(progBar);
-
-      const badges = el("div", "transport-controls");
-      if (ch.isLocked) badges.appendChild(el("span", undefined, "🔒"));
-      if (ch.isFavorite) {
-        const star = el("span", undefined, "★");
-        star.style.color = "var(--accent-amber)";
-        badges.appendChild(star);
-      }
-
-      row.append(meta, badges);
-
-      row.oncontextmenu = (e) => {
-        e.preventDefault();
-        e.stopPropagation();
-        openChannelContextMenu(e.clientX, e.clientY, ch);
-      };
-
-      // Long-press touch support for context menu
-      let pressTimer: number | null = null;
-      row.ontouchstart = (e) => {
-        const touch = e.touches[0];
-        pressTimer = window.setTimeout(() => {
-          openChannelContextMenu(touch.clientX, touch.clientY, ch);
-        }, 550);
-      };
-      row.ontouchend = () => {
-        if (pressTimer !== null) window.clearTimeout(pressTimer);
-      };
-      row.ontouchmove = () => {
-        if (pressTimer !== null) window.clearTimeout(pressTimer);
-      };
-
-      spacer.appendChild(row);
+    if (rowsStale) {
+      clear(spacer);
+      shownRows = new Map();
     }
+    const nowMs = Date.now();
+    const kept = shownRows;
+    const next = new Map<number, HTMLElement>();
+    const fresh = document.createDocumentFragment();
+    for (let i = startIdx; i <= endIdx; i++) {
+      let row = kept.get(i);
+      if (row) kept.delete(i);
+      else fresh.appendChild((row = buildRow(filteredChannels[i], i, s, rowH, nowMs)));
+      next.set(i, row);
+    }
+    for (const old of kept.values()) old.remove();
+    spacer.appendChild(fresh);
+    shownRows = next;
+    shownStart = startIdx;
+    shownEnd = endIdx;
+    rowsStale = false;
+  };
+
+  const buildRow = (ch: ChannelItem, i: number, s: AppStoreState, rowH: number, nowMs: number): HTMLElement => {
+    const row = el(
+      "div",
+      ch.id === s.currentChannelId ? "channel-row playing" : "channel-row"
+    );
+    row.dataset.channelId = ch.id;
+    row.dataset.idx = String(i);
+    row.style.top = "0";
+    row.style.transform = `translateY(${i * rowH}px)`;
+    row.style.height = `${rowH - 6}px`;
+
+    if (ch.logoUrl) {
+      const img = el("img", "ch-logo") as HTMLImageElement;
+      img.loading = "lazy";
+      img.decoding = "async";
+      img.src = ch.logoUrl;
+      img.alt = "";
+      img.onerror = () => (img.style.display = "none");
+      row.appendChild(img);
+    } else {
+      const ph = el("div", "ch-logo", ch.displayName.slice(0, 2).toUpperCase());
+      ph.style.display = "grid";
+      ph.style.placeItems = "center";
+      ph.style.fontWeight = "700";
+      ph.style.fontSize = "12px";
+      row.appendChild(ph);
+    }
+
+    const meta = el("div", "ch-meta");
+    const nameTxt = `${ch.channelNumber > 0 ? ch.channelNumber + " · " : ""}${ch.displayName}`;
+    const cached = nowNextCache.get(ch.id);
+
+    let subTxt = `${ch.groupTitle}${ch.catchupDays > 0 ? ` · ↺ ${ch.catchupDays}d Catch-up` : ""}`;
+    let nextTxt = "";
+    let pct = 0;
+
+    if (cached?.now) {
+      subTxt = `Now: ${cached.now.title} (${formatTime(cached.nowStartMs)}–${formatTime(cached.nowStopMs)})`;
+      if (cached.next) {
+        nextTxt = `Next: ${cached.next.title} (${formatTime(cached.nextStartMs)})`;
+      }
+      const dur = Math.max(1, cached.nowStopMs - cached.nowStartMs);
+      pct = Math.max(0, Math.min(100, ((nowMs - cached.nowStartMs) / dur) * 100));
+    } else if (cached?.next) {
+      subTxt = `Next: ${cached.next.title} (${formatTime(cached.nextStartMs)})`;
+    }
+
+    const progBar = el("div", "qg-epg-progress");
+    progBar.style.width = "100%";
+    progBar.style.height = "3px";
+    progBar.style.borderRadius = "99px";
+    progBar.style.background = "rgba(255, 255, 255, 0.12)";
+    progBar.style.overflow = "hidden";
+    progBar.style.marginTop = "4px";
+
+    const progFill = el("div", "qg-epg-progress-fill");
+    progFill.style.height = "100%";
+    progFill.style.width = `${pct}%`;
+    progFill.style.background = "linear-gradient(90deg, var(--accent-cyan), var(--accent-emerald))";
+    progBar.appendChild(progFill);
+
+    meta.append(
+      el("div", "ch-name", nameTxt),
+      el("div", "ch-sub", subTxt),
+    );
+    if (nextTxt) {
+      const nextEl = el("div", "ch-sub", nextTxt);
+      nextEl.style.opacity = "0.78";
+      meta.appendChild(nextEl);
+    }
+    meta.appendChild(progBar);
+
+    const badges = el("div", "transport-controls");
+    if (ch.isLocked) badges.appendChild(el("span", undefined, "🔒"));
+    if (ch.isFavorite) {
+      const star = el("span", undefined, "★");
+      star.style.color = "var(--accent-amber)";
+      badges.appendChild(star);
+    }
+
+    row.append(meta, badges);
+
+    row.oncontextmenu = (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      openChannelContextMenu(e.clientX, e.clientY, ch);
+    };
+
+    // Long-press touch support for context menu
+    let pressTimer: number | null = null;
+    row.ontouchstart = (e) => {
+      const touch = e.touches[0];
+      pressTimer = window.setTimeout(() => {
+        openChannelContextMenu(touch.clientX, touch.clientY, ch);
+      }, 550);
+    };
+    row.ontouchend = () => {
+      if (pressTimer !== null) window.clearTimeout(pressTimer);
+    };
+    row.ontouchmove = () => {
+      if (pressTimer !== null) window.clearTimeout(pressTimer);
+    };
+
+    return row;
   };
 
   const moveChannelOrder = async (ch: ChannelItem, direction: "up" | "down" | "top") => {
@@ -751,17 +805,23 @@ export function createQuickGuide(
     "scroll",
     () => {
       viewportTop = chViewport.scrollTop;
-      renderVirtualRows();
+      queueRowsDraw();
       scheduleEpgRefresh();
     },
     { passive: true }
   );
 
+  // The list is filtered once typing pauses (P3-06).
+  let filterTimer: number | null = null;
   filterIn.addEventListener("input", () => {
-    computeChannels();
-    setViewportTop(0);
-    renderVirtualRows();
-    scheduleEpgRefresh();
+    if (filterTimer !== null) window.clearTimeout(filterTimer);
+    filterTimer = window.setTimeout(() => {
+      filterTimer = null;
+      computeChannels();
+      setViewportTop(0);
+      renderVirtualRows();
+      scheduleEpgRefresh();
+    }, FILTER_DEBOUNCE_MS);
   });
 
   // 30s tick for progress bars & stale Now/Next refresh

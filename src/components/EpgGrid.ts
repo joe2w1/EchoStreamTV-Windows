@@ -1,5 +1,5 @@
 import { api } from "../api/tauri";
-import { store } from "../state/store";
+import { store, type AppStoreState } from "../state/store";
 import type { ChannelItem, EpgProgram } from "../types";
 import { clear, el, formatTime, showToast } from "../utils/dom";
 import { promptParentalPin } from "./PinModal";
@@ -12,6 +12,17 @@ const OVERSCAN_ROWS = 4;
 const CHANNEL_CELL_WIDTH = 210;
 const DAY_MIN_OFFSET = -7;
 const DAY_MAX_OFFSET = 3;
+
+interface RowContext {
+  s: AppStoreState;
+  rowH: number;
+  nowMs: number;
+  startMs: number;
+  endMs: number;
+  trackWidth: number;
+  reminderKeys: Set<string>;
+  recordingKeys: Set<string>;
+}
 
 export function createEpgGrid(onTuneChannel: (id: string) => void): HTMLElement {
   const panel = el("section", "view-panel glass-panel");
@@ -449,154 +460,207 @@ export function createEpgGrid(onTuneChannel: (id: string) => void): HTMLElement 
     return fallbackCache.get(`${ch.id}:${windowStartMs}:${endMs}`) ?? [];
   };
 
+  // Rows on screen, by list index (P3-06): a vertical scroll keeps the rows still in range and
+  // builds only the new ones; a data or selection change (`renderVisibleRows`) rebuilds them all.
+  let shownRows = new Map<number, HTMLElement>();
+  let shownStart = -1;
+  let shownEnd = -1;
+  let rowsStale = true;
+  let drawQueued = false;
+
+  /** Re-draws every row now (channels, programmes, selection, reminders or recordings changed). */
   const renderVisibleRows = () => {
-    const s = store.get();
-    clear(rowsLayer);
-    selectedBlockEl = null;
+    rowsStale = true;
+    drawRows();
+  };
 
-    if (filteredChannels.length === 0) return;
+  /** Vertical scrolls: at most one draw per animation frame (P3-06). */
+  const queueRowsDraw = () => {
+    if (drawQueued) return;
+    drawQueued = true;
+    requestAnimationFrame(() => {
+      drawQueued = false;
+      drawRows();
+    });
+  };
 
-    const rowH = getRowHeight();
-    const nowMs = Date.now();
-    const startMs = windowStartMs;
-    const endMs = startMs + WINDOW_HOURS * 3600_000;
-    const trackWidth = WINDOW_HOURS * 60 * PX_PER_MIN;
-    const { startIdx, endIdx } = getVisibleRange();
-
-    const reminderKeys = new Set(s.reminders.map((r) => `${r.channelId}:${r.startUtcMs}`));
-    const recordingKeys = new Set(
-      s.recordings
-        .filter((rec) => rec.state !== "cancelled" && rec.state !== "failed")
-        .map((rec) => `${rec.channelId}:${rec.startUtcMs}`)
-    );
-
-    for (let i = startIdx; i <= endIdx; i++) {
-      const ch = filteredChannels[i];
-      const row = el("div", "epg-row");
-      row.style.position = "absolute";
-      row.style.left = "0";
-      row.style.top = `${i * rowH}px`;
-      row.style.height = `${rowH}px`;
-      row.style.width = `${CHANNEL_CELL_WIDTH + trackWidth}px`;
-
-      const chCell = el("div", "epg-ch-cell");
-      const nameSpan = el("span", "ch-name", ch.displayName);
-      nameSpan.style.flex = "1";
-      nameSpan.style.minWidth = "0";
-      chCell.appendChild(nameSpan);
-
-      const chBadges = el("span");
-      chBadges.style.display = "inline-flex";
-      chBadges.style.alignItems = "center";
-      chBadges.style.gap = "4px";
-      chBadges.style.flexShrink = "0";
-      if (ch.id === s.currentChannelId) {
-        const activeIcon = el("span", undefined, "🔊");
-        activeIcon.title = "Active channel";
-        chBadges.appendChild(activeIcon);
-      }
-      if (ch.isFavorite) {
-        const favIcon = el("span", undefined, "★");
-        favIcon.style.color = "var(--accent-amber)";
-        favIcon.title = "Favorite";
-        chBadges.appendChild(favIcon);
-      }
-      if (ch.isLocked) {
-        const lockIcon = el("span", undefined, "🔒");
-        lockIcon.title = "Locked";
-        chBadges.appendChild(lockIcon);
-      }
-      if (chBadges.childNodes.length > 0) chCell.appendChild(chBadges);
-      chCell.onclick = () => {
-        focusedChannelIdx = i;
-        const chProgsNow = getChannelPrograms(ch, endMs);
-        const offMs = getChannelOffsetMs(ch);
-        const liveP = chProgsNow.find((p) => p.startUtcMs + offMs <= nowMs && p.stopUtcMs + offMs > nowMs);
-        if (liveP) {
-          selectProgram(ch, liveP, liveP.startUtcMs + offMs, liveP.stopUtcMs + offMs);
-        } else {
-          selectedChannel = ch;
-          selectedProgram = null;
-          selectedProgramKey = null;
-          catchupBtn.textContent = "↺ Catch-Up";
-        }
-        onTuneChannel(ch.id);
-      };
-
-      const track = el("div", "epg-prog-track");
-      track.style.width = `${trackWidth}px`;
-
-      const chProgs = getChannelPrograms(ch, endMs);
-      const totalOffsetMs = getChannelOffsetMs(ch);
-
-      if (chProgs.length === 0) {
-        const placeholder = el("div", "epg-prog-block");
-        placeholder.style.left = "4px";
-        placeholder.style.width = `${trackWidth - 8}px`;
-        placeholder.append(el("div", "ch-name", ch.displayName), el("div", "ch-sub", "No EPG data"));
-        placeholder.onclick = () => {
-          focusedChannelIdx = i;
-          selectedChannel = ch;
-          selectedProgram = null;
-          selectedProgramKey = null;
-          catchupBtn.textContent = "↺ Catch-Up";
-          synTitle.textContent = ch.displayName;
-          synMeta.textContent = ch.groupTitle;
-          synDesc.textContent = "Click Watch Live to tune this channel.";
-        };
-        track.appendChild(placeholder);
-      } else {
-        for (const p of chProgs) {
-          const adjStart = p.startUtcMs + totalOffsetMs;
-          const adjStop = p.stopUtcMs + totalOffsetMs;
-          if (adjStop <= startMs || adjStart >= endMs) continue;
-
-          const left = Math.max(0, ((adjStart - startMs) / 60_000) * PX_PER_MIN);
-          const right = Math.min(trackWidth, ((adjStop - startMs) / 60_000) * PX_PER_MIN);
-          const w = Math.max(40, right - left - 3);
-          const isNow = nowMs >= adjStart && nowMs < adjStop;
-          const isSelected = selectedProgramKey === makeProgramKey(ch.id, p);
-
-          let cls = "epg-prog-block";
-          if (isNow) cls += " live-now";
-          if (isSelected) cls += " selected";
-
-          const block = el("div", cls);
-          block.style.left = `${left}px`;
-          block.style.width = `${w}px`;
-          if (isSelected) selectedBlockEl = block;
-
-          const canCatchup =
-            ch.catchupDays > 0 &&
-            adjStart <= nowMs &&
-            adjStart >= nowMs - ch.catchupDays * 86_400_000;
-          const hasReminder = reminderKeys.has(`${ch.id}:${p.startUtcMs}`);
-          const hasRecording = recordingKeys.has(`${ch.id}:${p.startUtcMs}`);
-
-          const badgePrefix = [canCatchup ? "↺" : "", hasReminder ? "⏰" : "", hasRecording ? "⏺" : ""]
-            .filter(Boolean)
-            .join(" ");
-          const titleText = badgePrefix ? `${badgePrefix} ${p.title}` : p.title;
-
-          block.append(
-            el("div", "ch-name", titleText),
-            el("div", "ch-sub", `${formatTime(adjStart)} – ${formatTime(adjStop)}`)
-          );
-          block.onclick = () => {
-            focusedChannelIdx = i;
-            selectProgram(ch, p, adjStart, adjStop, block);
-            if (isNow && canCatchup) {
-              openFromStartChooser(ch, p, adjStart, adjStop);
-            }
-          };
-          track.appendChild(block);
-        }
-      }
-
-      row.append(chCell, track);
-      rowsLayer.appendChild(row);
+  const drawRows = () => {
+    if (filteredChannels.length === 0) {
+      clear(rowsLayer);
+      shownRows = new Map();
+      shownStart = shownEnd = -1;
+      selectedBlockEl = null;
+      rowsStale = false;
+      return;
     }
+    const { startIdx, endIdx } = getVisibleRange();
+    if (!rowsStale && startIdx === shownStart && endIdx === shownEnd) return;
+    if (rowsStale) {
+      clear(rowsLayer);
+      shownRows = new Map();
+      selectedBlockEl = null;
+    }
+
+    const s = store.get();
+    const ctx: RowContext = {
+      s,
+      rowH: getRowHeight(),
+      nowMs: Date.now(),
+      startMs: windowStartMs,
+      endMs: windowStartMs + WINDOW_HOURS * 3600_000,
+      trackWidth: WINDOW_HOURS * 60 * PX_PER_MIN,
+      reminderKeys: new Set(s.reminders.map((r) => `${r.channelId}:${r.startUtcMs}`)),
+      recordingKeys: new Set(
+        s.recordings
+          .filter((rec) => rec.state !== "cancelled" && rec.state !== "failed")
+          .map((rec) => `${rec.channelId}:${rec.startUtcMs}`)
+      ),
+    };
+    const kept = shownRows;
+    const next = new Map<number, HTMLElement>();
+    const fresh = document.createDocumentFragment();
+    for (let i = startIdx; i <= endIdx; i++) {
+      let row = kept.get(i);
+      if (row) kept.delete(i);
+      else fresh.appendChild((row = buildRow(filteredChannels[i], i, ctx)));
+      next.set(i, row);
+    }
+    for (const old of kept.values()) old.remove();
+    if (selectedBlockEl && !selectedBlockEl.isConnected) selectedBlockEl = null;
+    rowsLayer.appendChild(fresh);
+    shownRows = next;
+    shownStart = startIdx;
+    shownEnd = endIdx;
+    rowsStale = false;
     updateNowLine();
+  };
+
+  const buildRow = (ch: ChannelItem, i: number, ctx: RowContext): HTMLElement => {
+    const { s, rowH, nowMs, startMs, endMs, trackWidth, reminderKeys, recordingKeys } = ctx;
+    const row = el("div", "epg-row");
+    row.style.position = "absolute";
+    row.style.left = "0";
+    row.style.top = "0";
+    row.style.transform = `translateY(${i * rowH}px)`;
+    row.style.height = `${rowH}px`;
+    row.style.width = `${CHANNEL_CELL_WIDTH + trackWidth}px`;
+
+    const chCell = el("div", "epg-ch-cell");
+    const nameSpan = el("span", "ch-name", ch.displayName);
+    nameSpan.style.flex = "1";
+    nameSpan.style.minWidth = "0";
+    chCell.appendChild(nameSpan);
+
+    const chBadges = el("span");
+    chBadges.style.display = "inline-flex";
+    chBadges.style.alignItems = "center";
+    chBadges.style.gap = "4px";
+    chBadges.style.flexShrink = "0";
+    if (ch.id === s.currentChannelId) {
+      const activeIcon = el("span", undefined, "🔊");
+      activeIcon.title = "Active channel";
+      chBadges.appendChild(activeIcon);
+    }
+    if (ch.isFavorite) {
+      const favIcon = el("span", undefined, "★");
+      favIcon.style.color = "var(--accent-amber)";
+      favIcon.title = "Favorite";
+      chBadges.appendChild(favIcon);
+    }
+    if (ch.isLocked) {
+      const lockIcon = el("span", undefined, "🔒");
+      lockIcon.title = "Locked";
+      chBadges.appendChild(lockIcon);
+    }
+    if (chBadges.childNodes.length > 0) chCell.appendChild(chBadges);
+    chCell.onclick = () => {
+      focusedChannelIdx = i;
+      const chProgsNow = getChannelPrograms(ch, endMs);
+      const offMs = getChannelOffsetMs(ch);
+      const liveP = chProgsNow.find((p) => p.startUtcMs + offMs <= nowMs && p.stopUtcMs + offMs > nowMs);
+      if (liveP) {
+        selectProgram(ch, liveP, liveP.startUtcMs + offMs, liveP.stopUtcMs + offMs);
+      } else {
+        selectedChannel = ch;
+        selectedProgram = null;
+        selectedProgramKey = null;
+        catchupBtn.textContent = "↺ Catch-Up";
+      }
+      onTuneChannel(ch.id);
+    };
+
+    const track = el("div", "epg-prog-track");
+    track.style.width = `${trackWidth}px`;
+
+    const chProgs = getChannelPrograms(ch, endMs);
+    const totalOffsetMs = getChannelOffsetMs(ch);
+
+    if (chProgs.length === 0) {
+      const placeholder = el("div", "epg-prog-block");
+      placeholder.style.left = "4px";
+      placeholder.style.width = `${trackWidth - 8}px`;
+      placeholder.append(el("div", "ch-name", ch.displayName), el("div", "ch-sub", "No EPG data"));
+      placeholder.onclick = () => {
+        focusedChannelIdx = i;
+        selectedChannel = ch;
+        selectedProgram = null;
+        selectedProgramKey = null;
+        catchupBtn.textContent = "↺ Catch-Up";
+        synTitle.textContent = ch.displayName;
+        synMeta.textContent = ch.groupTitle;
+        synDesc.textContent = "Click Watch Live to tune this channel.";
+      };
+      track.appendChild(placeholder);
+    } else {
+      for (const p of chProgs) {
+        const adjStart = p.startUtcMs + totalOffsetMs;
+        const adjStop = p.stopUtcMs + totalOffsetMs;
+        if (adjStop <= startMs || adjStart >= endMs) continue;
+
+        const left = Math.max(0, ((adjStart - startMs) / 60_000) * PX_PER_MIN);
+        const right = Math.min(trackWidth, ((adjStop - startMs) / 60_000) * PX_PER_MIN);
+        const w = Math.max(40, right - left - 3);
+        const isNow = nowMs >= adjStart && nowMs < adjStop;
+        const isSelected = selectedProgramKey === makeProgramKey(ch.id, p);
+
+        let cls = "epg-prog-block";
+        if (isNow) cls += " live-now";
+        if (isSelected) cls += " selected";
+
+        const block = el("div", cls);
+        block.style.left = `${left}px`;
+        block.style.width = `${w}px`;
+        if (isSelected) selectedBlockEl = block;
+
+        const canCatchup =
+          ch.catchupDays > 0 &&
+          adjStart <= nowMs &&
+          adjStart >= nowMs - ch.catchupDays * 86_400_000;
+        const hasReminder = reminderKeys.has(`${ch.id}:${p.startUtcMs}`);
+        const hasRecording = recordingKeys.has(`${ch.id}:${p.startUtcMs}`);
+
+        const badgePrefix = [canCatchup ? "↺" : "", hasReminder ? "⏰" : "", hasRecording ? "⏺" : ""]
+          .filter(Boolean)
+          .join(" ");
+        const titleText = badgePrefix ? `${badgePrefix} ${p.title}` : p.title;
+
+        block.append(
+          el("div", "ch-name", titleText),
+          el("div", "ch-sub", `${formatTime(adjStart)} – ${formatTime(adjStop)}`)
+        );
+        block.onclick = () => {
+          focusedChannelIdx = i;
+          selectProgram(ch, p, adjStart, adjStop, block);
+          if (isNow && canCatchup) {
+            openFromStartChooser(ch, p, adjStart, adjStop);
+          }
+        };
+        track.appendChild(block);
+      }
+    }
+
+    row.append(chCell, track);
+    return row;
   };
 
   const fetchVisibleEpg = async (version: number) => {
@@ -685,8 +749,15 @@ export function createEpgGrid(onTuneChannel: (id: string) => void): HTMLElement 
     }
   };
 
+  // The chips are rebuilt only when the categories or the selection change: a large list has
+  // ~1,000 of them, and this runs on every store change while the guide is open (P3-06).
+  let chipsFor: unknown = null;
+  let chipsSelected = "";
   const renderCategories = () => {
     const s = store.get();
+    if (s.groups === chipsFor && s.selectedGroupId === chipsSelected) return;
+    chipsFor = s.groups;
+    chipsSelected = s.selectedGroupId;
     clear(catRow);
     const allBtn = el("button", s.selectedGroupId === "all" ? "chip active" : "chip", "All");
     allBtn.onclick = () => store.set({ selectedGroupId: "all" });
@@ -766,10 +837,15 @@ export function createEpgGrid(onTuneChannel: (id: string) => void): HTMLElement 
     await fetchVisibleEpg(version);
   };
 
+  // A horizontal scroll moves the ruler and the programme tracks natively (the channel column
+  // is sticky): rows change only with the vertical position (P3-06).
+  let lastScrollTop = -1;
   gridScroll.addEventListener(
     "scroll",
     () => {
-      renderVisibleRows();
+      if (gridScroll.scrollTop === lastScrollTop) return;
+      lastScrollTop = gridScroll.scrollTop;
+      queueRowsDraw();
       if (scrollFetchTimer !== null) window.clearTimeout(scrollFetchTimer);
       const version = renderVersion;
       scrollFetchTimer = window.setTimeout(() => {
