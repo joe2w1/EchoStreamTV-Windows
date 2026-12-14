@@ -206,9 +206,13 @@ pub fn finish_installer_setup(app: tauri::AppHandle) {
 }
 
 #[tauri::command]
-pub async fn list_sources(state: State<'_, AppState>) -> AppResult<Vec<SourceSummary>> {
-    // The Settings and account lists show live counts; playback and search use the stored ones.
+pub async fn list_sources(state: State<'_, AppState>, stored_counts: Option<bool>) -> AppResult<Vec<SourceSummary>> {
+    // The Settings and account lists show live counts; playback and search use the stored ones,
+    // as does the first paint at launch (P3-05), which then loads the live ones.
     let db = Arc::clone(&state.db);
+    if stored_counts == Some(true) {
+        return run_blocking(move || db.list_sources()).await;
+    }
     run_blocking(move || db.list_sources_with_counts()).await
 }
 
@@ -1596,6 +1600,29 @@ pub async fn list_channels(
     run_blocking(move || db.list_channels(include_hidden_groups)).await
 }
 
+/// The first rows to show at launch while the full list loads (P3-05): one category's channels,
+/// or the first `limit` channels of the list.
+#[tauri::command]
+pub async fn list_channels_window(
+    state: State<'_, AppState>,
+    group_id: Option<String>,
+    limit: usize,
+) -> AppResult<Vec<ChannelItem>> {
+    let db = Arc::clone(&state.db);
+    run_blocking(move || match group_id {
+        Some(g) => db.list_group_channels(&g),
+        None => db.list_channels_head(limit.clamp(1, 2000)),
+    })
+    .await
+}
+
+/// One category's channels, keyed for merging into the full list (P3-05).
+#[tauri::command]
+pub async fn list_group_channels(state: State<'_, AppState>, group_id: String) -> AppResult<Vec<ChannelItem>> {
+    let db = Arc::clone(&state.db);
+    run_blocking(move || db.list_group_channels(&group_id)).await
+}
+
 #[tauri::command]
 pub async fn save_channel_edit(
     state: State<'_, AppState>,
@@ -1653,6 +1680,25 @@ pub async fn query_epg_window(
     .await
 }
 
+/// Per-channel guide calls to the provider in flight (`perf.epg_fallback`'s `in_flight`).
+static EPG_FALLBACK_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+struct FallbackCall {
+    count: usize,
+}
+
+impl FallbackCall {
+    fn start() -> Self {
+        Self { count: EPG_FALLBACK_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1 }
+    }
+}
+
+impl Drop for FallbackCall {
+    fn drop(&mut self) {
+        EPG_FALLBACK_CALLS.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 #[tauri::command]
 pub async fn fetch_channel_epg_fallback(
     state: State<'_, AppState>,
@@ -1706,6 +1752,10 @@ pub async fn fetch_channel_epg_fallback(
         ch.provider_name.clone()
     };
 
+    // Provider calls running now, this one included, for the perf log (P3-08: the frontend's
+    // shared queue keeps it at two or fewer).
+    let in_flight = FallbackCall::start();
+    let _perf = tracing::info_span!("perf.epg_fallback", mode = mode.as_str(), in_flight = in_flight.count as u64);
     let programs = if mode == "table" {
         let lo = from_ms.unwrap_or(now_ms - 7 * 86_400_000);
         let hi = to_ms.unwrap_or(now_ms + 2 * 86_400_000);
@@ -3294,11 +3344,18 @@ pub async fn get_settings_bundle(state: State<'_, AppState>) -> AppResult<Settin
                 .unwrap_or(Value::Null),
             last_channel_id,
             prev_channel_id,
-            active_group_preset: db.get_setting::<String>("active_group_preset")?,
+            active_group_preset: active_group_preset(&db)?,
             ui_prefs: db.get_setting::<Value>("ui_prefs")?.unwrap_or(Value::Null),
         })
     })
     .await
+}
+
+/// The category preset last applied. Hiding or showing one category stores a JSON null (no preset),
+/// which a plain `String` read rejects: the whole settings bundle failed, so after one checkbox
+/// in Category Visibility the catalogue reload and every later launch came up empty (Sprint 8).
+fn active_group_preset(db: &Database) -> AppResult<Option<String>> {
+    Ok(db.get_setting::<Option<String>>("active_group_preset")?.flatten())
 }
 
 /// `parental::require_settings_access` off the async runtime.
@@ -3678,14 +3735,21 @@ pub async fn unified_search(
     query: String,
     vod_languages: Option<Vec<String>>,
     limit_per_kind: Option<usize>,
+    request_id: Option<u64>,
 ) -> AppResult<UnifiedSearchResults> {
     let db = Arc::clone(&state.db);
     let langs = vod_languages.unwrap_or_default();
     let limit = limit_per_kind.unwrap_or(40);
     let now_ms = Utc::now().timestamp_millis();
+    // A search from the search view (it sends `request_id`) stops the one before it as soon as
+    // it arrives (P3-04); the stopped one returns `Cancelled`, which the view drops.
+    let ticket = request_id.map(|_| db.search_control.begin());
     run_blocking(move || {
         let _perf = tracing::info_span!("perf.search", q_chars = query.chars().count() as u64);
-        db.unified_search(&query, &langs, now_ms, limit)
+        match ticket {
+            Some(t) => db.unified_search_ticketed(t, &query, &langs, now_ms, limit),
+            None => db.unified_search(&query, &langs, now_ms, limit),
+        }
     })
     .await
 }
@@ -3721,8 +3785,11 @@ pub async fn fetch_vod_titles_filtered_cmd(
     sort_by: Option<String>,
     limit: Option<usize>,
     offset: Option<usize>,
+    query: Option<String>,
 ) -> AppResult<VodTitlePage> {
     let langs = languages.unwrap_or_default();
+    // A browse search (P3-07): the whole list, not only the pages already shown.
+    let query = query.unwrap_or_default();
     let sort = sort_by.unwrap_or_else(|| "default".to_string());
     let lim = limit.unwrap_or(100);
     let off = offset.unwrap_or(0);
@@ -3743,6 +3810,7 @@ pub async fn fetch_vod_titles_filtered_cmd(
                     &sort,
                     lim,
                     off,
+                    &query,
                 )
             })
             .await
@@ -3760,6 +3828,7 @@ pub async fn fetch_vod_titles_filtered_cmd(
                     &sort,
                     lim,
                     off,
+                    &query,
                 )
             })
             .await
@@ -3880,6 +3949,23 @@ mod export_tests {
         for bad in ["", "   ", "..", ".", "C:\\", "/"] {
             assert_eq!(export_file_name(bad, fb), fb, "{bad:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod settings_bundle_tests {
+    use super::*;
+
+    #[test]
+    fn a_category_checkbox_leaves_a_readable_preset() {
+        let db = Database::open_in_memory().unwrap();
+        assert_eq!(active_group_preset(&db).unwrap(), None, "never set");
+        db.set_setting("active_group_preset", &"us").unwrap();
+        assert_eq!(active_group_preset(&db).unwrap().as_deref(), Some("us"));
+        // what set_group_hidden stores: a JSON null, which read as String failed the bundle
+        db.set_setting("active_group_preset", &Option::<String>::None).unwrap();
+        assert!(db.get_setting::<String>("active_group_preset").is_err(), "the old read");
+        assert_eq!(active_group_preset(&db).unwrap(), None);
     }
 }
 

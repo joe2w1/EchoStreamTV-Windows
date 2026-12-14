@@ -6,7 +6,7 @@ use std::time::Instant;
 
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 
-use crate::error::AppResult;
+use crate::error::{AppError, AppResult};
 use crate::models::{
     CatalogStats, ChannelEditInput, ChannelGroup, ChannelItem, ChannelSearchHit, DisplaySettings,
     EpgProgram, EpgSearchHit, GroupSearchHit, NameCleanupConfig, PlaybackSettings, ReminderItem,
@@ -49,6 +49,75 @@ pub struct Database {
     checkpointer: Mutex<Option<Checkpointer>>,
     /// A migration left search rows to refill (P2-21); cleared by `run_pending_index`.
     index_pending: AtomicBool,
+    /// Lets a newer search from the search view stop the one before it (P3-04).
+    pub search_control: SearchControl,
+}
+
+/// Lets a newer search stop the one before it (P3-04). A search from the search view takes a
+/// ticket when its request arrives (`begin`); that makes every older ticket stale and
+/// interrupts the statement the older search is running (`sqlite3_interrupt`, which then
+/// returns SQLITE_INTERRUPT). A stale search also stops at its next part boundary, since an
+/// interrupt that lands between two statements does nothing.
+#[derive(Default)]
+pub struct SearchControl {
+    state: Mutex<SearchControlState>,
+}
+
+#[derive(Default)]
+struct SearchControlState {
+    latest: u64,
+    /// The search holding a connection now, with that connection's interrupt handle. Cleared
+    /// under this lock before the connection goes back to the pool, so an interrupt never
+    /// reaches whoever takes the connection next.
+    running: Option<(u64, rusqlite::InterruptHandle)>,
+}
+
+impl SearchControl {
+    /// A ticket for a new search; the running search, if any, is interrupted.
+    pub fn begin(&self) -> u64 {
+        let mut st = self.state.lock();
+        st.latest += 1;
+        if let Some((_, handle)) = st.running.take() {
+            handle.interrupt();
+        }
+        st.latest
+    }
+
+    /// False once a newer search has begun.
+    pub fn is_current(&self, ticket: u64) -> bool {
+        self.state.lock().latest == ticket
+    }
+
+    /// Marks `conn` as running the search `ticket` until the registration drops; `None` if the
+    /// ticket is already stale. Drop the registration before the connection.
+    fn register(&self, ticket: u64, conn: &Connection) -> Option<SearchRegistration<'_>> {
+        let mut st = self.state.lock();
+        if st.latest != ticket {
+            return None;
+        }
+        st.running = Some((ticket, conn.get_interrupt_handle()));
+        Some(SearchRegistration { control: self, ticket })
+    }
+}
+
+struct SearchRegistration<'a> {
+    control: &'a SearchControl,
+    ticket: u64,
+}
+
+impl Drop for SearchRegistration<'_> {
+    fn drop(&mut self) {
+        let mut st = self.control.state.lock();
+        if st.running.as_ref().is_some_and(|(t, _)| *t == self.ticket) {
+            st.running = None;
+        }
+    }
+}
+
+/// Debug builds only: `ECHOSTREAM_DEBUG_SEARCH_NO_FTS` sends searches through the `LIKE` scans
+/// of the search kill switch, so the app tests have a slow search to supersede (P3-04).
+fn debug_search_without_fts() -> bool {
+    cfg!(debug_assertions) && std::env::var_os("ECHOSTREAM_DEBUG_SEARCH_NO_FTS").is_some()
 }
 
 /// Copies the WAL back into the database file on its own connection, every
@@ -257,6 +326,7 @@ impl Database {
             gen_floor: AtomicI64::new(gen_floor),
             checkpointer: Mutex::new(Some(checkpointer)),
             index_pending: AtomicBool::new(index_pending),
+            search_control: SearchControl::default(),
         })
     }
 
@@ -280,6 +350,7 @@ impl Database {
             gen_floor: AtomicI64::new(0),
             checkpointer: Mutex::new(None),
             index_pending: AtomicBool::new(index_pending),
+            search_control: SearchControl::default(),
         })
     }
 
@@ -786,8 +857,8 @@ impl Database {
                         id, gen, source_id, group_id, group_title, provider_name, stream_id,
                         stream_url_dpapi, logo_url, tvg_id, tvg_name, channel_number,
                         user_agent, http_referrer, catchup_type, catchup_days, catchup_source,
-                        tvg_shift_minutes, hls_audio_fallback, channel_ref
-                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, 0, ?19)
+                        tvg_shift_minutes, hls_audio_fallback, channel_ref, guide_key, guide_key2, search_name
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, 0, ?19, ?20, ?21, ?22)
                     "#,
                 )?;
                 let mut fts_stmt = tx.prepare_cached(
@@ -795,6 +866,16 @@ impl Database {
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                 )?;
                 for (ch, enc) in chunk {
+                    let display_name = channel_display_name(
+                        &source_type,
+                        &display_host,
+                        &ch.stream_id,
+                        &ch.tvg_id,
+                        &ch.provider_name,
+                        &name_cleanup,
+                        &custom_names,
+                    );
+                    let (guide_key, guide_key2) = channel_guide_keys(&ch.tvg_id, &ch.tvg_name, &ch.provider_name);
                     c_stmt.execute(params![
                         ch.id,
                         gen,
@@ -815,17 +896,11 @@ impl Database {
                         ch.catchup_source,
                         ch.tvg_shift_minutes,
                         make_channel_ref(&source_type, &display_host, &ch.stream_id, &ch.tvg_id, &ch.provider_name),
+                        guide_key,
+                        guide_key2,
+                        search::normalize(&display_name),
                     ])?;
                     let rowid = tx.last_insert_rowid();
-                    let display_name = channel_display_name(
-                        &source_type,
-                        &display_host,
-                        &ch.stream_id,
-                        &ch.tvg_id,
-                        &ch.provider_name,
-                        &name_cleanup,
-                        &custom_names,
-                    );
                     fts_stmt.execute(params![
                         rowid,
                         ch.id,
@@ -1061,7 +1136,8 @@ impl Database {
             None
         };
 
-        let conn = self.read_conn();
+        // Short; at launch it must not wait behind the channel list (P3-05).
+        let conn = self.read_conn_interactive();
         let sql = if source_id.is_some() {
             r#"
             SELECT g.id, g.source_id, g.raw_id, g.name, g.order_index, g.is_hidden,
@@ -1140,45 +1216,81 @@ impl Database {
     }
 
     pub fn list_channels(&self, include_hidden_groups: bool) -> AppResult<Vec<ChannelItem>> {
-        self.list_channels_inner(include_hidden_groups, true)
+        self.list_channels_inner(include_hidden_groups, true, None, None)
+    }
+
+    /// One category's channels, ordered and keyed as in `list_channels` (P3-05): showing a hidden
+    /// category adds them to the list in place, without reloading every channel.
+    pub fn list_group_channels(&self, group_id: &str) -> AppResult<Vec<ChannelItem>> {
+        self.list_channels_inner(true, true, Some(group_id), None)
+    }
+
+    /// The first `limit` channels of `list_channels(false)`, for the first rows at launch while
+    /// the full list loads (P3-05). Custom orders apply within these rows only.
+    pub fn list_channels_head(&self, limit: usize) -> AppResult<Vec<ChannelItem>> {
+        self.list_channels_inner(false, true, None, Some(limit))
     }
 
     pub fn list_all_channels_for_snapshot(&self) -> AppResult<Vec<ChannelItem>> {
-        self.list_channels_inner(true, false)
+        self.list_channels_inner(true, false, None, None)
     }
 
     fn list_channels_inner(
         &self,
         include_hidden_groups: bool,
         active_only: bool,
+        group_id: Option<&str>,
+        limit: Option<usize>,
     ) -> AppResult<Vec<ChannelItem>> {
         let name_cleanup = self.get_setting::<NameCleanupConfig>("name_cleanup")?.unwrap_or_default();
-        let conn = self.read_conn();
-        let sql = if active_only {
-            r#"
-            SELECT c.id, c.source_id, c.group_id, c.group_title, c.provider_name, c.stream_id,
+        // A short list must not wait behind a full one (P3-05).
+        let conn = if group_id.is_some() || limit.is_some() { self.read_conn_interactive() } else { self.read_conn() };
+        // Sources in list order; the rank of each is the high part of `list_order` (P3-05).
+        #[allow(clippy::type_complexity)]
+        let sources: Vec<(String, i64, String, String, bool)> = conn
+            .prepare_cached(
+                "SELECT id, active_catalog_gen, source_type, display_host, is_active
+                 FROM sources ORDER BY is_primary DESC, slot ASC",
+            )?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get::<_, i32>(4)? != 0)))?
+            .collect::<Result<_, _>>()?;
+        let source_rank: HashMap<String, i64> =
+            sources.iter().enumerate().map(|(i, src)| (src.0.clone(), i as i64)).collect();
+        const COLS: &str = "c.id, c.source_id, c.group_id, c.group_title, c.provider_name, c.stream_id,
                    c.logo_url, c.tvg_id, c.tvg_name, c.channel_number, c.catchup_type,
-                   c.catchup_days, c.catchup_source, c.tvg_shift_minutes, c.hls_audio_fallback,
-                   s.source_type, s.display_host, g.is_hidden
-            FROM sources s
-            JOIN channel_rows c ON c.source_id = s.id AND c.gen = s.active_catalog_gen
-            LEFT JOIN group_rows g ON g.id = c.group_id AND g.gen = c.gen
-            WHERE s.is_active = 1
-            ORDER BY s.is_primary DESC, s.slot ASC, c.rowid ASC
-            "#
-        } else {
-            r#"
-            SELECT c.id, c.source_id, c.group_id, c.group_title, c.provider_name, c.stream_id,
-                   c.logo_url, c.tvg_id, c.tvg_name, c.channel_number, c.catchup_type,
-                   c.catchup_days, c.catchup_source, c.tvg_shift_minutes, c.hls_audio_fallback,
-                   s.source_type, s.display_host, g.is_hidden
-            FROM sources s
-            JOIN channel_rows c ON c.source_id = s.id AND c.gen = s.active_catalog_gen
-            LEFT JOIN group_rows g ON g.id = c.group_id AND g.gen = c.gen
-            ORDER BY s.is_primary DESC, s.slot ASC, c.rowid ASC
-            "#
-        };
-        let mut stmt = conn.prepare_cached(sql)?;
+                   c.catchup_days, c.catchup_source, c.tvg_shift_minutes, c.hls_audio_fallback";
+        // A category: its channels, in list order. Otherwise one statement per source, in list
+        // order: each reads its rows in index order, so the first rows come without a sort of
+        // the whole list (P3-05).
+        let mut statements: Vec<(String, Vec<Box<dyn rusqlite::ToSql>>)> = Vec::new();
+        match group_id {
+            Some(g) => statements.push((
+                format!(
+                    "SELECT {COLS}, s.source_type, s.display_host, g.is_hidden, c.rowid
+                     FROM channel_rows c INDEXED BY idx_channel_rows_group
+                     CROSS JOIN sources s ON s.id = c.source_id AND s.active_catalog_gen = c.gen
+                     LEFT JOIN group_rows g ON g.id = c.group_id AND g.gen = c.gen
+                     WHERE c.group_id = ?1 AND (s.is_active = 1 OR ?2 = 0)
+                     ORDER BY s.is_primary DESC, s.slot ASC, c.rowid ASC"
+                ),
+                vec![Box::new(g.to_string()), Box::new(active_only)],
+            )),
+            None => {
+                let sql = format!(
+                    "SELECT {COLS}, ?3, ?4, g.is_hidden, c.rowid
+                     FROM channel_rows c INDEXED BY idx_channel_rows_source
+                     LEFT JOIN group_rows g ON g.id = c.group_id AND g.gen = c.gen
+                     WHERE c.source_id = ?1 AND c.gen = ?2
+                     ORDER BY c.rowid ASC"
+                );
+                for (id, gen, source_type, host, _) in sources.iter().filter(|src| src.4 || !active_only) {
+                    statements.push((
+                        sql.clone(),
+                        vec![Box::new(id.clone()), Box::new(*gen), Box::new(source_type.clone()), Box::new(host.clone())],
+                    ));
+                }
+            }
+        }
 
         let mut edits_stmt = conn.prepare_cached(
             "SELECT channel_ref, is_favorite, favorite_order, is_hidden, custom_name, group_order, is_locked FROM channel_edits",
@@ -1203,7 +1315,7 @@ impl Database {
         }
 
         let mut out = Vec::new();
-        let rows = stmt.query_map([], |r| {
+        let map_row = |r: &rusqlite::Row<'_>| {
             let id: String = r.get(0)?;
             let source_id: String = r.get(1)?;
             let group_id: String = r.get(2)?;
@@ -1222,7 +1334,9 @@ impl Database {
             let source_type_str: String = r.get(15)?;
             let display_host: String = r.get(16)?;
             let group_hidden: bool = r.get::<_, Option<i32>>(17)?.unwrap_or(0) != 0;
-            Ok((
+            let rowid: i64 = r.get(18)?;
+            Ok::<_, rusqlite::Error>((
+                rowid,
                 id,
                 source_id,
                 group_id,
@@ -1242,83 +1356,97 @@ impl Database {
                 display_host,
                 group_hidden,
             ))
-        })?;
+        };
 
-        for row in rows {
-            let (
-                id,
-                source_id,
-                group_id,
-                group_title,
-                provider_name,
-                stream_id,
-                logo_url,
-                tvg_id,
-                tvg_name,
-                channel_number,
-                catchup_type,
-                catchup_days,
-                catchup_source,
-                tvg_shift_minutes,
-                hls_audio_fallback,
-                source_type_str,
-                display_host,
-                group_hidden,
-            ) = row?;
+        'statements: for (sql, params) in &statements {
+            let mut stmt = conn.prepare_cached(sql)?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(params.iter()), map_row)?;
+            for row in rows {
+                if limit.is_some_and(|n| out.len() >= n) {
+                    break 'statements;
+                }
+                let (
+                    rowid,
+                    id,
+                    source_id,
+                    group_id,
+                    group_title,
+                    provider_name,
+                    stream_id,
+                    logo_url,
+                    tvg_id,
+                    tvg_name,
+                    channel_number,
+                    catchup_type,
+                    catchup_days,
+                    catchup_source,
+                    tvg_shift_minutes,
+                    hls_audio_fallback,
+                    source_type_str,
+                    display_host,
+                    group_hidden,
+                ) = row?;
 
-            let channel_ref = make_channel_ref(
-                &SourceType::from_str_lossy(&source_type_str),
-                &display_host,
-                &stream_id,
-                &tvg_id,
-                &provider_name,
-            );
+                let channel_ref = make_channel_ref(
+                    &SourceType::from_str_lossy(&source_type_str),
+                    &display_host,
+                    &stream_id,
+                    &tvg_id,
+                    &provider_name,
+                );
 
-            let (is_fav, fav_ord, is_hid, custom_name, grp_ord, is_locked) = edits_map
-                .get(&channel_ref)
-                .cloned()
-                .unwrap_or((false, None, false, None, None, false));
+                let (is_fav, fav_ord, is_hid, custom_name, grp_ord, is_locked) = edits_map
+                    .get(&channel_ref)
+                    .cloned()
+                    .unwrap_or((false, None, false, None, None, false));
 
-            if !include_hidden_groups && group_hidden && !is_fav {
-                continue;
-            }
+                if !include_hidden_groups && group_hidden && !is_fav {
+                    continue;
+                }
 
-            let display_name = if let Some(ref cn) = custom_name {
-                if !cn.trim().is_empty() {
-                    cn.trim().to_string()
+                let display_name = if let Some(ref cn) = custom_name {
+                    if !cn.trim().is_empty() {
+                        cn.trim().to_string()
+                    } else {
+                        cleanup::clean_name(&provider_name, name_cleanup.country_prefixes, &name_cleanup.prefixes)
+                    }
                 } else {
                     cleanup::clean_name(&provider_name, name_cleanup.country_prefixes, &name_cleanup.prefixes)
-                }
-            } else {
-                cleanup::clean_name(&provider_name, name_cleanup.country_prefixes, &name_cleanup.prefixes)
-            };
+                };
 
-            out.push(ChannelItem {
-                id,
-                source_id,
-                group_id,
-                group_title,
-                provider_name,
-                display_name,
-                stream_id,
-                logo_url,
-                tvg_id,
-                tvg_name,
-                channel_number,
-                catchup_type,
-                catchup_days,
-                catchup_source,
-                tvg_shift_minutes,
-                hls_audio_fallback,
-                is_favorite: is_fav,
-                favorite_order: fav_ord,
-                is_hidden: is_hid,
-                custom_name,
-                group_order: grp_ord,
-                is_locked,
-                channel_ref,
-            });
+                let list_order = (source_rank.get(&source_id).copied().unwrap_or(0) << 40) | rowid;
+                out.push(ChannelItem {
+                    id,
+                    source_id,
+                    group_id,
+                    group_title,
+                    provider_name,
+                    display_name,
+                    stream_id,
+                    logo_url,
+                    tvg_id,
+                    tvg_name,
+                    channel_number,
+                    catchup_type,
+                    catchup_days,
+                    catchup_source,
+                    tvg_shift_minutes,
+                    hls_audio_fallback,
+                    is_favorite: is_fav,
+                    favorite_order: fav_ord,
+                    is_hidden: is_hid,
+                    custom_name,
+                    group_order: grp_ord,
+                    is_locked,
+                    channel_ref,
+                    list_order,
+                });
+            }
         }
+
+        // Each position keeps its row's key: a channel moved within its category takes the key of
+        // the position it moves to (P3-05).
+        let position_keys: Vec<i64> = out.iter().map(|c| c.list_order).collect();
 
         // Preserve source/group order while ordering channels within the same group_id by
         // (group_order.is_none(), group_order.unwrap_or(i32::MAX), original_idx).
@@ -1350,6 +1478,9 @@ impl Database {
             for (pos, (_, ch)) in positions.into_iter().zip(entries.into_iter()) {
                 out[pos] = ch;
             }
+        }
+        for (ch, key) in out.iter_mut().zip(position_keys) {
+            ch.list_order = key;
         }
 
         Ok(out)
@@ -1476,6 +1607,7 @@ impl Database {
             group_order: grp_ord,
             is_locked,
             channel_ref,
+            list_order: 0,
         }))
     }
 
@@ -2764,18 +2896,23 @@ impl Database {
     }
 
     pub fn search_epg(&self, query: &str, limit: usize) -> AppResult<Vec<EpgProgram>> {
+        // The guide's search table, titles and categories only (P3-01; was a LIKE scan of every
+        // programme's title and description).
+        let Some(fq) = search::build_fts5_query(query) else {
+            return Ok(Vec::new());
+        };
         let conn = self.read_conn();
-        let pat = format!("%{}%", query.trim());
         let mut stmt = conn.prepare_cached(
             "SELECT p.id, p.source_id, p.channel_tvg_id, p.title, p.description, p.start_utc_ms, p.stop_utc_ms,
                     p.category, p.episode, p.poster_url
-             FROM epg_programs p
-             WHERE (p.title LIKE ?1 OR p.description LIKE ?1)
-               AND p.gen = (SELECT s.active_epg_gen FROM sources s WHERE s.id = p.source_id)
+             FROM epg_fts f
+             JOIN epg_programs p ON p.rowid = f.rowid
+             JOIN sources s ON s.id = p.source_id
+             WHERE epg_fts MATCH ?1 AND p.gen = s.active_epg_gen
              ORDER BY p.start_utc_ms ASC
              LIMIT ?2",
         )?;
-        let rows = stmt.query_map(params![pat, limit as i64], |r| {
+        let rows = stmt.query_map(params![fq, limit as i64], |r| {
             Ok(EpgProgram {
                 id: r.get(0)?,
                 source_id: r.get(1)?,
@@ -3044,6 +3181,31 @@ impl Database {
         Ok(out)
     }
 
+    /// The title condition of a Movies or Series browse search (P3-07), or None for no search.
+    /// Every word of the query must be in the title, in any order. Words of three or more
+    /// characters match through the trigram search table: any three characters, case and
+    /// accents folded (P2-13). Shorter words match with LIKE on the title, which folds ASCII
+    /// case only; so does every word while the search tables are off (`search_fts_enabled`),
+    /// words-only (no trigram) or still being filled.
+    fn browse_title_match(&self, query: &str) -> Option<BrowseTitleMatch> {
+        let norm = search::normalize(query);
+        let words: Vec<&str> = norm.split_whitespace().take(BROWSE_LIKE_PARAMS.len()).collect();
+        if words.is_empty() {
+            return None;
+        }
+        let use_fts = self.get_setting::<bool>("search_fts_enabled").ok().flatten().unwrap_or(true)
+            && !debug_search_without_fts()
+            && self.get_setting::<String>("search_title_tokenizer").ok().flatten().as_deref() == Some("trigram")
+            && !self.index_pending();
+        let (long, short): (Vec<&str>, Vec<&str>) =
+            words.into_iter().partition(|w| use_fts && w.chars().count() >= 3);
+        // The words are letters and digits only (`normalize`), so quoting them is enough.
+        let fts = (!long.is_empty())
+            .then(|| format!("title : ({})", long.iter().map(|w| format!("\"{w}\"")).collect::<Vec<_>>().join(" ")));
+        let likes = short.iter().map(|w| format!("%{w}%")).collect();
+        Some(BrowseTitleMatch { fts, likes })
+    }
+
     /// One page of an Xtream VOD list (P2-14): filtered, sorted and cut in SQL on the stored sort
     /// keys, with the matching count. Across all categories a title listed twice shows once, at
     /// its first copy a language filter keeps.
@@ -3056,7 +3218,10 @@ impl Database {
         sort_by: &str,
         limit: usize,
         offset: usize,
+        title_query: &str,
     ) -> AppResult<VodTitlePage> {
+        // Read the settings before taking a reader: `get_setting` takes one of its own (P1-34).
+        let title_match = self.browse_title_match(title_query);
         let conn = self.read_conn();
         let is_series_i = is_series as i32;
         let all_cats = category_id.is_empty() || category_id == "all";
@@ -3105,6 +3270,14 @@ impl Database {
                 " AND t.dup = 0"
             });
         }
+        if let Some(m) = &title_match {
+            if m.fts.is_some() {
+                filter.push_str(" AND t.rowid IN (SELECT rowid FROM xtream_vod_fts WHERE xtream_vod_fts MATCH :fq)");
+            }
+            for name in &BROWSE_LIKE_PARAMS[..m.likes.len()] {
+                filter.push_str(&format!(" AND t.name LIKE {name}"));
+            }
+        }
         // The same orders `sort_vod_titles` gave: in SQLite NULL sorts first, so a descending
         // key already puts titles without one last.
         let order = match sort_by {
@@ -3122,6 +3295,9 @@ impl Database {
         }
         if let Some(a) = &allowed {
             args.push((":allowed", a));
+        }
+        if let Some(m) = &title_match {
+            m.push_args(&mut args);
         }
         let total: i64 = conn
             .prepare_cached(&format!("SELECT COUNT(*) FROM xtream_vod_titles t WHERE {filter}"))?
@@ -3165,7 +3341,9 @@ impl Database {
         sort_by: &str,
         limit: usize,
         offset: usize,
+        title_query: &str,
     ) -> AppResult<VodTitlePage> {
+        let title_match = self.browse_title_match(title_query);
         let conn = self.read_conn();
         let all_cats = category_id.is_empty() || category_id == "all";
         let allowed_langs = vod_languages::expand_allowed_languages(languages);
@@ -3201,12 +3379,31 @@ impl Database {
         if allowed.is_some() {
             filter.push_str(" AND r.category_id IN (SELECT value FROM json_each(:allowed))");
         }
+        // A browse search (P3-07): movies on their title, series on the series name. A series'
+        // search row is keyed by its first episode and carries the series name as its title.
+        if let Some(m) = &title_match {
+            if m.fts.is_some() {
+                filter.push_str(if is_series {
+                    " AND r.series_name IN (SELECT title FROM vod_fts
+                         WHERE vod_fts MATCH :fq AND source_id = :sid AND kind = 'series')"
+                } else {
+                    " AND r.rowid IN (SELECT rowid FROM vod_fts WHERE vod_fts MATCH :fq)"
+                });
+            }
+            let col = if is_series { "r.series_name" } else { "r.title" };
+            for name in &BROWSE_LIKE_PARAMS[..m.likes.len()] {
+                filter.push_str(&format!(" AND {col} LIKE {name}"));
+            }
+        }
         let mut args: Vec<(&str, &dyn rusqlite::ToSql)> = vec![(":sid", &source_id), (":gen", &gen), (":kind", &kind)];
         if !all_cats {
             args.push((":cat", &category_id));
         }
         if let Some(a) = &allowed {
             args.push((":allowed", a));
+        }
+        if let Some(m) = &title_match {
+            m.push_args(&mut args);
         }
 
         if is_series {
@@ -3537,7 +3734,47 @@ impl Database {
         now_ms: i64,
         limit_per_kind: usize,
     ) -> AppResult<UnifiedSearchResults> {
+        self.unified_search_inner(query, vod_languages, now_ms, limit_per_kind, None)
+    }
+
+    /// A search that a newer one stops (P3-04): `ticket` comes from `search_control.begin()`.
+    /// Returns `AppError::Cancelled` once a newer ticket exists: at the next part boundary, or
+    /// mid-statement through the interrupt.
+    pub fn unified_search_ticketed(
+        &self,
+        ticket: u64,
+        query: &str,
+        vod_languages: &[String],
+        now_ms: i64,
+        limit_per_kind: usize,
+    ) -> AppResult<UnifiedSearchResults> {
+        self.unified_search_inner(query, vod_languages, now_ms, limit_per_kind, Some(ticket))
+            .map_err(|e| match e {
+                AppError::Db(rusqlite::Error::SqliteFailure(f, _))
+                    if f.code == rusqlite::ErrorCode::OperationInterrupted =>
+                {
+                    AppError::Cancelled
+                }
+                e => e,
+            })
+    }
+
+    fn unified_search_inner(
+        &self,
+        query: &str,
+        vod_languages: &[String],
+        now_ms: i64,
+        limit_per_kind: usize,
+        ticket: Option<u64>,
+    ) -> AppResult<UnifiedSearchResults> {
         let t0 = Instant::now();
+        // A newer search has begun (P3-04): stop at the next part.
+        let superseded = || -> AppResult<()> {
+            match ticket {
+                Some(t) if !self.search_control.is_current(t) => Err(AppError::Cancelled),
+                _ => Ok(()),
+            }
+        };
         let q_norm = search::normalize(query);
         if q_norm.is_empty() || limit_per_kind == 0 {
             return Ok(UnifiedSearchResults {
@@ -3552,10 +3789,15 @@ impl Database {
             });
         }
 
+        // Per-part timing (P3-01): `perf.search_part` spans with ECHO_PERF=1.
+        let (q_chars, ascii) = (query.chars().count() as u64, query.is_ascii());
+        let part = |name: &'static str| tracing::info_span!("perf.search_part", part = name, q_chars, ascii).entered();
+        let span = part("setup");
         // The search tables are skipped, leaving the LIKE scans, while the kill switch
         // `search_fts_enabled` is false (P2-13). Titles match on any three characters when
         // migration 14 made them trigram tables; the guide matches word prefixes.
-        let use_index = self.get_setting::<bool>("search_fts_enabled").ok().flatten().unwrap_or(true);
+        let use_index = self.get_setting::<bool>("search_fts_enabled").ok().flatten().unwrap_or(true)
+            && !debug_search_without_fts();
         let trigram = self.get_setting::<String>("search_title_tokenizer").ok().flatten().as_deref() == Some("trigram");
         let fts_query = if use_index { search::build_fts5_query(query) } else { None };
         let title_query = if use_index { search::build_fts5_title_query(query, trigram) } else { None };
@@ -3590,6 +3832,11 @@ impl Database {
         };
 
         let conn = self.read_conn();
+        // Registered while the search runs; declared after `conn`, so it drops first (P3-04).
+        let _registration = match ticket {
+            Some(t) => Some(self.search_control.register(t, &conn).ok_or(AppError::Cancelled)?),
+            None => None,
+        };
 
         // Load channel_edits once
         let mut edits_map: HashMap<String, (bool, Option<i32>, bool, Option<String>, Option<i32>, bool)> =
@@ -3616,7 +3863,10 @@ impl Database {
             }
         }
 
-        // 1. Live Channels (channels_fts MATCH + LIKE fallback)
+        drop(span);
+        let span = part("channels");
+        superseded()?;
+        // 1. Live Channels: channels_fts MATCH, or a name range for short queries
         let mut ch_hits: Vec<(i32, String, ChannelSearchHit)> = Vec::new();
         let mut seen_ch_ids: HashSet<String> = HashSet::new();
 
@@ -3734,6 +3984,7 @@ impl Database {
                         group_order: grp_ord,
                         is_locked,
                         channel_ref,
+                        list_order: 0,
                     };
                     ch_hits.push((
                         rank,
@@ -3767,7 +4018,33 @@ impl Database {
             process_ch_rows(rows, &mut ch_hits, &mut seen_ch_ids);
         }
 
-        if ch_hits.len() < limit_per_kind {
+        let q_upper = prefix_upper(&q_norm);
+        if title_query.is_none() && use_index {
+            // Words under three characters, which the trigram tables cannot look up: shown names
+            // that start with the query (P3-01). Each source's shown channels are read in list
+            // order until 120 match (three times the 40 shown; the shortest names win). No index
+            // serves this (Sprint 8): one on the search name cost a 50,000-channel refresh ~0.85 s
+            // (+13%), one on its first two characters made each row delete of a refresh ~8x
+            // slower. Pinned as in P2-18.
+            let mut stmt = conn.prepare_cached(
+                "SELECT c.id, c.source_id, c.group_id, c.group_title, c.provider_name, c.stream_id,
+                        c.logo_url, c.tvg_id, c.tvg_name, c.channel_number, c.catchup_type,
+                        c.catchup_days, c.catchup_source, c.tvg_shift_minutes, c.hls_audio_fallback,
+                        s.source_type, s.display_host, g.is_hidden
+                 FROM sources s
+                 CROSS JOIN channel_rows c INDEXED BY idx_channel_rows_source
+                     ON c.source_id = s.id AND c.gen = s.active_catalog_gen
+                 LEFT JOIN group_rows g ON g.id = c.group_id AND g.gen = c.gen
+                 WHERE s.is_active = 1 AND COALESCE(g.is_hidden, 0) = 0
+                   AND c.search_name >= ?1 AND c.search_name < ?2
+                 LIMIT 120",
+            )?;
+            let rows: Vec<_> = stmt
+                .query_map(params![q_norm, q_upper], map_ch_row)?
+                .collect::<Result<Vec<_>, _>>()?;
+            process_ch_rows(rows, &mut ch_hits, &mut seen_ch_ids);
+        } else if !use_index {
+            // The kill switch (P2-13): the LIKE scans the search tables replaced.
             let mut stmt = conn.prepare_cached(
                 "SELECT c.id, c.source_id, c.group_id, c.group_title, c.provider_name, c.stream_id,
                         c.logo_url, c.tvg_id, c.tvg_name, c.channel_number, c.catchup_type,
@@ -3797,6 +4074,9 @@ impl Database {
             .map(|(_, _, hit)| hit)
             .collect();
 
+        drop(span);
+        let span = part("groups");
+        superseded()?;
         // 2. Channel Groups
         let mut grp_hits: Vec<(i32, String, GroupSearchHit)> = Vec::new();
         {
@@ -3845,175 +4125,103 @@ impl Database {
             .map(|(_, _, hit)| hit)
             .collect();
 
-        // 3 & 4. VOD Movies & Series
+        // 3 & 4. VOD Movies & Series: candidates are ranked first, then only the shown ones are
+        // hydrated, each on its full key (P3-02).
+        struct VodCand {
+            rank: i32,
+            norm: String,
+            source_id: String,
+            item_id: String,
+            cat_id: String,
+            origin: &'static str,
+            title: String,
+            cat_name: String,
+        }
+        let short_cap: i64 = if allowed_langs.is_empty() { 120 } else { 400 };
         let search_vod_kind = |kind: &str, is_series: bool| -> AppResult<Vec<VodSearchHit>> {
-            let mut hits: Vec<(i32, String, VodSearchHit)> = Vec::new();
+            let mut cands: Vec<VodCand> = Vec::new();
             let mut seen_keys: HashSet<(String, String)> = HashSet::new();
-
-            let collect_candidate =
-                |source_id: String,
-                 item_id: String,
-                 cat_id: String,
-                 origin: String,
-                 title: String,
-                 cat_name: String,
-                 hits: &mut Vec<(i32, String, VodSearchHit)>,
-                 seen_keys: &mut HashSet<(String, String)>| {
-                    if !vod_languages::shows(&cat_name, &allowed_langs) {
-                        return;
-                    }
-                    if !seen_keys.insert((source_id.clone(), item_id.clone())) {
-                        return;
-                    }
-                    let Some((rank, norm)) =
-                        search::best_rank_for_names(&[title.as_str()], &q_norm)
-                    else {
-                        return;
-                    };
-
-                    // Hydrate VodTitle metadata from xtream_vod_titles or vod_items
-                    let item = if origin == "xtream" {
-                        conn.query_row(
-                            "SELECT poster, rating, year, ext, plot, added
-                             FROM xtream_vod_titles
-                             WHERE source_id = ?1 AND is_series = ?2 AND id = ?3
-                               AND gen = (SELECT CASE ?2 WHEN 0 THEN active_movie_gen ELSE active_series_gen END
-                                          FROM sources WHERE id = ?1)
-                             LIMIT 1",
-                            params![source_id, is_series as i32, item_id],
-                            |r| {
-                                Ok(VodTitle {
-                                    id: item_id.clone(),
-                                    name: title.clone(),
-                                    poster: r.get(0)?,
-                                    rating: r.get(1)?,
-                                    year: r.get(2)?,
-                                    ext: r.get(3)?,
-                                    plot: r.get(4)?,
-                                    is_series,
-                                    category_id: cat_id.clone(),
-                                    added: r.get(5)?,
-                                })
-                            },
-                        )
-                        .ok()
-                    } else if is_series {
-                        conn.query_row(
-                            "SELECT MAX(poster_url), MAX(year), MIN(ext)
-                             FROM vod_items
-                             WHERE source_id = ?1 AND kind = 'series' AND series_name = ?2",
-                            params![source_id, item_id],
-                            |r| {
-                                Ok(VodTitle {
-                                    id: item_id.clone(),
-                                    name: title.clone(),
-                                    poster: r.get::<_, Option<String>>(0)?.unwrap_or_default(),
-                                    rating: String::new(),
-                                    year: r.get::<_, Option<String>>(1)?.unwrap_or_default(),
-                                    ext: r.get::<_, Option<String>>(2)?.unwrap_or_default(),
-                                    plot: String::new(),
-                                    is_series: true,
-                                    category_id: cat_id.clone(),
-                                    added: String::new(),
-                                })
-                            },
-                        )
-                        .ok()
-                    } else {
-                        conn.query_row(
-                            "SELECT poster_url, year, ext
-                             FROM vod_items
-                             WHERE source_id = ?1 AND id = ?2",
-                            params![source_id, item_id],
-                            |r| {
-                                Ok(VodTitle {
-                                    id: item_id.clone(),
-                                    name: title.clone(),
-                                    poster: r.get(0)?,
-                                    rating: String::new(),
-                                    year: r.get(1)?,
-                                    ext: r.get(2)?,
-                                    plot: String::new(),
-                                    is_series: false,
-                                    category_id: cat_id.clone(),
-                                    added: String::new(),
-                                })
-                            },
-                        )
-                        .ok()
-                    }
-                    .unwrap_or_else(|| VodTitle {
-                        id: item_id.clone(),
-                        name: title.clone(),
-                        is_series,
-                        category_id: cat_id.clone(),
-                        ..Default::default()
-                    });
-
-                    hits.push((
-                        rank,
-                        norm,
-                        VodSearchHit {
-                            source_id,
-                            item,
-                            category_name: cat_name,
-                            rank,
-                        },
-                    ));
+            let mut collect = |source_id: String,
+                               item_id: String,
+                               cat_id: String,
+                               origin: &'static str,
+                               title: String,
+                               cat_name: String| {
+                if !vod_languages::shows(&cat_name, &allowed_langs) {
+                    return;
+                }
+                if !seen_keys.insert((source_id.clone(), item_id.clone())) {
+                    return;
+                }
+                let Some((rank, norm)) = search::best_rank_for_names(&[title.as_str()], &q_norm) else {
+                    return;
                 };
-
-            if let Some(ref fq) = title_query {
-                // Xtream titles: search rows keyed by the title's rowid, active generation only (P2-09).
-                let mut xstmt = conn.prepare_cached(
+                cands.push(VodCand { rank, norm, source_id, item_id, cat_id, origin, title, cat_name });
+            };
+            type Row5 = (String, String, String, String, String);
+            let row5 = |r: &rusqlite::Row| -> rusqlite::Result<Row5> {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            };
+            // Each source: (Xtream statement, its parameters), (M3U statement, its parameters).
+            let (xsql, msql, short) = if title_query.is_some() {
+                (
+                    // Xtream titles: search rows keyed by the title's rowid, active generation only (P2-09).
                     "SELECT t.source_id, t.id, t.category_id, t.name, f.category_name
                      FROM xtream_vod_fts f
                      JOIN xtream_vod_titles t ON t.rowid = f.rowid
                      JOIN sources s ON s.id = t.source_id
-                     WHERE xtream_vod_fts MATCH ?1 AND t.is_series = ?2 AND s.is_active = 1
+                     WHERE xtream_vod_fts MATCH ?2 AND t.is_series = ?1 AND s.is_active = 1
                        AND t.gen = CASE t.is_series WHEN 0 THEN s.active_movie_gen ELSE s.active_series_gen END
                      LIMIT 1000",
-                )?;
-                let xrows = xstmt.query_map(params![fq, is_series as i32], |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, String>(3)?,
-                        r.get::<_, String>(4)?,
-                    ))
-                })?;
-                for r in xrows {
-                    let (sid, iid, cid, title, cname) = r?;
-                    collect_candidate(sid, iid, cid, "xtream".to_string(), title, cname, &mut hits, &mut seen_keys);
-                }
-
-                let mut stmt = conn.prepare_cached(
-                    "SELECT f.source_id, f.item_id, f.category_id, f.origin, f.title, f.category_name
+                    "SELECT f.source_id, f.item_id, f.category_id, f.title, f.category_name
                      FROM vod_fts f
                      JOIN vod_items v ON v.rowid = f.rowid
                      JOIN sources s ON s.id = f.source_id
-                     WHERE vod_fts MATCH ?1 AND f.kind = ?2 AND f.origin = 'm3u' AND s.is_active = 1
+                     WHERE vod_fts MATCH ?2 AND f.kind = ?1 AND f.origin = 'm3u' AND s.is_active = 1
                      LIMIT 1000",
-                )?;
-                let rows = stmt.query_map(params![fq, kind], |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, String>(3)?,
-                        r.get::<_, String>(4)?,
-                        r.get::<_, String>(5)?,
-                    ))
-                })?;
-                for r in rows {
-                    let (sid, iid, cid, orig, title, cname) = r?;
-                    collect_candidate(sid, iid, cid, orig, title, cname, &mut hits, &mut seen_keys);
-                }
-            }
-
-            if hits.len() < limit_per_kind {
-                // LIKE fallback for mid-word matches
-                let mut xstmt = conn.prepare_cached(
+                    false,
+                )
+            } else if use_index {
+                // Words under three characters: titles that start with the query (P3-01). Xtream
+                // titles from their sort-name index, a title listed in several categories once.
+                // M3U rows have no sort-name index (a full one cost a 100,000-item refresh ~1.6 s,
+                // P2-14 and Sprint 8), so each source's movies or episodes are read in list order.
+                // Each source gives at most ?4 candidates: 120 (three times the 40 shown), or 400
+                // with a language filter, which drops candidates after the read. CROSS JOIN and
+                // INDEXED BY keep each plan whatever the table statistics say (P2-18).
+                (
+                    "SELECT t.source_id, t.id, t.category_id, t.name, COALESCE(c.name, '')
+                     FROM sources s
+                     CROSS JOIN xtream_vod_titles t INDEXED BY idx_xtream_vod_all_name
+                         ON t.source_id = s.id AND t.is_series = ?1
+                         AND t.gen = CASE ?1 WHEN 0 THEN s.active_movie_gen ELSE s.active_series_gen END
+                         AND t.dup = 0
+                     LEFT JOIN xtream_vod_categories c
+                         ON c.source_id = t.source_id AND c.is_series = t.is_series AND c.id = t.category_id
+                     WHERE s.is_active = 1 AND t.sort_name >= ?2 AND t.sort_name < ?3
+                     LIMIT ?4",
+                    if is_series {
+                        "SELECT v.source_id, v.series_name, MAX(v.category_id), v.series_name, MAX(v.category_name)
+                         FROM sources s
+                         CROSS JOIN vod_item_rows v INDEXED BY idx_vod_item_rows_series
+                             ON v.source_id = s.id AND v.gen = s.active_m3u_vod_gen AND v.kind = ?1
+                             AND v.series_name >= ?5 AND v.series_name < ?6
+                         WHERE s.is_active = 1 AND v.series_name != '' AND v.sort_name >= ?2 AND v.sort_name < ?3
+                         GROUP BY v.source_id, v.series_name
+                         LIMIT ?4"
+                    } else {
+                        "SELECT v.source_id, v.id, v.category_id, v.title, v.category_name
+                         FROM sources s
+                         CROSS JOIN vod_item_rows v INDEXED BY idx_vod_item_rows_cat
+                             ON v.source_id = s.id AND v.gen = s.active_m3u_vod_gen AND v.kind = ?1
+                         WHERE s.is_active = 1 AND v.sort_name >= ?2 AND v.sort_name < ?3
+                         LIMIT ?4"
+                    },
+                    true,
+                )
+            } else {
+                // The kill switch (P2-13): the LIKE scans the search tables replaced.
+                (
                     "SELECT t.source_id, t.id, t.category_id, t.name, COALESCE(c.name, '')
                      FROM xtream_vod_titles t
                      JOIN sources s ON s.id = t.source_id
@@ -4022,184 +4230,174 @@ impl Database {
                      WHERE s.is_active = 1 AND t.is_series = ?1 AND t.name LIKE ?2
                        AND t.gen = CASE t.is_series WHEN 0 THEN s.active_movie_gen ELSE s.active_series_gen END
                      LIMIT 400",
-                )?;
-                let xrows = xstmt.query_map(params![is_series as i32, like_pat], |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, String>(3)?,
-                        r.get::<_, String>(4)?,
-                    ))
-                })?;
-                for r in xrows {
-                    let (sid, iid, cid, title, cname) = r?;
-                    collect_candidate(sid, iid, cid, "xtream".to_string(), title, cname, &mut hits, &mut seen_keys);
-                }
-
-                let msql = if is_series {
-                    "SELECT v.source_id, v.series_name, MAX(v.category_id), v.series_name, MAX(v.category_name)
-                     FROM sources s
-                     JOIN vod_item_rows v ON v.source_id = s.id AND v.gen = s.active_m3u_vod_gen
-                     WHERE s.is_active = 1 AND v.kind = 'series' AND v.series_name LIKE ?1
-                     GROUP BY v.source_id, v.series_name
-                     LIMIT 400"
+                    if is_series {
+                        "SELECT v.source_id, v.series_name, MAX(v.category_id), v.series_name, MAX(v.category_name)
+                         FROM sources s
+                         JOIN vod_item_rows v ON v.source_id = s.id AND v.gen = s.active_m3u_vod_gen
+                         WHERE s.is_active = 1 AND v.kind = ?1 AND v.series_name LIKE ?2
+                         GROUP BY v.source_id, v.series_name
+                         LIMIT 400"
+                    } else {
+                        "SELECT v.source_id, v.id, v.category_id, v.title, v.category_name
+                         FROM sources s
+                         JOIN vod_item_rows v ON v.source_id = s.id AND v.gen = s.active_m3u_vod_gen
+                         WHERE s.is_active = 1 AND v.kind = ?1 AND v.title LIKE ?2
+                         LIMIT 400"
+                    },
+                    false,
+                )
+            };
+            let arg2: &str = match (&title_query, use_index) {
+                (Some(fq), _) => fq.as_str(),
+                (None, true) => q_norm.as_str(),
+                (None, false) => like_pat.as_str(),
+            };
+            {
+                let mut xstmt = conn.prepare_cached(xsql)?;
+                let xrows: Vec<Row5> = if short {
+                    xstmt.query_map(params![is_series as i32, arg2, q_upper, short_cap], row5)?.collect::<Result<_, _>>()?
                 } else {
-                    "SELECT v.source_id, v.id, v.category_id, v.title, v.category_name
-                     FROM sources s
-                     JOIN vod_item_rows v ON v.source_id = s.id AND v.gen = s.active_m3u_vod_gen
-                     WHERE s.is_active = 1 AND v.kind = 'movie' AND v.title LIKE ?1
-                     LIMIT 400"
+                    xstmt.query_map(params![is_series as i32, arg2], row5)?.collect::<Result<_, _>>()?
                 };
+                for (sid, iid, cid, title, cname) in xrows {
+                    collect(sid, iid, cid, "xtream", title, cname);
+                }
+            }
+            {
                 let mut mstmt = conn.prepare_cached(msql)?;
-                let mrows = mstmt.query_map(params![like_pat], |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, String>(3)?,
-                        r.get::<_, String>(4)?,
-                    ))
-                })?;
-                for r in mrows {
-                    let (sid, iid, cid, title, cname) = r?;
-                    collect_candidate(sid, iid, cid, "m3u".to_string(), title, cname, &mut hits, &mut seen_keys);
+                let mrows: Vec<Row5> = if short && is_series {
+                    // An episode's sort name is its series name lower-cased, and the series index
+                    // holds the name as written: read the range of each way of writing the query's
+                    // letters ("ne", "Ne", "nE", "NE") instead of every episode.
+                    let mut rows = Vec::new();
+                    for v in case_spellings(&q_norm) {
+                        let hi = prefix_upper(&v);
+                        rows.extend(
+                            mstmt
+                                .query_map(params![kind, arg2, q_upper, short_cap, v, hi], row5)?
+                                .collect::<Result<Vec<_>, _>>()?,
+                        );
+                    }
+                    rows
+                } else if short {
+                    mstmt.query_map(params![kind, arg2, q_upper, short_cap], row5)?.collect::<Result<_, _>>()?
+                } else {
+                    mstmt.query_map(params![kind, arg2], row5)?.collect::<Result<_, _>>()?
+                };
+                for (sid, iid, cid, title, cname) in mrows {
+                    collect(sid, iid, cid, "m3u", title, cname);
                 }
             }
 
-            hits.sort_by(|a, b| {
-                a.0.cmp(&b.0)
-                    .then_with(|| a.1.len().cmp(&b.1.len()))
-                    .then_with(|| a.1.cmp(&b.1))
+            cands.sort_by(|a, b| {
+                a.rank
+                    .cmp(&b.rank)
+                    .then_with(|| a.norm.len().cmp(&b.norm.len()))
+                    .then_with(|| a.norm.cmp(&b.norm))
             });
-            Ok(hits
-                .into_iter()
-                .take(limit_per_kind)
-                .map(|(_, _, h)| h)
-                .collect())
+            cands.truncate(limit_per_kind);
+
+            // Hydrate the shown titles: one cached statement each, on the full key.
+            let mut out = Vec::with_capacity(cands.len());
+            for c in cands {
+                let item = if c.origin == "xtream" {
+                    conn.prepare_cached(
+                        "SELECT poster, rating, year, ext, plot, added
+                         FROM xtream_vod_titles
+                         WHERE source_id = ?1 AND is_series = ?2
+                           AND gen = (SELECT CASE ?2 WHEN 0 THEN active_movie_gen ELSE active_series_gen END
+                                      FROM sources WHERE id = ?1)
+                           AND category_id = ?3 AND id = ?4
+                         LIMIT 1",
+                    )?
+                    .query_row(params![c.source_id, is_series as i32, c.cat_id, c.item_id], |r| {
+                        Ok(VodTitle {
+                            id: c.item_id.clone(),
+                            name: c.title.clone(),
+                            poster: r.get(0)?,
+                            rating: r.get(1)?,
+                            year: r.get(2)?,
+                            ext: r.get(3)?,
+                            plot: r.get(4)?,
+                            is_series,
+                            category_id: c.cat_id.clone(),
+                            added: r.get(5)?,
+                        })
+                    })
+                    .ok()
+                } else if is_series {
+                    conn.prepare_cached(
+                        "SELECT MAX(poster_url), MAX(year), MIN(ext)
+                         FROM vod_items
+                         WHERE source_id = ?1 AND kind = 'series' AND series_name = ?2",
+                    )?
+                    .query_row(params![c.source_id, c.item_id], |r| {
+                        Ok(VodTitle {
+                            id: c.item_id.clone(),
+                            name: c.title.clone(),
+                            poster: r.get::<_, Option<String>>(0)?.unwrap_or_default(),
+                            rating: String::new(),
+                            year: r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                            ext: r.get::<_, Option<String>>(2)?.unwrap_or_default(),
+                            plot: String::new(),
+                            is_series: true,
+                            category_id: c.cat_id.clone(),
+                            added: String::new(),
+                        })
+                    })
+                    .ok()
+                } else {
+                    conn.prepare_cached(
+                        "SELECT poster_url, year, ext
+                         FROM vod_items
+                         WHERE source_id = ?1 AND id = ?2",
+                    )?
+                    .query_row(params![c.source_id, c.item_id], |r| {
+                        Ok(VodTitle {
+                            id: c.item_id.clone(),
+                            name: c.title.clone(),
+                            poster: r.get(0)?,
+                            rating: String::new(),
+                            year: r.get(1)?,
+                            ext: r.get(2)?,
+                            plot: String::new(),
+                            is_series: false,
+                            category_id: c.cat_id.clone(),
+                            added: String::new(),
+                        })
+                    })
+                    .ok()
+                }
+                .unwrap_or_else(|| VodTitle {
+                    id: c.item_id.clone(),
+                    name: c.title.clone(),
+                    is_series,
+                    category_id: c.cat_id.clone(),
+                    ..Default::default()
+                });
+                out.push(VodSearchHit { source_id: c.source_id, item, category_name: c.cat_name, rank: c.rank });
+            }
+            Ok(out)
         };
 
+        drop(span);
+        let span = part("movies");
+        superseded()?;
         let movies = search_vod_kind("movie", false)?;
+        drop(span);
+        let span = part("series");
+        superseded()?;
         let series = search_vod_kind("series", true)?;
-
-        // 5. EPG Programmes ([-3d, +1d] with GuideShift margin)
-        // Build lookup from lowercase tvg_id -> list of visible channels with their shift_ms
-        struct EpgChanInfo {
-            channel_id: String,
-            display_name: String,
-            logo_url: String,
-            catchup_days: i32,
-            shift_ms: i64,
-        }
-        let mut tvg_map: HashMap<String, Vec<EpgChanInfo>> = HashMap::new();
-        {
-            let mut cstmt = conn.prepare_cached(
-                "SELECT c.id, c.source_id, c.provider_name, c.stream_id, c.logo_url, c.tvg_id, c.tvg_name,
-                        c.catchup_days, c.tvg_shift_minutes, s.source_type, s.display_host,
-                        s.epg_offset_minutes, COALESCE(g.is_hidden, 0)
-                 FROM sources s
-                 JOIN channel_rows c ON c.source_id = s.id AND c.gen = s.active_catalog_gen
-                 LEFT JOIN group_rows g ON g.id = c.group_id AND g.gen = c.gen
-                 WHERE s.is_active = 1",
-            )?;
-            let crows = cstmt.query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, String>(4)?,
-                    r.get::<_, String>(5)?,
-                    r.get::<_, String>(6)?,
-                    r.get::<_, i32>(7)?,
-                    r.get::<_, i32>(8)?,
-                    r.get::<_, String>(9)?,
-                    r.get::<_, String>(10)?,
-                    r.get::<_, i32>(11)?,
-                    r.get::<_, i32>(12)? != 0,
-                ))
-            })?;
-            for r in crows {
-                let (
-                    ch_id,
-                    _source_id,
-                    provider_name,
-                    stream_id,
-                    logo_url,
-                    tvg_id,
-                    tvg_name,
-                    catchup_days,
-                    tvg_shift_minutes,
-                    st_str,
-                    host,
-                    src_epg_offset_min,
-                    group_hidden,
-                ) = r?;
-                let ch_ref = make_channel_ref(
-                    &SourceType::from_str_lossy(&st_str),
-                    &host,
-                    &stream_id,
-                    &tvg_id,
-                    &provider_name,
-                );
-                let (_is_fav, _, is_hid, custom_name, _, _) = edits_map
-                    .get(&ch_ref)
-                    .cloned()
-                    .unwrap_or((false, None, false, None, None, false));
-                if group_hidden || is_hid {
-                    continue;
-                }
-                let display_name = match &custom_name {
-                    Some(cn) if !cn.trim().is_empty() => cn.trim().to_string(),
-                    _ => cleanup::clean_name(
-                        &provider_name,
-                        name_cleanup.country_prefixes,
-                        &name_cleanup.prefixes,
-                    ),
-                };
-                let shift_ms =
-                    (global_epg_offset_min + src_epg_offset_min + tvg_shift_minutes) as i64 * 60_000;
-                let info = EpgChanInfo {
-                    channel_id: ch_id.clone(),
-                    display_name,
-                    logo_url,
-                    catchup_days,
-                    shift_ms,
-                };
-                let mut keys: Vec<String> = Vec::new();
-                if !tvg_id.trim().is_empty() {
-                    keys.push(tvg_id.trim().to_lowercase());
-                } else {
-                    if !tvg_name.trim().is_empty() {
-                        keys.push(tvg_name.trim().to_lowercase());
-                    }
-                    if !provider_name.trim().is_empty() {
-                        keys.push(provider_name.trim().to_lowercase());
-                    }
-                }
-                for k in keys {
-                    let list = tvg_map.entry(k).or_default();
-                    if !list.iter().any(|x| x.channel_id == ch_id) {
-                        list.push(EpgChanInfo {
-                            channel_id: info.channel_id.clone(),
-                            display_name: info.display_name.clone(),
-                            logo_url: info.logo_url.clone(),
-                            catchup_days: info.catchup_days,
-                            shift_ms: info.shift_ms,
-                        });
-                    }
-                }
-            }
-        }
-
+        drop(span);
+        let span = part("epg");
+        superseded()?;
+        // 5. EPG programmes ([-3d, +1d] with GuideShift margin): the matching programmes first,
+        // then only the channels they air on, by guide key (P3-03).
         let win_min = now_ms - 3 * 86_400_000;
         let win_max = now_ms + 86_400_000;
         let margin_ms = 86_400_000_i64;
         let sql_from = win_min - margin_ms;
         let sql_to = win_max + margin_ms;
-
-        let mut epg_hits: Vec<EpgSearchHit> = Vec::new();
-        let mut seen_epg_keys: HashSet<(String, String)> = HashSet::new();
 
         let map_epg_row = |r: &rusqlite::Row| -> rusqlite::Result<EpgProgram> {
             Ok(EpgProgram {
@@ -4215,85 +4413,188 @@ impl Database {
                 poster_url: r.get(9)?,
             })
         };
+        let progs: Vec<EpgProgram> = match (&fts_query, use_index) {
+            (Some(fq), true) => conn
+                .prepare_cached(
+                    "SELECT p.id, p.source_id, p.channel_tvg_id, p.title, p.description,
+                            p.start_utc_ms, p.stop_utc_ms, p.category, p.episode, p.poster_url
+                     FROM epg_fts f
+                     JOIN epg_programs p ON p.rowid = f.rowid
+                     JOIN sources s ON s.id = p.source_id
+                     WHERE epg_fts MATCH ?1 AND s.is_active = 1 AND p.gen = s.active_epg_gen
+                       AND p.stop_utc_ms >= ?2 AND p.start_utc_ms <= ?3
+                     LIMIT 500",
+                )?
+                .query_map(params![fq, sql_from, sql_to], map_epg_row)?
+                .collect::<Result<Vec<_>, _>>()?,
+            (None, true) => Vec::new(),
+            // The kill switch (P2-13): titles only, never descriptions (P3-01).
+            (_, false) => conn
+                .prepare_cached(
+                    "SELECT p.id, p.source_id, p.channel_tvg_id, p.title, p.description,
+                            p.start_utc_ms, p.stop_utc_ms, p.category, p.episode, p.poster_url
+                     FROM epg_programs p
+                     JOIN sources s ON s.id = p.source_id
+                     WHERE s.is_active = 1 AND p.gen = s.active_epg_gen AND p.title LIKE ?1
+                       AND p.stop_utc_ms >= ?2 AND p.start_utc_ms <= ?3
+                     LIMIT 500",
+                )?
+                .query_map(params![like_pat, sql_from, sql_to], map_epg_row)?
+                .collect::<Result<Vec<_>, _>>()?,
+        };
+        drop(span);
+        superseded()?;
 
-        let process_epg = |progs: Vec<EpgProgram>,
-                           epg_hits: &mut Vec<EpgSearchHit>,
-                           seen_epg_keys: &mut HashSet<(String, String)>| {
-            for prog in progs {
-                let Some(ch_list) = tvg_map.get(&prog.channel_tvg_id.trim().to_lowercase()) else {
+        // The visible channels those programmes air on, by lower-case guide key, each with its
+        // shift.
+        struct EpgChanInfo {
+            channel_id: String,
+            display_name: String,
+            logo_url: String,
+            catchup_days: i32,
+            shift_ms: i64,
+        }
+        let mut tvg_map: HashMap<String, Vec<EpgChanInfo>> = HashMap::new();
+        let mut keys: Vec<String> =
+            progs.iter().map(|p| guide_key(&p.channel_tvg_id)).filter(|k| !k.is_empty()).collect();
+        keys.sort_unstable();
+        keys.dedup();
+        let span = tracing::info_span!(
+            "perf.search_part",
+            part = "epg_channels",
+            q_chars,
+            ascii,
+            progs = progs.len() as u64,
+            keys = keys.len() as u64
+        )
+        .entered();
+        if !keys.is_empty() {
+            let keys_json = serde_json::to_string(&keys)?;
+            // Each key looks up its channels through its index (the key list is the outer loop),
+            // whatever the table statistics say (P2-18).
+            let mut cstmt = conn.prepare_cached(
+                "SELECT c.id, c.provider_name, c.stream_id, c.logo_url, c.tvg_id, c.catchup_days,
+                        c.tvg_shift_minutes, s.source_type, s.display_host, s.epg_offset_minutes,
+                        COALESCE(g.is_hidden, 0), c.guide_key, c.guide_key2
+                 FROM json_each(?1) k
+                 CROSS JOIN channel_rows c INDEXED BY idx_channel_rows_guide ON c.guide_key = k.value
+                 JOIN sources s ON s.id = c.source_id AND s.active_catalog_gen = c.gen
+                 LEFT JOIN group_rows g ON g.id = c.group_id AND g.gen = c.gen
+                 WHERE s.is_active = 1
+                 UNION ALL
+                 SELECT c.id, c.provider_name, c.stream_id, c.logo_url, c.tvg_id, c.catchup_days,
+                        c.tvg_shift_minutes, s.source_type, s.display_host, s.epg_offset_minutes,
+                        COALESCE(g.is_hidden, 0), c.guide_key, c.guide_key2
+                 FROM json_each(?1) k
+                 CROSS JOIN channel_rows c INDEXED BY idx_channel_rows_guide2 ON c.guide_key2 = k.value
+                 JOIN sources s ON s.id = c.source_id AND s.active_catalog_gen = c.gen
+                 LEFT JOIN group_rows g ON g.id = c.group_id AND g.gen = c.gen
+                 WHERE s.is_active = 1 AND c.guide_key2 != ''",
+            )?;
+            let crows = cstmt.query_map(params![keys_json], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, i32>(5)?,
+                    r.get::<_, i32>(6)?,
+                    r.get::<_, String>(7)?,
+                    r.get::<_, String>(8)?,
+                    r.get::<_, i32>(9)?,
+                    r.get::<_, i32>(10)? != 0,
+                    r.get::<_, String>(11)?,
+                    r.get::<_, String>(12)?,
+                ))
+            })?;
+            for r in crows {
+                let (
+                    ch_id,
+                    provider_name,
+                    stream_id,
+                    logo_url,
+                    tvg_id,
+                    catchup_days,
+                    tvg_shift_minutes,
+                    st_str,
+                    host,
+                    src_epg_offset_min,
+                    group_hidden,
+                    key1,
+                    key2,
+                ) = r?;
+                let ch_ref = make_channel_ref(&SourceType::from_str_lossy(&st_str), &host, &stream_id, &tvg_id, &provider_name);
+                let (_is_fav, _, is_hid, custom_name, _, _) =
+                    edits_map.get(&ch_ref).cloned().unwrap_or((false, None, false, None, None, false));
+                if group_hidden || is_hid {
                     continue;
+                }
+                let display_name = match &custom_name {
+                    Some(cn) if !cn.trim().is_empty() => cn.trim().to_string(),
+                    _ => cleanup::clean_name(&provider_name, name_cleanup.country_prefixes, &name_cleanup.prefixes),
                 };
-                for ch in ch_list {
-                    if !seen_epg_keys.insert((prog.id.clone(), ch.channel_id.clone())) {
+                let shift_ms = (global_epg_offset_min + src_epg_offset_min + tvg_shift_minutes) as i64 * 60_000;
+                for k in [key1, key2] {
+                    if k.is_empty() {
                         continue;
                     }
-                    let shifted_start = prog.start_utc_ms + ch.shift_ms;
-                    let shifted_stop = prog.stop_utc_ms + ch.shift_ms;
-                    if shifted_stop < win_min || shifted_start > win_max {
-                        continue;
+                    let list = tvg_map.entry(k).or_default();
+                    if !list.iter().any(|x| x.channel_id == ch_id) {
+                        list.push(EpgChanInfo {
+                            channel_id: ch_id.clone(),
+                            display_name: display_name.clone(),
+                            logo_url: logo_url.clone(),
+                            catchup_days,
+                            shift_ms,
+                        });
                     }
-                    let when_kind = match search::programme_when(shifted_start, shifted_stop, now_ms) {
-                        search::ProgrammeWhen::Now => "now",
-                        search::ProgrammeWhen::Later => "later",
-                        search::ProgrammeWhen::Past => "past",
-                    }
-                    .to_string();
-                    let time_label =
-                        search::format_programme_time_label(shifted_start, shifted_stop, now_ms);
-                    let mut shifted_prog = prog.clone();
-                    shifted_prog.start_utc_ms = shifted_start;
-                    shifted_prog.stop_utc_ms = shifted_stop;
-                    epg_hits.push(EpgSearchHit {
-                        program: shifted_prog,
-                        channel_id: ch.channel_id.clone(),
-                        channel_name: ch.display_name.clone(),
-                        channel_logo: ch.logo_url.clone(),
-                        catchup_days: ch.catchup_days,
-                        when_kind,
-                        time_label,
-                    });
                 }
             }
-        };
-
-        if let Some(ref fq) = fts_query {
-            let mut stmt = conn.prepare_cached(
-                "SELECT p.id, p.source_id, p.channel_tvg_id, p.title, p.description,
-                        p.start_utc_ms, p.stop_utc_ms, p.category, p.episode, p.poster_url
-                 FROM epg_fts f
-                 JOIN epg_programs p ON p.rowid = f.rowid
-                 JOIN sources s ON s.id = p.source_id
-                 WHERE epg_fts MATCH ?1 AND s.is_active = 1 AND p.gen = s.active_epg_gen
-                   AND p.stop_utc_ms >= ?2 AND p.start_utc_ms <= ?3
-                 LIMIT 500",
-            )?;
-            let progs: Vec<_> = stmt
-                .query_map(params![fq, sql_from, sql_to], map_epg_row)?
-                .collect::<Result<Vec<_>, _>>()?;
-            process_epg(progs, &mut epg_hits, &mut seen_epg_keys);
         }
 
-        if epg_hits.len() < limit_per_kind {
-            let mut stmt = conn.prepare_cached(
-                "SELECT p.id, p.source_id, p.channel_tvg_id, p.title, p.description,
-                        p.start_utc_ms, p.stop_utc_ms, p.category, p.episode, p.poster_url
-                 FROM epg_programs p
-                 JOIN sources s ON s.id = p.source_id
-                 WHERE s.is_active = 1 AND p.gen = s.active_epg_gen
-                   AND (p.title LIKE ?1 OR p.description LIKE ?1)
-                   AND p.stop_utc_ms >= ?2 AND p.start_utc_ms <= ?3
-                 LIMIT 500",
-            )?;
-            let progs: Vec<_> = stmt
-                .query_map(params![like_pat, sql_from, sql_to], map_epg_row)?
-                .collect::<Result<Vec<_>, _>>()?;
-            process_epg(progs, &mut epg_hits, &mut seen_epg_keys);
+        let mut epg_hits: Vec<EpgSearchHit> = Vec::new();
+        let mut seen_epg_keys: HashSet<(String, String)> = HashSet::new();
+        for prog in progs {
+            let Some(ch_list) = tvg_map.get(&guide_key(&prog.channel_tvg_id)) else {
+                continue;
+            };
+            for ch in ch_list {
+                if !seen_epg_keys.insert((prog.id.clone(), ch.channel_id.clone())) {
+                    continue;
+                }
+                let shifted_start = prog.start_utc_ms + ch.shift_ms;
+                let shifted_stop = prog.stop_utc_ms + ch.shift_ms;
+                if shifted_stop < win_min || shifted_start > win_max {
+                    continue;
+                }
+                let when_kind = match search::programme_when(shifted_start, shifted_stop, now_ms) {
+                    search::ProgrammeWhen::Now => "now",
+                    search::ProgrammeWhen::Later => "later",
+                    search::ProgrammeWhen::Past => "past",
+                }
+                .to_string();
+                let time_label = search::format_programme_time_label(shifted_start, shifted_stop, now_ms);
+                let mut shifted_prog = prog.clone();
+                shifted_prog.start_utc_ms = shifted_start;
+                shifted_prog.stop_utc_ms = shifted_stop;
+                epg_hits.push(EpgSearchHit {
+                    program: shifted_prog,
+                    channel_id: ch.channel_id.clone(),
+                    channel_name: ch.display_name.clone(),
+                    channel_logo: ch.logo_url.clone(),
+                    catchup_days: ch.catchup_days,
+                    when_kind,
+                    time_label,
+                });
+            }
         }
 
         search::sort_epg_hits(&mut epg_hits, now_ms, |h| {
             (h.program.start_utc_ms, h.program.stop_utc_ms)
         });
         epg_hits.truncate(limit_per_kind);
+        drop(span);
 
         Ok(UnifiedSearchResults {
             query: query.to_string(),
@@ -4386,7 +4687,8 @@ impl Database {
     }
 
     pub fn list_reminders(&self) -> AppResult<Vec<ReminderItem>> {
-        let conn = self.read_conn();
+        // Short; at launch it must not wait behind the channel list (P3-05).
+        let conn = self.read_conn_interactive();
         let mut stmt = conn.prepare_cached(
             "SELECT id, channel_id, channel_ref, channel_name, title, start_utc_ms, stop_utc_ms, fired FROM reminders ORDER BY start_utc_ms ASC",
         )?;
@@ -4612,7 +4914,8 @@ impl Database {
     }
 
     pub fn list_recordings(&self) -> AppResult<Vec<crate::recording::RecordingItem>> {
-        let conn = self.read_conn();
+        // Short; at launch it must not wait behind the channel list (P3-05).
+        let conn = self.read_conn_interactive();
         let mut stmt = conn.prepare_cached(
             "SELECT id, channel_id, source_id, channel_name, title, start_utc_ms, stop_utc_ms,
                     status, file_path, bytes_written, note, position_ms, stream_url, user_agent, referrer,
@@ -4782,7 +5085,7 @@ pub fn make_m3u_vod_id(source_id: &str, stream_id: &str, url: &str) -> String {
 }
 
 /// The schema version `migrate_conn` leaves a database at. Raise it with each new migration step.
-pub const SCHEMA_VERSION: i64 = 14;
+pub const SCHEMA_VERSION: i64 = 15;
 
 /// What each migration step updates, for the start-up screen (P2-24).
 pub fn migration_name(version: i64) -> &'static str {
@@ -4801,6 +5104,7 @@ pub fn migration_name(version: i64) -> &'static str {
         12 => "Channel edits",
         13 => "VOD sorting",
         14 => "Search",
+        15 => "Search lookups",
         _ => "Library",
     }
 }
@@ -5524,6 +5828,25 @@ fn migrate_conn_with(conn: &mut Connection, progress: &mut dyn FnMut(i64, &'stat
         tx.execute_batch("PRAGMA user_version = 14;")?;
         tx.commit()?;
     }
+    if user_version < 15 {
+        let _perf = tracing::info_span!("perf.migration", version = 15u64).entered();
+        progress(15, migration_name(15));
+        // P3-01, P3-03: each channel row keeps its guide keys and its search name, indexed
+        // (`SEARCH_LOOKUP_INDEXES_DDL`).
+        let tx = conn.transaction()?;
+        for col in ["guide_key", "guide_key2", "search_name"] {
+            let has = tx
+                .prepare("SELECT 1 FROM pragma_table_info('channel_rows') WHERE name = ?1")?
+                .exists(params![col])?;
+            if !has {
+                tx.execute_batch(&format!("ALTER TABLE channel_rows ADD COLUMN {col} TEXT NOT NULL DEFAULT '';"))?;
+            }
+        }
+        fill_channel_search_cols_tx(&tx)?;
+        tx.execute_batch(SEARCH_LOOKUP_INDEXES_DDL)?;
+        tx.execute_batch("PRAGMA user_version = 15;")?;
+        tx.commit()?;
+    }
     // Needs the vault key, so it is not part of a versioned step: a key that cannot be read
     // leaves the plain text in place until the next start instead of failing the open.
     let _ = encrypt_plaintext_recording_urls(conn);
@@ -6178,6 +6501,12 @@ fn fill_channels_fts_tx(tx: &rusqlite::Transaction<'_>, lo: i64, hi: i64) -> App
         "INSERT INTO channels_fts (rowid, channel_id, source_id, display_name, provider_name, group_title)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
     )?;
+    // Steps 10 and 14 refill the search rows before step 15 adds the search name, which then
+    // fills every row.
+    let has_name = tx
+        .prepare_cached("SELECT 1 FROM pragma_table_info('channel_rows') WHERE name = 'search_name'")?
+        .exists([])?;
+    let mut name_stmt = if has_name { Some(tx.prepare_cached(SET_CHANNEL_SEARCH_NAME_SQL)?) } else { None };
     let mut n = 0;
     for r in crows {
         let (rowid, id, source_id, group_title, provider_name, stream_id, tvg_id, st_str, host) = r?;
@@ -6190,6 +6519,9 @@ fn fill_channels_fts_tx(tx: &rusqlite::Transaction<'_>, lo: i64, hi: i64) -> App
             &name_cleanup,
             &custom_names,
         );
+        if let Some(st) = name_stmt.as_mut() {
+            st.execute(params![rowid, search::normalize(&display_name)])?;
+        }
         let display_name = fts_display_name(display_name, &provider_name);
         n += fts_stmt.execute(params![rowid, id, source_id, display_name, provider_name, group_title])?;
     }
@@ -6199,6 +6531,124 @@ fn fill_channels_fts_tx(tx: &rusqlite::Transaction<'_>, lo: i64, hi: i64) -> App
 /// The shown name a channel's search row stores: empty when the provider's name, which the row
 /// also holds, contains it (cleanup only drops a prefix or a tag), so a match on the shown name
 /// is a match on the provider's; most channels' names are then indexed once (P2-13).
+/// Keeps a channel row's search name (its shown name, normalized) in step with its search row
+/// (P3-01).
+const SET_CHANNEL_SEARCH_NAME_SQL: &str = "UPDATE channel_rows SET search_name = ?2 WHERE rowid = ?1 AND search_name != ?2";
+
+/// A channel's guide keys (P3-03), as the guide matches programmes to channels: its tvg-id's,
+/// or without one its tvg-name's and its provider name's. An empty key matches nothing; the
+/// second is left empty when it repeats the first (the usual case), which keeps its index small.
+fn channel_guide_keys(tvg_id: &str, tvg_name: &str, provider_name: &str) -> (String, String) {
+    if !tvg_id.trim().is_empty() {
+        return (guide_key(tvg_id), String::new());
+    }
+    let (k1, k2) = (guide_key(tvg_name), guide_key(provider_name));
+    if k1 == k2 {
+        (k1, String::new())
+    } else if k1.is_empty() {
+        (k2, String::new())
+    } else {
+        (k1, k2)
+    }
+}
+
+/// The smallest string above every string that starts with `p` (P3-01): `p` with its last
+/// character raised by one. SQLite compares text byte by byte, which for UTF-8 is code-point
+/// order, so `x >= p AND x < prefix_upper(p)` is a prefix match on an index.
+/// Parameter names for a browse search's LIKE words (P3-07); also the most words it uses.
+const BROWSE_LIKE_PARAMS: [&str; 8] = [":lk0", ":lk1", ":lk2", ":lk3", ":lk4", ":lk5", ":lk6", ":lk7"];
+
+/// A browse search's title condition (`Database::browse_title_match`).
+struct BrowseTitleMatch {
+    /// The trigram search expression for the words of three or more characters.
+    fts: Option<String>,
+    /// `%word%` for each other word.
+    likes: Vec<String>,
+}
+
+impl BrowseTitleMatch {
+    fn push_args<'a>(&'a self, args: &mut Vec<(&'a str, &'a dyn rusqlite::ToSql)>) {
+        if let Some(f) = &self.fts {
+            args.push((":fq", f));
+        }
+        for (name, pat) in BROWSE_LIKE_PARAMS.iter().zip(&self.likes) {
+            args.push((name, pat));
+        }
+    }
+}
+
+fn prefix_upper(p: &str) -> String {
+    let mut chars: Vec<char> = p.chars().collect();
+    while let Some(c) = chars.pop() {
+        let next = match c as u32 + 1 {
+            0xD800 => Some('\u{E000}'),
+            n => char::from_u32(n),
+        };
+        if let Some(n) = next {
+            chars.push(n);
+            return chars.into_iter().collect();
+        }
+    }
+    format!("{p}\u{10FFFF}")
+}
+
+/// Fills every channel row's guide keys and search name (migration 15).
+fn fill_channel_search_cols_tx(tx: &rusqlite::Transaction<'_>) -> AppResult<usize> {
+    let (name_cleanup, custom_names) = load_channel_name_rules(tx)?;
+    let rows: Vec<(i64, String, String, String, String, String, String)> = tx
+        .prepare(
+            "SELECT c.rowid, c.stream_id, c.tvg_id, c.tvg_name, c.provider_name, s.source_type, s.display_host
+             FROM channel_rows c JOIN sources s ON s.id = c.source_id",
+        )?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)))?
+        .collect::<Result<_, _>>()?;
+    let mut upd =
+        tx.prepare("UPDATE channel_rows SET guide_key = ?2, guide_key2 = ?3, search_name = ?4 WHERE rowid = ?1")?;
+    for (rowid, stream_id, tvg_id, tvg_name, provider_name, st, host) in &rows {
+        let (k1, k2) = channel_guide_keys(tvg_id, tvg_name, provider_name);
+        let display = channel_display_name(
+            &SourceType::from_str_lossy(st),
+            host,
+            stream_id,
+            tvg_id,
+            provider_name,
+            &name_cleanup,
+            &custom_names,
+        );
+        upd.execute(params![rowid, k1, k2, search::normalize(&display)])?;
+    }
+    Ok(rows.len())
+}
+
+/// The indexes a guide search reads (P3-03): it loads only the channels of the programmes it
+/// found, by guide key (~2 ms more per 5,000 channels refreshed). The second guide key is set only on channels without a tvg-id, so its index
+/// holds those alone.
+const SEARCH_LOOKUP_INDEXES_DDL: &str = "
+    CREATE INDEX IF NOT EXISTS idx_channel_rows_guide ON channel_rows(guide_key);
+    CREATE INDEX IF NOT EXISTS idx_channel_rows_guide2 ON channel_rows(guide_key2) WHERE guide_key2 != '';
+";
+
+/// Every way of writing `q` with each character in lower or upper case, for an index range on a
+/// name stored as written (P3-01). Used for queries of one or two characters: at most four.
+fn case_spellings(q: &str) -> Vec<String> {
+    let mut out = vec![String::new()];
+    for c in q.chars() {
+        let lower: String = c.to_lowercase().collect();
+        let upper: String = c.to_uppercase().collect();
+        let mut next = Vec::with_capacity(out.len() * 2);
+        for p in &out {
+            next.push(format!("{p}{lower}"));
+            if upper != lower {
+                next.push(format!("{p}{upper}"));
+            }
+        }
+        out = next;
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
 fn fts_display_name(display: String, provider: &str) -> String {
     if !display.is_empty() && provider.to_lowercase().contains(&display.to_lowercase()) {
         String::new()
@@ -6904,11 +7354,13 @@ fn upsert_channel_edit_tx(
         "INSERT INTO channels_fts (rowid, channel_id, source_id, display_name, provider_name, group_title)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
     )?;
+    let mut name_stmt = tx.prepare_cached(SET_CHANNEL_SEARCH_NAME_SQL)?;
     for (rowid, id, source_id, provider_name, group_title) in rows {
         let display_name = match &new_cname {
             Some(cn) if !cn.trim().is_empty() => cn.trim().to_string(),
             _ => cleanup::clean_name(&provider_name, name_cleanup.country_prefixes, &name_cleanup.prefixes),
         };
+        name_stmt.execute(params![rowid, search::normalize(&display_name)])?;
         del.execute(params![rowid])?;
         let display_name = fts_display_name(display_name, &provider_name);
         ins.execute(params![rowid, id, source_id, display_name, provider_name, group_title])?;
@@ -7259,7 +7711,7 @@ mod tests {
         assert_eq!(pending_migration(&path).unwrap(), Some(13), "the check does not migrate");
         let mut seen = Vec::new();
         drop(Database::open_with_progress(&path, &mut |v, name| seen.push((v, name))).unwrap());
-        assert_eq!(seen, vec![(14, "Search")]);
+        assert_eq!(seen, vec![(14, "Search"), (15, "Search lookups")]);
         assert_eq!(pending_migration(&path).unwrap(), None);
         let v: i64 = Connection::open(&path).unwrap().query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
         assert_eq!(v, SCHEMA_VERSION);
@@ -7315,7 +7767,7 @@ mod tests {
             .unwrap();
             migrate_conn(&mut w).unwrap();
             let v: i64 = w.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-            assert_eq!(v, 14);
+            assert_eq!(v, SCHEMA_VERSION);
         }
         let titles = |k: &str| db.query_epg_window(&[k.to_string()], 0, 10_000).unwrap().into_iter().map(|p| p.title).collect::<Vec<_>>();
         assert_eq!(titles("ПЕРВЫЙ КАНАЛ"), ["first"]);
@@ -7916,7 +8368,7 @@ mod tests {
         {
             let conn = db.read_conn();
             let uv: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-            assert_eq!(uv, 14);
+            assert_eq!(uv, SCHEMA_VERSION);
             let mut tbl_stmt = conn
                 .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
                 .unwrap();
@@ -8160,7 +8612,9 @@ mod tests {
         assert_eq!(channel_hits(&db, "max"), ["s1:10"]);
         assert_eq!(vod_hits(&db, "max"), ["1"]);
         assert_eq!(channel_hits(&db, "cafe"), ["s1:11"], "the index folds diacritics");
-        assert_eq!(channel_hits(&db, "24"), ["s1:12"], "words under three characters: the LIKE scan");
+        // words under three characters: shown names that start with them, from an index range (P3-01)
+        assert_eq!(channel_hits(&db, "ne"), ["s1:12"]);
+        assert!(channel_hits(&db, "24").is_empty(), "no mid-name match under three characters");
         // the kill switch leaves the LIKE scans, which do not fold é
         db.set_setting("search_fts_enabled", &false).unwrap();
         assert_eq!(channel_hits(&db, "max"), ["s1:10"]);
@@ -8354,6 +8808,160 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_category_list_carries_the_keys_of_the_full_list() {
+        // P3-05: showing a hidden category merges its own list into the full list by list_order.
+        let db = Database::open_in_memory().unwrap();
+        db.upsert_source(&make_test_source("s1")).unwrap();
+        db.upsert_source(&make_test_source("s2")).unwrap();
+        let groups = [cat_group("s1", "a", "A", 0), cat_group("s1", "b", "B", 1)];
+        // the two categories interleave in the playlist
+        let chans: Vec<_> = (1..=8).map(|i| cat_channel("s1", &i.to_string(), if i % 2 == 0 { "a" } else { "b" }, &format!("Ch {i}"))).collect();
+        db.replace_catalog("s1", &groups, &chans, 1).unwrap();
+        db.replace_catalog("s2", &[cat_group("s2", "a", "A", 0)], &[cat_channel("s2", "1", "a", "Other")], 1).unwrap();
+        // a custom order inside category A: channel 6 first, then 2
+        let full = db.list_channels(false).unwrap();
+        let ref_of = |id: &str| full.iter().find(|c| c.id == id).unwrap().channel_ref.clone();
+        for (id, ord) in [("s1:6", 0), ("s1:2", 1)] {
+            db.upsert_channel_edit(&ChannelEditInput {
+                channel_ref: ref_of(id),
+                is_favorite: None,
+                favorite_order: None,
+                is_hidden: None,
+                custom_name: None,
+                group_order: Some(ord),
+                is_locked: None,
+            })
+            .unwrap();
+        }
+        let full = db.list_channels(false).unwrap();
+        let keys: Vec<i64> = full.iter().map(|c| c.list_order).collect();
+        assert!(keys.windows(2).all(|w| w[0] < w[1]), "the full list is in key order: {keys:?}");
+        let a_ids: Vec<&str> = full.iter().filter(|c| c.group_id == "s1|a").map(|c| c.id.as_str()).collect();
+        assert_eq!(a_ids, ["s1:6", "s1:2", "s1:4", "s1:8"], "custom order inside A");
+        let a_list = db.list_group_channels("s1|a").unwrap();
+        assert_eq!(a_list.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), a_ids);
+        for c in &a_list {
+            let in_full = full.iter().find(|f| f.id == c.id).unwrap();
+            assert_eq!(c.list_order, in_full.list_order, "{}", c.id);
+        }
+        // each source has its own rank in the high bits
+        let rank = |id: &str| full.iter().find(|c| c.id == id).unwrap().list_order >> 40;
+        assert_ne!(rank("s2:1"), rank("s1:1"));
+        // a hidden category leaves the list; its own list still answers
+        db.set_group_hidden("s1|b", true).unwrap();
+        assert_eq!(db.list_channels(false).unwrap().len(), 5);
+        assert_eq!(db.list_group_channels("s1|b").unwrap().len(), 4);
+    }
+
+    #[test]
+    fn the_launch_head_is_the_start_of_the_full_list() {
+        // P3-05: the first rows at launch are the first rows of `list_channels(false)`, keys
+        // included, read per source in index order (no sort of the whole list).
+        let db = Database::open_in_memory().unwrap();
+        db.upsert_source(&make_test_source("s1")).unwrap();
+        db.upsert_source(&make_test_source("s2")).unwrap();
+        let groups = [cat_group("s1", "a", "A", 0), cat_group("s1", "b", "B", 1)];
+        let chans: Vec<_> = (1..=6).map(|i| cat_channel("s1", &i.to_string(), if i <= 3 { "a" } else { "b" }, &format!("Ch {i}"))).collect();
+        db.replace_catalog("s1", &groups, &chans, 1).unwrap();
+        db.replace_catalog("s2", &[cat_group("s2", "a", "A", 0)], &[cat_channel("s2", "1", "a", "Other")], 1).unwrap();
+        db.set_group_hidden("s1|a", true).unwrap(); // hidden rows are skipped before the limit
+        let full = db.list_channels(false).unwrap();
+        assert_eq!(full.len(), 4);
+        for n in [1, 3, 4, 10] {
+            let head = db.list_channels_head(n).unwrap();
+            let want: Vec<(String, i64)> = full.iter().take(n).map(|c| (c.id.clone(), c.list_order)).collect();
+            let got: Vec<(String, i64)> = head.iter().map(|c| (c.id.clone(), c.list_order)).collect();
+            assert_eq!(got, want, "head {n}");
+        }
+    }
+
+    /// Counts to 10^8 in SQL: runs for seconds unless interrupted.
+    const SLOW_SQL: &str =
+        "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c LIMIT 100000000) SELECT count(*) FROM c";
+
+    #[test]
+    fn a_newer_search_interrupts_the_running_statement_within_50_ms() {
+        // P3-04: `begin` from another thread stops the statement the older search is running.
+        let db = std::sync::Arc::new(Database::open_in_memory().unwrap());
+        let t1 = db.search_control.begin();
+        let conn = db.read_conn();
+        let reg = db.search_control.register(t1, &conn).unwrap();
+        let other = std::sync::Arc::clone(&db);
+        let newer = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            let at = Instant::now();
+            other.search_control.begin();
+            at
+        });
+        let started = Instant::now();
+        let res: rusqlite::Result<i64> = conn.query_row(SLOW_SQL, [], |r| r.get(0));
+        let returned = Instant::now();
+        let begun = newer.join().unwrap();
+        match res {
+            Err(rusqlite::Error::SqliteFailure(f, _)) => {
+                assert_eq!(f.code, rusqlite::ErrorCode::OperationInterrupted)
+            }
+            other => panic!("expected SQLITE_INTERRUPT, got {other:?}"),
+        }
+        assert!(returned.duration_since(started) >= std::time::Duration::from_millis(90));
+        let after = returned.saturating_duration_since(begun);
+        assert!(after < std::time::Duration::from_millis(50), "returned {after:?} after the newer search began");
+        assert!(!db.search_control.is_current(t1));
+        drop(reg);
+    }
+
+    #[test]
+    fn an_interrupt_never_reaches_the_next_user_of_the_connection() {
+        let db = Database::open_in_memory().unwrap();
+        // the search finished and released the connection: a later begin interrupts nothing
+        let t1 = db.search_control.begin();
+        {
+            let conn = db.read_conn();
+            let _reg = db.search_control.register(t1, &conn).unwrap();
+            let _: i64 = conn.query_row("SELECT 1", [], |r| r.get(0)).unwrap();
+        }
+        db.search_control.begin();
+        let n: i64 = db.read_conn().query_row("SELECT count(*) FROM (SELECT 1 UNION ALL SELECT 2)", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 2);
+        // an interrupt that lands between two statements is dropped by SQLite
+        let t3 = db.search_control.begin();
+        let conn = db.read_conn();
+        let reg = db.search_control.register(t3, &conn).unwrap();
+        db.search_control.begin();
+        drop(reg);
+        let n: i64 = conn
+            .query_row("WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c LIMIT 200000) SELECT count(*) FROM c", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 200_000);
+    }
+
+    #[test]
+    fn a_stale_search_stops_and_the_latest_one_answers() {
+        let db = Database::open_in_memory().unwrap();
+        db.upsert_source(&make_test_source("s1")).unwrap();
+        db.replace_catalog("s1", &[cat_group("s1", "a", "A", 0)], &[cat_channel("s1", "1", "a", "News One")], 1).unwrap();
+        let t1 = db.search_control.begin();
+        let t2 = db.search_control.begin();
+        let stale = db.unified_search_ticketed(t1, "news", &[], 0, 40);
+        assert!(matches!(stale, Err(AppError::Cancelled)), "{stale:?}");
+        let latest = db.unified_search_ticketed(t2, "news", &[], 0, 40).unwrap();
+        assert_eq!(latest.channels.len(), 1);
+        // searches without a ticket are never stopped
+        assert_eq!(db.unified_search("news", &[], 0, 40).unwrap().channels.len(), 1);
+        // and a finished ticketed search left nothing registered
+        assert!(db.search_control.state.lock().running.is_none());
+    }
+
+    #[test]
+    fn case_spellings_cover_each_letter_in_both_cases() {
+        assert_eq!(case_spellings("ne"), ["NE", "Ne", "nE", "ne"]);
+        assert_eq!(case_spellings("n"), ["N", "n"]);
+        assert_eq!(case_spellings("24"), ["24"]);
+        assert_eq!(case_spellings("4k"), ["4K", "4k"]);
+        assert_eq!(case_spellings("ニ"), ["ニ"]);
+    }
+
     fn m3u_item(title: &str, stream: &str, series: &str, episode: i32) -> ParsedM3uVodItem {
         ParsedM3uVodItem {
             title: title.into(),
@@ -8379,6 +8987,203 @@ mod tests {
 
     fn channel_names(db: &Database) -> Vec<String> {
         db.list_channels(true).unwrap().into_iter().map(|c| c.provider_name).collect()
+    }
+
+    static TRACED_SQL: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    fn record_sql(sql: &str) {
+        TRACED_SQL.lock().unwrap().push(sql.to_string());
+    }
+
+    fn guide_prog(id: &str, tvg: &str, title: &str, desc: &str, start: i64) -> EpgProgram {
+        EpgProgram {
+            id: id.into(),
+            source_id: "s1".into(),
+            channel_tvg_id: tvg.into(),
+            title: title.into(),
+            description: desc.into(),
+            start_utc_ms: start,
+            stop_utc_ms: start + 1_800_000,
+            category: String::new(),
+            episode: String::new(),
+            poster_url: String::new(),
+        }
+    }
+
+    /// Every kind of search row (P3-01 to P3-03): channels matched to the guide by tvg-id, by
+    /// tvg-name and by provider name, Xtream and M3U movies and series, and a guide.
+    fn search_fixture(db: &Database, now: i64) {
+        db.upsert_source(&make_test_source("s1")).unwrap();
+        db.upsert_source(&make_test_source("s2")).unwrap();
+        let m = [
+            m3u_item("Nebula", "1", "", 0),
+            m3u_item("Next Show E1", "2", "Next Show", 1),
+            m3u_item("Other", "3", "", 0),
+            m3u_item("NEON Nights E1", "4", "NEON Nights", 1),
+            m3u_item("nebula tales E1", "5", "nebula tales", 1),
+            m3u_item("Old Show E1", "6", "Old Show", 1),
+        ];
+        db.replace_m3u_catalog_and_vod("s2", &[], &[], &m, 1, false).unwrap();
+        let mut a = cat_channel("s1", "1", "1", "News One");
+        a.tvg_id = "News.One".into();
+        let b = cat_channel("s1", "2", "1", "Sport Two");
+        let mut c = cat_channel("s1", "3", "1", "Neo Kids");
+        c.tvg_name = "Kids.TV".into();
+        db.replace_catalog("s1", &[cat_group("s1", "1", "General", 0)], &[a, b, c], 1).unwrap();
+        let title = |id: &str, name: &str, cat: &str| VodTitle {
+            id: id.into(),
+            name: name.into(),
+            category_id: cat.into(),
+            ..Default::default()
+        };
+        db.replace_xtream_vod_for_test(
+            "s1",
+            false,
+            &[VodCategory { id: "c1".into(), name: "Films".into() }],
+            &[title("x1", "Newsroom Movie", "c1"), title("x2", "Ne Zha", "c1")],
+        );
+        db.replace_xtream_vod_for_test(
+            "s1",
+            true,
+            &[VodCategory { id: "c2".into(), name: "Shows".into() }],
+            &[title("x3", "Newsflash", "c2")],
+        );
+        db.replace_epg_for_source(
+            "s1",
+            &[
+                guide_prog("p1", "News.One", "World News", "", now),
+                guide_prog("p2", "Sport Two", "News Extra", "", now),
+                guide_prog("p3", "kids.tv", "Kids News", "", now),
+                guide_prog("p4", "Other.Channel", "Lost News", "", now),
+                guide_prog("p5", "News.One", "Weather", "all the news tonight", now),
+            ],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn the_guide_search_loads_only_the_channels_of_its_programmes() {
+        // P3-03: programmes first, then their channels by guide key: a tvg-id, or without one a
+        // tvg-name or provider name, matched in lower case; descriptions are not searched (P3-01).
+        let db = Database::open_in_memory().unwrap();
+        let now = 1_700_000_000_000_i64;
+        search_fixture(&db, now);
+        let res = db.unified_search("news", &[], now, 20).unwrap();
+        let mut got: Vec<(String, String)> =
+            res.programs.iter().map(|h| (h.program.id.clone(), h.channel_id.clone())).collect();
+        got.sort();
+        let want: Vec<(String, String)> =
+            [("p1", "s1:1"), ("p2", "s1:2"), ("p3", "s1:3")].iter().map(|(a, b)| (a.to_string(), b.to_string())).collect();
+        assert_eq!(got, want, "p4 has no channel; p5 matches only in its description");
+        assert_eq!(res.programs.iter().find(|h| h.program.id == "p1").unwrap().channel_name, "News One");
+        let found: Vec<String> = db.search_epg("news", 10).unwrap().into_iter().map(|p| p.id).collect();
+        assert_eq!(found.len(), 4, "search_epg reads the guide's search table: {found:?}");
+        assert!(!found.contains(&"p5".to_string()));
+    }
+
+    #[test]
+    fn short_queries_read_name_ranges_and_vod_hits_are_hydrated_after_ranking() {
+        // P3-01: one or two characters find names that start with them, from index ranges;
+        // P3-02: VOD hits carry their details.
+        let db = Database::open_in_memory().unwrap();
+        let now = 1_700_000_000_000_i64;
+        search_fixture(&db, now);
+        let res = db.unified_search("ne", &[], now, 20).unwrap();
+        let ids = |v: Vec<String>| {
+            let mut v = v;
+            v.sort();
+            v
+        };
+        assert_eq!(ids(res.channels.iter().map(|h| h.channel.id.clone()).collect()), ["s1:1", "s1:3"]);
+        assert_eq!(ids(res.movies.iter().map(|h| h.item.name.clone()).collect()), ["Ne Zha", "Nebula", "Newsroom Movie"]);
+        // series names as written in any case: the index range of each spelling
+        assert_eq!(
+            ids(res.series.iter().map(|h| h.item.name.clone()).collect()),
+            ["NEON Nights", "Newsflash", "Next Show", "nebula tales"]
+        );
+        assert_eq!(res.movies.iter().find(|h| h.item.id == "x2").unwrap().category_name, "Films");
+        assert_eq!(res.movies.iter().find(|h| h.item.name == "Nebula").unwrap().item.year, "2024", "hydrated");
+        // a rename moves the channel's search name
+        let r = db.get_channel_by_id("s1:1").unwrap().unwrap().channel_ref;
+        db.upsert_channel_edit(&ChannelEditInput {
+            channel_ref: r,
+            is_favorite: None,
+            favorite_order: None,
+            is_hidden: None,
+            custom_name: Some("Zeta".into()),
+            group_order: None,
+            is_locked: None,
+        })
+        .unwrap();
+        assert_eq!(channel_hits(&db, "ze"), ["s1:1"]);
+        assert_eq!(channel_hits(&db, "ne"), ["s1:3"]);
+    }
+
+    #[test]
+    fn every_search_statement_reads_an_index() {
+        // P3-01 acceptance: no statement a search runs scans the channel, guide or VOD rows;
+        // P3-02: VOD details are read for the shown hits only.
+        let db = Database::open_in_memory().unwrap();
+        let now = 1_700_000_000_000_i64;
+        search_fixture(&db, now);
+        db.writer.lock().trace(Some(record_sql));
+        let big = ["channel_rows", "xtream_vod_titles", "epg_programs", "vod_item_rows"];
+        for q in ["news", "ne", "n", "zzqxv", "news one", "ニュース"] {
+            TRACED_SQL.lock().unwrap().clear();
+            let res = db.unified_search(q, &[], now, 20).unwrap();
+            let traced = std::mem::take(&mut *TRACED_SQL.lock().unwrap());
+            let vod = traced.iter().filter(|s| s.contains("xtream_vod_titles") || s.contains("vod_item")).count();
+            // four candidate reads (Xtream and M3U, movies and series), one hydration per hit; a
+            // short query reads the M3U series once per case spelling, at most four (P3-01)
+            let spellings = if q.chars().count() < 3 { case_spellings(q).len() - 1 } else { 0 };
+            assert!(vod <= 4 + spellings + res.movies.len() + res.series.len(), "{q}: {vod} VOD statements");
+            let c = db.writer.lock();
+            for sql in traced.iter().filter(|s| s.trim_start().to_uppercase().starts_with("SELECT")) {
+                let plan: Vec<String> = c
+                    .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                    .unwrap()
+                    .query_map([], |r| r.get::<_, String>(3))
+                    .unwrap()
+                    .map(Result::unwrap)
+                    .collect();
+                for line in &plan {
+                    let mut w = line.split_whitespace();
+                    let scan = w.next() == Some("SCAN") && !line.contains("VIRTUAL TABLE");
+                    let target = w.next().unwrap_or("");
+                    let table = big.contains(&target) || ["c", "t", "p", "v", "r", "w"].contains(&target);
+                    assert!(!(scan && table), "{q}: {line}\n{sql}\n{plan:?}");
+                }
+            }
+        }
+        db.writer.lock().trace(None);
+    }
+
+    #[test]
+    fn migration_15_fills_the_search_lookups_of_existing_rows() {
+        // An existing catalogue gets its guide keys and search names at the upgrade.
+        let dir = std::env::temp_dir().join(format!("echostream-p301-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("db.sqlite");
+        let now = 1_700_000_000_000_i64;
+        {
+            let db = Database::open(&path).unwrap();
+            search_fixture(&db, now);
+            db.writer
+                .lock()
+                .execute_batch(
+                    "DROP INDEX idx_channel_rows_guide; DROP INDEX idx_channel_rows_guide2;
+                     ALTER TABLE channel_rows DROP COLUMN guide_key;
+                     ALTER TABLE channel_rows DROP COLUMN guide_key2;
+                     ALTER TABLE channel_rows DROP COLUMN search_name;
+                     PRAGMA user_version = 14;",
+                )
+                .unwrap();
+        }
+        let db = Database::open(&path).unwrap();
+        let res = db.unified_search("news", &[], now, 20).unwrap();
+        assert_eq!(res.programs.len(), 3);
+        assert_eq!(channel_hits(&db, "ne"), ["s1:1", "s1:3"]);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn channel_hits(db: &Database, q: &str) -> Vec<String> {
@@ -8806,7 +9611,7 @@ mod tests {
                 for cat in ["all", "c1", "c4"] {
                     for langs in [vec![], vec!["DE".to_string()], vec!["EN".to_string()]] {
                         for (lim, off) in [(0, 0), (5, 0), (7, 21), (50, 10), (10, 1000)] {
-                            let got = db.list_xtream_vod_titles_filtered("s1", cat, is_series, &langs, sort, lim, off).unwrap();
+                            let got = db.list_xtream_vod_titles_filtered("s1", cat, is_series, &langs, sort, lim, off, "").unwrap();
                             let want = db.list_xtream_vod_titles_reference("s1", cat, is_series, &langs, sort, lim, off).unwrap();
                             assert_eq!(page_ids(&got), page_ids(&want), "{sort} {cat} {langs:?} {lim}/{off} series={is_series}");
                             checked += 1;
@@ -8868,7 +9673,7 @@ mod tests {
                 for cat in ["all".to_string(), cat_of("Kids"), cat_of("DE | Filme")] {
                     for langs in [vec![], vec!["DE".to_string()], vec!["EN".to_string()]] {
                         for (lim, off) in [(0, 0), (5, 0), (7, 21), (50, 10), (10, 1000)] {
-                            let got = db.list_m3u_vod_titles_filtered("m1", &cat, is_series, &langs, sort, lim, off).unwrap();
+                            let got = db.list_m3u_vod_titles_filtered("m1", &cat, is_series, &langs, sort, lim, off, "").unwrap();
                             let want = db.list_m3u_vod_titles_reference("m1", &cat, is_series, &langs, sort, lim, off).unwrap();
                             assert_eq!(page_ids(&got), page_ids(&want), "{sort} {cat} {langs:?} {lim}/{off} series={is_series}");
                         }
@@ -8876,6 +9681,119 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The reference for a browse search (P3-07): the unsearched list, kept where every word of
+    /// the normalized query is in the normalized title, then cut.
+    fn searched(all: VodTitlePage, q: &str, lim: usize, off: usize) -> (usize, Vec<(String, String, String)>) {
+        let words: Vec<String> = search::normalize(q).split_whitespace().map(str::to_string).collect();
+        let kept: Vec<VodTitle> = all
+            .items
+            .into_iter()
+            .filter(|t| {
+                let n = search::normalize(&t.name);
+                words.iter().all(|w| n.contains(w.as_str()))
+            })
+            .collect();
+        let total = kept.len();
+        let items = kept.into_iter().skip(off).take(if lim == 0 { usize::MAX } else { lim }).collect();
+        page_ids(&VodTitlePage { items, total, stale: false })
+    }
+
+    /// Words that read the same through the trigram table and LIKE (ASCII, nothing to fold).
+    /// "drama" and "movies" are only in category names, which a browse search does not read.
+    const BROWSE_ASCII_QUERIES: [&str; 10] = ["alpha", "ALPHA 2", "zz top", "ii", "beta", "xyzzy", "a", "show 1", "drama", "movies"];
+    /// Words only the trigram table folds: accents, Greek case.
+    const BROWSE_FOLDED_QUERIES: [&str; 4] = ["clair", "été", "Ωmeg", "orf"];
+
+    #[test]
+    fn vod_browse_search_keeps_titles_with_every_word() {
+        let db = Database::open_in_memory().unwrap();
+        db.upsert_source(&make_test_source("s1")).unwrap();
+        let m3u = SourceSummary { source_type: SourceType::M3u, display_host: "list.test".into(), ..make_test_source("m1") };
+        db.upsert_source(&m3u).unwrap();
+        let cats: Vec<VodCategory> = [("c1", "DE | Action"), ("c2", "EN | Drama"), ("c4", "Kids")]
+            .iter()
+            .map(|(id, name)| VodCategory { id: (*id).into(), name: (*name).into() })
+            .collect();
+        let mut rng = Lcg(23);
+        let titles: Vec<VodTitle> = (0..300)
+            .map(|i| VodTitle {
+                id: format!("{}", rng.pick(&(0..200).collect::<Vec<_>>())),
+                name: format!("{} {}", rng.pick(&VOD_NAMES), rng.pick(&["", "2", "II", "Show 1", "top 12"])).trim_end().to_string(),
+                category_id: rng.pick(&["c1", "c2", "c4"]).to_string(),
+                year: rng.pick(&["2019", "", "2001"]).to_string(),
+                plot: format!("p{i}"),
+                ..Default::default()
+            })
+            .collect();
+        db.replace_xtream_vod_for_test("s1", false, &cats, &titles);
+        let mut text = String::from("#EXTM3U\n");
+        for i in 0..200 {
+            let g = rng.pick(&["DE | Filme", "EN | Movies", "Kids"]);
+            text.push_str(&format!(
+                "#EXTINF:-1 group-title=\"{g}\",{} {}\nhttp://list.test/movie/u/p/{i}.mkv\n",
+                rng.pick(&VOD_NAMES),
+                rng.pick(&["", "2", "II", "top 12"]),
+            ));
+        }
+        for show in 0..30 {
+            let name = format!("{} Show {show}", rng.pick(&VOD_NAMES));
+            for e in 1..=2 {
+                text.push_str(&format!("#EXTINF:-1 group-title=\"Kids\",{name} S01E{e:02}\nhttp://list.test/series/u/p/{show}{e}.mkv\n"));
+            }
+        }
+        let parsed = crate::parsers::m3u::parse_m3u(&text);
+        let (g, c) = crate::commands::m3u_catalog_inserts("m1", &parsed.channels, "", "");
+        db.replace_m3u_catalog_and_vod("m1", &g, &c, &parsed.vod_items, 1000, false).unwrap();
+        let kids = crate::parsers::m3u::m3u_group_id("m1", "Kids");
+
+        let check = |queries: &[&str]| -> usize {
+            let mut hits = 0;
+            for q in queries {
+                for sort in ["default", "az", "year_desc"] {
+                    for langs in [vec![], vec!["DE".to_string()]] {
+                        for (lim, off) in [(0, 0), (5, 0), (3, 2)] {
+                            for cat in ["all", "c1", "c4"] {
+                                let got = db.list_xtream_vod_titles_filtered("s1", cat, false, &langs, sort, lim, off, q).unwrap();
+                                let all = db.list_xtream_vod_titles_reference("s1", cat, false, &langs, sort, 0, 0).unwrap();
+                                let want = searched(all, q, lim, off);
+                                hits += want.0;
+                                assert_eq!(page_ids(&got), want, "xtream {q:?} {sort} {cat} {langs:?} {lim}/{off}");
+                            }
+                            for is_series in [false, true] {
+                                for cat in ["all".to_string(), kids.clone()] {
+                                    let got = db.list_m3u_vod_titles_filtered("m1", &cat, is_series, &langs, sort, lim, off, q).unwrap();
+                                    let all = db.list_m3u_vod_titles_reference("m1", &cat, is_series, &langs, sort, 0, 0).unwrap();
+                                    let want = searched(all, q, lim, off);
+                                    hits += want.0;
+                                    assert_eq!(page_ids(&got), want, "m3u {q:?} {sort} {cat} {langs:?} {lim}/{off} series={is_series}");
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            hits
+        };
+        // Words of three or more characters go through the trigram table here.
+        let m = db.browse_title_match("alpha 2").unwrap();
+        assert!(m.fts.is_some() && m.likes == vec!["%2%".to_string()]);
+        assert!(check(&BROWSE_ASCII_QUERIES) > 1000);
+        assert!(check(&BROWSE_FOLDED_QUERIES) > 100);
+        // A series is found by its own name, not by its episodes' titles.
+        let p = db.list_m3u_vod_titles_filtered("m1", "all", true, &[], "default", 0, 0, "s01e01").unwrap();
+        assert_eq!(p.total, 0);
+        // An empty or punctuation-only query is no search.
+        for q in ["", "  ", "--"] {
+            let got = db.list_xtream_vod_titles_filtered("s1", "all", false, &[], "default", 0, 0, q).unwrap();
+            assert_eq!(page_ids(&got), page_ids(&db.list_xtream_vod_titles_reference("s1", "all", false, &[], "default", 0, 0).unwrap()));
+        }
+        // With the search tables off, every word goes through LIKE.
+        db.set_setting("search_fts_enabled", &false).unwrap();
+        let m = db.browse_title_match("alpha 2").unwrap();
+        assert!(m.fts.is_none() && m.likes.len() == 2);
+        assert!(check(&BROWSE_ASCII_QUERIES) > 1000);
     }
 
     /// A source's guide: `channels` channels with 30-minute programmes from `from_ms` to `to_ms`.

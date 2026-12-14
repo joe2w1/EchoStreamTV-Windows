@@ -604,6 +604,14 @@ body.is-fullscreen .app-shell {
   touch-action: pan-y;
 }
 
+/* P3-05: both Quick Guide panes take their size from the grid (fixed column widths, the row
+   stretched to the panel), never from their content; containment stops a change in one pane,
+   or in the channel rows, from laying out the other's thousand category buttons again. */
+.qg-split > .qg-group-list,
+.qg-split > .virtual-scroll {
+  contain: size layout;
+}
+
 .qg-group-btn {
   display: flex;
   justify-content: space-between;
@@ -921,6 +929,26 @@ body.is-fullscreen .app-shell {
   max-width: 100%;
   box-sizing: border-box;
   touch-action: pan-y;
+}
+
+/* P3-07: a new list is loading; the old cards stay, dimmed after a moment, and can't be clicked. */
+.vod-grid.is-loading {
+  pointer-events: none;
+}
+
+.vod-grid.is-loading > .vod-card {
+  opacity: 0.45;
+  transition: opacity 0.12s ease 0.08s;
+}
+
+/* P3-07: past 1,000 cards only the rows around the view are in the page; every card has the
+   row height the window arithmetic uses. */
+.vod-grid.windowed {
+  overflow-anchor: none;
+}
+
+.vod-grid.windowed > .vod-card {
+  height: var(--vod-row-h);
 }
 
 .vod-card {

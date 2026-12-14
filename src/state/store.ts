@@ -25,6 +25,8 @@ export interface AppStoreState {
   sources: SourceSummary[];
   groups: ChannelGroup[];
   channels: ChannelItem[];
+  /** `channels` holds only the first rows while the full list loads at launch (P3-05). */
+  channelsPartial: boolean;
   recentIds: string[];
   reminders: ReminderItem[];
   recordings: RecordingItem[];
@@ -43,7 +45,8 @@ export interface AppStoreState {
   sleepTimerEndMs: number | null;
 }
 
-type Listener = (s: AppStoreState) => void;
+/** `changed`: the keys this update changed, for a subscriber that can skip some updates. */
+type Listener = (s: AppStoreState, changed: ReadonlySet<keyof AppStoreState>) => void;
 
 const initialTelemetry: PlayerTelemetry = {
   state: "idle",
@@ -166,6 +169,7 @@ class Store {
     sources: [],
     groups: [],
     channels: [],
+    channelsPartial: false,
     recentIds: [],
     reminders: [],
     recordings: [],
@@ -217,6 +221,10 @@ class Store {
 
   private listeners = new Set<{ fn: Listener; keys?: Set<keyof AppStoreState> }>();
   private channelById = new Map<string, ChannelItem>();
+  /** Set when `channelById` already matches the next `channels` update (P3-05). */
+  private channelMapPatched = false;
+  /** Category toggles run one at a time, each on the list the previous one left (P3-05). */
+  private groupToggles: Promise<void> = Promise.resolve();
   private modalClosers: { id: string; onClose?: () => void }[] = [];
   /** When the last catalogue reload started (a `catalog-updated` older than this is covered). */
   lastCatalogReloadAt = 0;
@@ -257,7 +265,9 @@ class Store {
       void api.saveUiPrefs(nextUiPrefs).catch(() => {});
     }
 
-    if (changed.has("channels")) {
+    const mapPatched = this.channelMapPatched;
+    this.channelMapPatched = false;
+    if (changed.has("channels") && !mapPatched) {
       this.channelById.clear();
       for (const ch of this.state.channels) {
         this.channelById.set(ch.id, ch);
@@ -277,12 +287,12 @@ class Store {
 
     for (const sub of this.listeners) {
       if (!sub.keys) {
-        sub.fn(this.state);
+        sub.fn(this.state, changed);
         continue;
       }
       for (const k of changed) {
         if (sub.keys.has(k)) {
-          sub.fn(this.state);
+          sub.fn(this.state, changed);
           break;
         }
       }
@@ -337,6 +347,71 @@ class Store {
     if (updated) {
       this.set({ channels: nextChannels });
     }
+  }
+
+  /**
+   * Hides or shows one category without reloading every channel (P3-05). The channel list holds
+   * the channels of shown categories plus the favourites of hidden ones, as `list_channels`
+   * returns it: hiding drops the category's other channels, showing merges in the category's
+   * own list by `listOrder`. Clears the active preset, as the backend does.
+   */
+  setGroupHidden(groupId: string, hidden: boolean): Promise<void> {
+    const run = this.groupToggles.then(() => this.applyGroupHidden(groupId, hidden));
+    this.groupToggles = run.catch(() => {});
+    return run;
+  }
+
+  private async applyGroupHidden(groupId: string, hidden: boolean): Promise<void> {
+    await this.whenChannelsComplete();
+    const write = api.setGroupHidden(groupId, hidden);
+    if (!hidden) {
+      // The category's own list does not depend on the write: both run at once.
+      const [, added] = await Promise.all([write, api.listGroupChannels(groupId)]);
+      this.patchGroupVisibility(groupId, false, added);
+      return;
+    }
+    // Hiding needs nothing from the backend: the list changes now and the write lands after it.
+    // If the write fails, the store is reloaded from the database before the error is passed on.
+    write.catch(() => {});
+    this.patchGroupVisibility(groupId, true, []);
+    try {
+      await write;
+    } catch (err) {
+      await this.reloadCatalogData().catch(() => {});
+      throw err;
+    }
+  }
+
+  private patchGroupVisibility(groupId: string, hidden: boolean, added: ChannelItem[]): void {
+    const s = this.state;
+    const groups = s.groups.map((g) => (g.id === groupId ? { ...g, isHidden: hidden } : g));
+    // The id map changes by this category's channels only; patched here instead of rebuilt.
+    const byId = this.channelById;
+    const channels = hidden
+      ? s.channels.filter((c) => c.groupId !== groupId || c.isFavorite || !byId.delete(c.id))
+      : mergeByListOrder(
+          s.channels.filter((c) => c.groupId !== groupId || !byId.delete(c.id)),
+          added
+        );
+    for (const c of added) byId.set(c.id, c);
+    this.channelMapPatched = true;
+    const selectedGroupId = hidden && s.selectedGroupId === groupId ? "all" : s.selectedGroupId;
+    const uiPrefs: UiPreferences = { ...s.uiPrefs, activeGroupPreset: null, selectedGroupId };
+    saveLocalUiPrefs(uiPrefs);
+    void api.saveUiPrefs(uiPrefs).catch(() => {});
+    this.set({ groups, channels, uiPrefs, selectedGroupId });
+  }
+
+  /** Resolves once `channels` holds the full list (P3-05). */
+  whenChannelsComplete(): Promise<void> {
+    if (!this.state.channelsPartial) return Promise.resolve();
+    return new Promise((resolve) => {
+      const off = this.subscribe((st) => {
+        if (st.channelsPartial) return;
+        off();
+        resolve();
+      }, ["channelsPartial"]);
+    });
   }
 
   upsertReminder(reminder: ReminderItem): void {
@@ -416,18 +491,90 @@ class Store {
     this.applyBodyClasses(true);
   }
 
-  async reloadCatalogData(): Promise<void> {
+  /**
+   * Loads sources, categories, channels and settings. With `firstWindow` (launch), the first rows
+   * are shown before the full channel list arrives (P3-05): the selected category's channels, or
+   * the top of the list in its own order; `channelsPartial` is set until the full list lands.
+   * The promise resolves once the full list is in the store.
+   */
+  async reloadCatalogData(opts: { firstWindow?: boolean } = {}): Promise<void> {
     this.lastCatalogReloadAt = Date.now();
     const activeChannelId = this.state.currentChannelId ?? this.state.telemetry.channelId;
-    const [sources, groups, channels, recentIds, reminders, recordings, bundle] = await Promise.all([
-      api.listSources(),
+    const fullList = api.listChannels(false);
+    fullList.catch(() => {}); // awaited below; not left unhandled if the settings calls fail first
+    const liveSources = api.listSources();
+    liveSources.catch(() => {});
+    const rest = Promise.all([
       api.listGroups(),
-      api.listChannels(false),
       api.listRecentChannelIds(40),
       api.listReminders(),
-      api.listRecordings().catch(() => []),
+      api.listRecordings().catch(() => [] as RecordingItem[]),
       api.getSettingsBundle(),
     ]);
+    rest.catch(() => {});
+    const sel0 = this.state.selectedGroupId;
+    const customOrder = (this.state.uiPrefs.liveSortMode || "custom") === "custom";
+    const firstWindow =
+      !opts.firstWindow || this.state.channels.length > 0 || sel0 === "favorites" || sel0 === "recent"
+        ? null
+        : sel0 === "all"
+          ? customOrder
+            ? api.listChannelsWindow(null, FIRST_WINDOW_ROWS)
+            : null
+          : api.listChannelsWindow(sel0, 0);
+    if (firstWindow) {
+      // The first paint needs only categories, recent channels, settings and the source
+      // counts stored at the last refresh; live counts, reminders and recordings follow.
+      const [storedSources, groups, recentIds, bundle, rows] = await Promise.all([
+        api.listSources(true).catch(() => liveSources),
+        rest.then((r) => r[0]),
+        rest.then((r) => r[1]),
+        rest.then((r) => r[4]),
+        firstWindow.catch(() => null),
+      ]).catch(() => [null, [], [], null, null] as const);
+      const shown =
+        rows !== null && bundle !== null && storedSources !== null && this.selectedGroupAfterReload(groups, bundle) === sel0;
+      if (shown) {
+        const s = this.state;
+        this.applyCatalog([storedSources, groups, recentIds, s.reminders, s.recordings, bundle], rows, true, activeChannelId);
+      }
+      let channels: ChannelItem[];
+      let sources: SourceSummary[];
+      let r: Awaited<typeof rest>;
+      try {
+        [channels, sources, r] = await Promise.all([fullList, liveSources, rest]);
+      } catch (err) {
+        if (this.state.channelsPartial) this.set({ channelsPartial: false });
+        throw err;
+      }
+      if (shown) this.set({ channels, sources, reminders: r[2], recordings: r[3], channelsPartial: false });
+      else this.applyCatalog([sources, ...r], channels, false, activeChannelId);
+      return;
+    }
+    const [sources, r, channels] = await Promise.all([liveSources, rest, fullList]);
+    this.applyCatalog([sources, ...r], channels, false, activeChannelId);
+  }
+
+  /** The selection `applyCatalog` will keep for these categories and settings. */
+  private selectedGroupAfterReload(groups: ChannelGroup[], bundle: SettingsBundle): string {
+    const curSel = mergeUiPrefsFromBundle(bundle).selectedGroupId || this.state.selectedGroupId || "all";
+    const isSpecialGroup = curSel === "all" || curSel === "favorites" || curSel === "recent";
+    return isSpecialGroup || groups.some((g) => g.id === curSel && !g.isHidden) ? curSel : "all";
+  }
+
+  private applyCatalog(
+    [sources, groups, recentIds, reminders, recordings, bundle]: [
+      SourceSummary[],
+      ChannelGroup[],
+      string[],
+      ReminderItem[],
+      RecordingItem[],
+      SettingsBundle,
+    ],
+    channels: ChannelItem[],
+    partial: boolean,
+    activeChannelId: string | null
+  ): void {
 
     const kb = { ...defaultKeybindings(), ...(bundle.keybindings || {}) } as Record<ShortcutAction, string>;
     const uiPrefs = mergeUiPrefsFromBundle(bundle);
@@ -444,6 +591,7 @@ class Store {
       sources,
       groups,
       channels,
+      channelsPartial: partial,
       recentIds,
       reminders,
       recordings,
@@ -484,6 +632,22 @@ class Store {
   hasActiveModal(): boolean {
     return this.state.modalStack.length > 0;
   }
+}
+
+/** Rows shown at launch before the full channel list arrives (P3-05). */
+const FIRST_WINDOW_ROWS = 200;
+
+/** Merges two lists that are each in `listOrder` order into one (P3-05). */
+function mergeByListOrder(a: ChannelItem[], b: ChannelItem[]): ChannelItem[] {
+  if (b.length === 0) return a;
+  const out: ChannelItem[] = new Array(a.length + b.length);
+  let i = 0;
+  let j = 0;
+  let k = 0;
+  while (i < a.length && j < b.length) out[k++] = a[i].listOrder <= b[j].listOrder ? a[i++] : b[j++];
+  while (i < a.length) out[k++] = a[i++];
+  while (j < b.length) out[k++] = b[j++];
+  return out;
 }
 
 export const store = new Store();

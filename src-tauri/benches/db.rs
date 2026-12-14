@@ -53,7 +53,7 @@ fn vod_and_zap(c: &mut Criterion) {
     g.sample_size(30).warm_up_time(Duration::from_secs(1)).measurement_time(Duration::from_secs(3));
     for (name, offset) in [("page1", 0usize), ("page50", 49 * 50)] {
         g.bench_function(name, |bn| {
-            bn.iter(|| b.db.list_m3u_vod_titles_filtered(SID, "all", false, &[], "az", 50, offset).expect("page"))
+            bn.iter(|| b.db.list_m3u_vod_titles_filtered(SID, "all", false, &[], "az", 50, offset, "").expect("page"))
         });
     }
     // The list's own page size (200, VodView PAGE_LIMIT): page 50 of 70,000 movies (P2-14).
@@ -64,11 +64,24 @@ fn vod_and_zap(c: &mut Criterion) {
         ("series_page1_200", "default", true, 0),
     ] {
         g.bench_function(name, |bn| {
-            bn.iter(|| b.db.list_m3u_vod_titles_filtered(SID, "all", is_series, &[], sort, 200, offset).expect("page"))
+            bn.iter(|| b.db.list_m3u_vod_titles_filtered(SID, "all", is_series, &[], sort, 200, offset, "").expect("page"))
         });
     }
     g.finish();
     vod_xtream_100k(c);
+
+    // The channel list the app loads at launch and after a catalogue change (P3-05): the
+    // database part, the same plus the JSON the IPC layer sends, and one category's own list.
+    let mut g = c.benchmark_group("channel_list_M");
+    g.sample_size(10).warm_up_time(Duration::from_secs(1)).measurement_time(Duration::from_secs(5));
+    g.bench_function("list_channels", |bn| bn.iter(|| b.db.list_channels(false).expect("list")));
+    g.bench_function("list_channels_json", |bn| {
+        bn.iter(|| serde_json::to_vec(&b.db.list_channels(false).expect("list")).expect("json").len())
+    });
+    let group = b.db.list_channels(false).expect("list")[777].group_id.clone();
+    g.bench_function("list_group_channels", |bn| bn.iter(|| b.db.list_group_channels(&group).expect("group")));
+    g.bench_function("list_channels_head_200", |bn| bn.iter(|| b.db.list_channels_head(200).expect("head")));
+    g.finish();
 
     // play_channel's database work before the player is called (P2-02/P2-03 target): the
     // channel, its source row, its headers and stream URL, then the in-memory bookkeeping.
@@ -194,7 +207,22 @@ fn vod_xtream_100k(c: &mut Criterion) {
     ] {
         let offset = if name.starts_with("page5_") { 4 * 200 } else { 49 * 200 };
         g.bench_function(name, |bn| {
-            bn.iter(|| b.db.list_xtream_vod_titles_filtered(SID, cat, false, langs, sort, 200, offset).expect("page"))
+            bn.iter(|| b.db.list_xtream_vod_titles_filtered(SID, cat, false, langs, sort, 200, offset, "").expect("page"))
+        });
+    }
+    // Browse search (P3-07), first page of 200: a word in ~19% of the titles, two words
+    // (~2%), a two-character word (LIKE), a non-ASCII word, and no match.
+    for (name, cat, sort, q) in [
+        ("search_riv_c1", "c1", "default", "riv"),
+        ("search_riv_all_az", "all", "az", "riv"),
+        ("search_two_words_all", "all", "default", "night harbor"),
+        ("search_short_c1", "c1", "default", "42"),
+        ("search_word_and_short_all", "all", "az", "atlas 7"),
+        ("search_greek_all", "all", "default", "ωmeg"),
+        ("search_none_all", "all", "default", "zzqx"),
+    ] {
+        g.bench_function(name, |bn| {
+            bn.iter(|| b.db.list_xtream_vod_titles_filtered(SID, cat, false, &[], sort, 200, 0, q).expect("page"))
         });
     }
     g.finish();

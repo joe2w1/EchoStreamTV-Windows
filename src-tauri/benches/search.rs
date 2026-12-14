@@ -9,6 +9,9 @@ use common::gen;
 use criterion::{criterion_group, criterion_main, Criterion};
 
 fn unified_search(c: &mut Criterion) {
+    // With ECHO_PERF=1 the search's `perf.search_part` spans go to %LOCALAPPDATA%\EchoStreamTV\logs
+    // (point LOCALAPPDATA at a scratch folder).
+    echostream_tv_lib::perf::init();
     let b = common::build_db(gen::L, true);
     let now = gen::T0_MS + 3_600_000;
     let mut g = c.benchmark_group("unified_search_L");

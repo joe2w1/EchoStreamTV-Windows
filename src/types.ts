@@ -57,6 +57,8 @@ export interface ChannelItem {
   groupOrder: number | null;
   isLocked: boolean;
   channelRef: string;
+  /** Position key in the full channel list (P3-05): a category's own list merges in by it. */
+  listOrder: number;
 }
 
 export interface EpgProgram {

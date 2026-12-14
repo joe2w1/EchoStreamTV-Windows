@@ -40,6 +40,8 @@ export function createSettingsDrawer(): HTMLElement {
   ];
 
   let groupSearchQuery = "";
+  /** Category toggles from this drawer still in flight (P3-05). */
+  let ownCategoryToggles = 0;
   let hiddenExpanded = false;
   let sleepCountdownTimer: number | null = null;
   let activeRebindCleanup: (() => void) | null = null;
@@ -757,9 +759,10 @@ export function createSettingsDrawer(): HTMLElement {
     const renderGroupList = () => {
       clear(grpScroll);
       const q = groupSearchQuery.trim().toLowerCase();
+      const groups = store.get().groups; // current: a toggle does not re-render the drawer (P3-05)
       const filtered = q
-        ? s.groups.filter((g) => (g.displayName || g.name).toLowerCase().includes(q))
-        : s.groups;
+        ? groups.filter((g) => (g.displayName || g.name).toLowerCase().includes(q))
+        : groups;
       if (!filtered.length) {
         grpScroll.appendChild(el("p", "panel-subtitle", "No categories match your filter."));
         return;
@@ -771,9 +774,18 @@ export function createSettingsDrawer(): HTMLElement {
         chk.type = "checkbox";
         chk.checked = !g.isHidden;
         chk.onchange = async () => {
-          await api.setGroupHidden(g.id, !chk.checked);
-          store.updateUiPrefs({ activeGroupPreset: null });
-          await store.reloadCatalogData();
+          // The store hides or shows the category's channels in place (P3-05); the drawer keeps
+          // its rows and only clears the active preset, as the backend does.
+          ownCategoryToggles++;
+          try {
+            await store.setGroupHidden(g.id, !chk.checked);
+            for (const c of presetRow.querySelectorAll(".chip.active")) c.classList.remove("active");
+          } catch (err) {
+            chk.checked = !chk.checked;
+            showToast(`Could not change category: ${err}`, "error");
+          } finally {
+            ownCategoryToggles--;
+          }
         };
         row.appendChild(chk);
         grpScroll.appendChild(row);
@@ -1385,7 +1397,12 @@ export function createSettingsDrawer(): HTMLElement {
     body.append(brandCard, statsCard, diagActions);
   };
 
-  store.subscribe(render, [
+  // A category toggle from this drawer changes only what its rows already show (P3-05).
+  const TOGGLE_KEYS: ReadonlySet<string> = new Set(["groups", "channels", "channelsPartial", "uiPrefs", "selectedGroupId"]);
+  store.subscribe((_s, changed) => {
+    if (ownCategoryToggles > 0 && [...changed].every((k) => TOGGLE_KEYS.has(k))) return;
+    render();
+  }, [
     "drawerOpen",
     "settingsTab",
     "sources",

@@ -25,9 +25,11 @@ export function appendTrustedSvg(container: HTMLElement, svgString: string): voi
   }
 }
 
+/** One formatter for every time label (P3-06): `toLocaleTimeString` builds one per call. */
+const timeFormat = new Intl.DateTimeFormat([], { hour: "2-digit", minute: "2-digit" });
+
 export function formatTime(ms: number): string {
-  const d = new Date(ms);
-  return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  return timeFormat.format(ms);
 }
 
 export function formatDurationSec(sec: number): string {

@@ -50,6 +50,8 @@ proptest = "1"
 criterion = { version = "0.5", default-features = false, features = ["cargo_bench_support"] }
 rand_chacha = "0.3"
 tempfile = "3"
+# SQL tracing for the search-plan test (P3-01); test builds only.
+rusqlite = { version = "0.32", features = ["bundled", "trace"] }
 
 # Benchmarks (P2-01): run with scripts/bench.ps1. They need the perf-fixtures feature, which
 # swaps the Credential Manager database key for a throwaway one.

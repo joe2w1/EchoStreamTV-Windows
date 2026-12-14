@@ -50,7 +50,9 @@ export const api = {
   perfLaunchReady: () => invoke<void>("perf_launch_ready"),
   finishInstallerSetup: () => invoke<void>("finish_installer_setup"),
 
-  listSources: () => invoke<SourceSummary[]>("list_sources"),
+  /** Live counts, or (`storedCounts`) those stored at the last refresh, for the first paint (P3-05). */
+  listSources: (storedCounts = false) =>
+    invoke<SourceSummary[]>("list_sources", storedCounts ? { storedCounts: true } : {}),
   testXtreamConnection: (server: string, username: string, password: string) =>
     invoke<ConnectionTestResult>("test_xtream_connection_cmd", { server, username, password }),
   addXtreamSource: (name: string, server: string, username: string, password: string, makePrimary: boolean) =>
@@ -79,6 +81,10 @@ export const api = {
 
   listChannels: (includeHiddenGroups = false) =>
     invoke<ChannelItem[]>("list_channels", { includeHiddenGroups }),
+  listGroupChannels: (groupId: string) => invoke<ChannelItem[]>("list_group_channels", { groupId }),
+  /** First rows at launch (P3-05): one category's channels, or the first `limit` of the list. */
+  listChannelsWindow: (groupId: string | null, limit: number) =>
+    invoke<ChannelItem[]>("list_channels_window", { groupId, limit }),
   listHiddenChannels: () => invoke<ChannelItem[]>("list_hidden_channels"),
   unhideAllChannelsAndGroups: () => invoke<number>("unhide_all_channels_and_groups"),
   getCatalogStats: () => invoke<CatalogStats>("get_catalog_stats"),
@@ -96,11 +102,13 @@ export const api = {
   reorderChannels: (scope: "favorite" | "group", orderedRefs: string[]) =>
     invoke<void>("reorder_channels", { scope, orderedRefs }),
 
-  unifiedSearch: (query: string, vodLanguages?: string[], limitPerKind?: number) =>
+  /** With `requestId`, a newer search stops this one in the backend; it then rejects (P3-04). */
+  unifiedSearch: (query: string, vodLanguages?: string[], limitPerKind?: number, requestId?: number) =>
     invoke<UnifiedSearchResults>("unified_search", {
       query,
       vodLanguages: vodLanguages ?? null,
       limitPerKind: limitPerKind ?? null,
+      requestId: requestId ?? null,
     }),
 
   // At most 100 channels' keys (4 each) per call, so one long request does not hold the IPC
@@ -208,6 +216,8 @@ export const api = {
     sortBy: string,
     limit: number,
     offset: number,
+    /** A browse search over the whole list (P3-07); empty for none. */
+    query = "",
   ) =>
     invoke<VodTitlePage>("fetch_vod_titles_filtered_cmd", {
       sourceId,
@@ -217,6 +227,7 @@ export const api = {
       sortBy,
       limit,
       offset,
+      query,
     }),
   fetchMovieDetail: (sourceId: string, vodId: string) =>
     invoke<VodMovieDetail>("fetch_movie_detail_cmd", { sourceId, vodId }),
