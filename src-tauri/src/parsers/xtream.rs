@@ -663,6 +663,9 @@ async fn send_with_headers(
     Ok(resp)
 }
 
+/// Bodies above this are parsed on a blocking thread, not the Tokio worker (P2-19).
+const JSON_OFF_WORKER_BYTES: usize = 256 * 1024;
+
 async fn get_json_with_headers(
     client: &Client,
     url: &str,
@@ -670,7 +673,14 @@ async fn get_json_with_headers(
     referrer: &str,
 ) -> AppResult<Value> {
     let resp = send_with_headers(client, url, user_agent, referrer).await?;
-    Ok(resp.json::<Value>().await?)
+    let body = resp.bytes().await?;
+    if body.len() <= JSON_OFF_WORKER_BYTES {
+        return Ok(serde_json::from_slice::<Value>(&body)?);
+    }
+    tokio::task::spawn_blocking(move || serde_json::from_slice::<Value>(&body))
+        .await
+        .map_err(|e| AppError::Invalid(format!("JSON parse task failed: {e}")))?
+        .map_err(AppError::from)
 }
 
 fn parse_vod_title_from_value(item: &Value, is_series: bool) -> Option<VodTitle> {

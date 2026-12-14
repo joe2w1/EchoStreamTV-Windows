@@ -1,5 +1,3 @@
-use std::fs::OpenOptions;
-use std::io::Write;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -9,6 +7,7 @@ use regex::Regex;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, CONTENT_TYPE, REFERER, USER_AGENT};
 use url::Url;
 
+use crate::recording::disk_writer::RecordingWriter;
 use crate::recording::live_share::LiveShare;
 
 pub const MIN_START_FREE_BYTES: u64 = 400 * 1024 * 1024;
@@ -230,7 +229,7 @@ fn build_headers(
     headers
 }
 
-pub async fn record_stream_to_file<F>(
+pub async fn record_stream_to_file<P>(
     rec_id: String,
     url: String,
     user_agent: String,
@@ -241,16 +240,14 @@ pub async fn record_stream_to_file<F>(
     already_written: u64,
     stop_flag: Arc<AtomicBool>,
     live_share: Arc<LiveShare>,
-    mut on_bytes: F,
+    on_progress: P,
 ) -> RecordResult
 where
-    F: FnMut(u64),
+    P: FnMut(u64) + Send + 'static,
 {
-    if let Some(parent) = file_path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let mut file = match OpenOptions::new().create(true).append(true).open(file_path) {
-        Ok(f) => f,
+    // File, free-space probe and progress writes run on the writer's thread (P2-19).
+    let writer = match RecordingWriter::open(file_path.to_path_buf(), already_written, STOP_FLOOR_BYTES, on_progress).await {
+        Ok(w) => w,
         Err(e) => {
             return RecordResult {
                 bytes: already_written,
@@ -275,9 +272,10 @@ where
     let mut failures = 0usize;
     let mut note = String::new();
     let mut low_space_stop = false;
+    let mut write_failed = false;
 
     while !stop_flag.load(Ordering::Relaxed) && now_ms() < stop_ms {
-        if free_space_bytes(file_path) < STOP_FLOOR_BYTES {
+        if writer.low_space() {
             low_space_stop = true;
             note = "stopped: low disk space".to_string();
             break;
@@ -316,7 +314,7 @@ where
                                     note = err_msg.clone();
                                     break;
                                 }
-                                if free_space_bytes(file_path) < STOP_FLOOR_BYTES {
+                                if writer.low_space() {
                                     low_space_stop = true;
                                     note = "stopped: low disk space".to_string();
                                     break;
@@ -329,6 +327,7 @@ where
                                     let mut cur = seq.max(list.media_sequence);
                                     let last = list.media_sequence + seg_count - 1;
                                     while cur <= last
+                                        && !write_failed
                                         && !stop_flag.load(Ordering::Relaxed)
                                         && now_ms() < stop_ms
                                     {
@@ -347,17 +346,22 @@ where
                                                         if chunk.is_empty() {
                                                             continue;
                                                         }
-                                                        if file.write_all(&chunk).is_err() {
-                                                            break;
-                                                        }
                                                         live_share.publish(&rec_id, &chunk);
+                                                        let len = chunk.len() as u64;
+                                                        match unless_stopped(&stop_flag, writer.write(chunk)).await {
+                                                            Some(true) => {}
+                                                            Some(false) => {
+                                                                write_failed = true;
+                                                                break;
+                                                            }
+                                                            None => break,
+                                                        }
                                                         let t = now_ms();
                                                         if t - last_data_at > GAP_MS {
                                                             gap_ms += t - last_data_at;
                                                         }
                                                         last_data_at = t;
-                                                        bytes += chunk.len() as u64;
-                                                        on_bytes(bytes);
+                                                        bytes += len;
                                                     }
                                                 }
                                             }
@@ -366,7 +370,7 @@ where
                                     }
                                     next_seq = Some(cur);
                                 }
-                                if list.ended || low_space_stop || list.unsupported.is_some() {
+                                if list.ended || low_space_stop || write_failed || list.unsupported.is_some() {
                                     break;
                                 }
                                 let wait_ms = ((list.target_duration_s * 1000) / 2).clamp(1000, 5000);
@@ -382,31 +386,35 @@ where
                                     _ => break,
                                 }
                             }
-                            if list.unsupported.is_some() || low_space_stop {
+                            if list.unsupported.is_some() || low_space_stop || write_failed {
                                 break;
                             }
                         }
                     } else {
                         while !stop_flag.load(Ordering::Relaxed) && now_ms() < stop_ms {
-                            if free_space_bytes(file_path) < STOP_FLOOR_BYTES {
+                            if writer.low_space() {
                                 low_space_stop = true;
                                 note = "stopped: low disk space".to_string();
                                 break;
                             }
                             match unless_stopped(&stop_flag, resp.chunk()).await {
                                 Some(Ok(Some(chunk))) if !chunk.is_empty() => {
-                                    if file.write_all(&chunk).is_err() {
-                                        note = "disk write error".to_string();
-                                        break;
-                                    }
                                     live_share.publish(&rec_id, &chunk);
+                                    let len = chunk.len() as u64;
+                                    match unless_stopped(&stop_flag, writer.write(chunk)).await {
+                                        Some(true) => {}
+                                        Some(false) => {
+                                            write_failed = true;
+                                            break;
+                                        }
+                                        None => break,
+                                    }
                                     let t = now_ms();
                                     if t - last_data_at > GAP_MS {
                                         gap_ms += t - last_data_at;
                                     }
                                     last_data_at = t;
-                                    bytes += chunk.len() as u64;
-                                    on_bytes(bytes);
+                                    bytes += len;
                                 }
                                 Some(Ok(Some(_))) => {}
                                 _ => break,
@@ -426,14 +434,19 @@ where
             failures += 1;
         }
 
-        if stop_flag.load(Ordering::Relaxed) || now_ms() >= stop_ms || low_space_stop {
+        if stop_flag.load(Ordering::Relaxed) || now_ms() >= stop_ms || low_space_stop || write_failed {
             break;
         }
         let delay = RETRY_DELAYS_MS[failures.min(RETRY_DELAYS_MS.len() - 1)];
         unless_stopped(&stop_flag, tokio::time::sleep(Duration::from_millis(delay))).await;
     }
 
-    let _ = file.flush();
+    if writer.failed() {
+        write_failed = true;
+        note = format!("disk write error: {}", writer.error());
+    }
+    // The file's length, not the bytes handed to the writer (P2-19).
+    let bytes = writer.finish().await;
     live_share.close(&rec_id);
 
     let end = now_ms().min(stop_ms);
@@ -441,7 +454,7 @@ where
         gap_ms += end - last_data_at;
     }
 
-    let stopped_early = stop_flag.load(Ordering::Relaxed) || low_space_stop;
+    let stopped_early = stop_flag.load(Ordering::Relaxed) || low_space_stop || write_failed;
     let final_note = if stopped_early && note.is_empty() {
         "stopped before the end".to_string()
     } else if bytes == 0 {
