@@ -701,7 +701,10 @@ export function createEpgGrid(onTuneChannel: (id: string) => void): HTMLElement 
             byTvg.set(key, list);
           }
         }
-        renderVisibleRows();
+        // Programmes arrive while the guide may still be scrolling: redraw in the next frame's
+        // draw, with the scroll, rather than now, so a frame never draws the rows twice (P3-06).
+        rowsStale = true;
+        queueRowsDraw();
       } catch {
         // ignore transient EPG query error
       }
