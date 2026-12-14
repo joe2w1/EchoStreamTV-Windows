@@ -102,11 +102,13 @@ export const api = {
   reorderChannels: (scope: "favorite" | "group", orderedRefs: string[]) =>
     invoke<void>("reorder_channels", { scope, orderedRefs }),
 
-  unifiedSearch: (query: string, vodLanguages?: string[], limitPerKind?: number) =>
+  /** With `requestId`, a newer search stops this one in the backend; it then rejects (P3-04). */
+  unifiedSearch: (query: string, vodLanguages?: string[], limitPerKind?: number, requestId?: number) =>
     invoke<UnifiedSearchResults>("unified_search", {
       query,
       vodLanguages: vodLanguages ?? null,
       limitPerKind: limitPerKind ?? null,
+      requestId: requestId ?? null,
     }),
 
   // At most 100 channels' keys (4 each) per call, so one long request does not hold the IPC

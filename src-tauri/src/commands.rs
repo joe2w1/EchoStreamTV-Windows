@@ -3712,14 +3712,21 @@ pub async fn unified_search(
     query: String,
     vod_languages: Option<Vec<String>>,
     limit_per_kind: Option<usize>,
+    request_id: Option<u64>,
 ) -> AppResult<UnifiedSearchResults> {
     let db = Arc::clone(&state.db);
     let langs = vod_languages.unwrap_or_default();
     let limit = limit_per_kind.unwrap_or(40);
     let now_ms = Utc::now().timestamp_millis();
+    // A search from the search view (it sends `request_id`) stops the one before it as soon as
+    // it arrives (P3-04); the stopped one returns `Cancelled`, which the view drops.
+    let ticket = request_id.map(|_| db.search_control.begin());
     run_blocking(move || {
         let _perf = tracing::info_span!("perf.search", q_chars = query.chars().count() as u64);
-        db.unified_search(&query, &langs, now_ms, limit)
+        match ticket {
+            Some(t) => db.unified_search_ticketed(t, &query, &langs, now_ms, limit),
+            None => db.unified_search(&query, &langs, now_ms, limit),
+        }
     })
     .await
 }
