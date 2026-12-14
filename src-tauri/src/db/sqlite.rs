@@ -3181,6 +3181,31 @@ impl Database {
         Ok(out)
     }
 
+    /// The title condition of a Movies or Series browse search (P3-07), or None for no search.
+    /// Every word of the query must be in the title, in any order. Words of three or more
+    /// characters match through the trigram search table: any three characters, case and
+    /// accents folded (P2-13). Shorter words match with LIKE on the title, which folds ASCII
+    /// case only; so does every word while the search tables are off (`search_fts_enabled`),
+    /// words-only (no trigram) or still being filled.
+    fn browse_title_match(&self, query: &str) -> Option<BrowseTitleMatch> {
+        let norm = search::normalize(query);
+        let words: Vec<&str> = norm.split_whitespace().take(BROWSE_LIKE_PARAMS.len()).collect();
+        if words.is_empty() {
+            return None;
+        }
+        let use_fts = self.get_setting::<bool>("search_fts_enabled").ok().flatten().unwrap_or(true)
+            && !debug_search_without_fts()
+            && self.get_setting::<String>("search_title_tokenizer").ok().flatten().as_deref() == Some("trigram")
+            && !self.index_pending();
+        let (long, short): (Vec<&str>, Vec<&str>) =
+            words.into_iter().partition(|w| use_fts && w.chars().count() >= 3);
+        // The words are letters and digits only (`normalize`), so quoting them is enough.
+        let fts = (!long.is_empty())
+            .then(|| format!("title : ({})", long.iter().map(|w| format!("\"{w}\"")).collect::<Vec<_>>().join(" ")));
+        let likes = short.iter().map(|w| format!("%{w}%")).collect();
+        Some(BrowseTitleMatch { fts, likes })
+    }
+
     /// One page of an Xtream VOD list (P2-14): filtered, sorted and cut in SQL on the stored sort
     /// keys, with the matching count. Across all categories a title listed twice shows once, at
     /// its first copy a language filter keeps.
@@ -3193,7 +3218,10 @@ impl Database {
         sort_by: &str,
         limit: usize,
         offset: usize,
+        title_query: &str,
     ) -> AppResult<VodTitlePage> {
+        // Read the settings before taking a reader: `get_setting` takes one of its own (P1-34).
+        let title_match = self.browse_title_match(title_query);
         let conn = self.read_conn();
         let is_series_i = is_series as i32;
         let all_cats = category_id.is_empty() || category_id == "all";
@@ -3242,6 +3270,14 @@ impl Database {
                 " AND t.dup = 0"
             });
         }
+        if let Some(m) = &title_match {
+            if m.fts.is_some() {
+                filter.push_str(" AND t.rowid IN (SELECT rowid FROM xtream_vod_fts WHERE xtream_vod_fts MATCH :fq)");
+            }
+            for name in &BROWSE_LIKE_PARAMS[..m.likes.len()] {
+                filter.push_str(&format!(" AND t.name LIKE {name}"));
+            }
+        }
         // The same orders `sort_vod_titles` gave: in SQLite NULL sorts first, so a descending
         // key already puts titles without one last.
         let order = match sort_by {
@@ -3259,6 +3295,9 @@ impl Database {
         }
         if let Some(a) = &allowed {
             args.push((":allowed", a));
+        }
+        if let Some(m) = &title_match {
+            m.push_args(&mut args);
         }
         let total: i64 = conn
             .prepare_cached(&format!("SELECT COUNT(*) FROM xtream_vod_titles t WHERE {filter}"))?
@@ -3302,7 +3341,9 @@ impl Database {
         sort_by: &str,
         limit: usize,
         offset: usize,
+        title_query: &str,
     ) -> AppResult<VodTitlePage> {
+        let title_match = self.browse_title_match(title_query);
         let conn = self.read_conn();
         let all_cats = category_id.is_empty() || category_id == "all";
         let allowed_langs = vod_languages::expand_allowed_languages(languages);
@@ -3338,12 +3379,31 @@ impl Database {
         if allowed.is_some() {
             filter.push_str(" AND r.category_id IN (SELECT value FROM json_each(:allowed))");
         }
+        // A browse search (P3-07): movies on their title, series on the series name. A series'
+        // search row is keyed by its first episode and carries the series name as its title.
+        if let Some(m) = &title_match {
+            if m.fts.is_some() {
+                filter.push_str(if is_series {
+                    " AND r.series_name IN (SELECT title FROM vod_fts
+                         WHERE vod_fts MATCH :fq AND source_id = :sid AND kind = 'series')"
+                } else {
+                    " AND r.rowid IN (SELECT rowid FROM vod_fts WHERE vod_fts MATCH :fq)"
+                });
+            }
+            let col = if is_series { "r.series_name" } else { "r.title" };
+            for name in &BROWSE_LIKE_PARAMS[..m.likes.len()] {
+                filter.push_str(&format!(" AND {col} LIKE {name}"));
+            }
+        }
         let mut args: Vec<(&str, &dyn rusqlite::ToSql)> = vec![(":sid", &source_id), (":gen", &gen), (":kind", &kind)];
         if !all_cats {
             args.push((":cat", &category_id));
         }
         if let Some(a) = &allowed {
             args.push((":allowed", a));
+        }
+        if let Some(m) = &title_match {
+            m.push_args(&mut args);
         }
 
         if is_series {
@@ -6495,6 +6555,28 @@ fn channel_guide_keys(tvg_id: &str, tvg_name: &str, provider_name: &str) -> (Str
 /// The smallest string above every string that starts with `p` (P3-01): `p` with its last
 /// character raised by one. SQLite compares text byte by byte, which for UTF-8 is code-point
 /// order, so `x >= p AND x < prefix_upper(p)` is a prefix match on an index.
+/// Parameter names for a browse search's LIKE words (P3-07); also the most words it uses.
+const BROWSE_LIKE_PARAMS: [&str; 8] = [":lk0", ":lk1", ":lk2", ":lk3", ":lk4", ":lk5", ":lk6", ":lk7"];
+
+/// A browse search's title condition (`Database::browse_title_match`).
+struct BrowseTitleMatch {
+    /// The trigram search expression for the words of three or more characters.
+    fts: Option<String>,
+    /// `%word%` for each other word.
+    likes: Vec<String>,
+}
+
+impl BrowseTitleMatch {
+    fn push_args<'a>(&'a self, args: &mut Vec<(&'a str, &'a dyn rusqlite::ToSql)>) {
+        if let Some(f) = &self.fts {
+            args.push((":fq", f));
+        }
+        for (name, pat) in BROWSE_LIKE_PARAMS.iter().zip(&self.likes) {
+            args.push((name, pat));
+        }
+    }
+}
+
 fn prefix_upper(p: &str) -> String {
     let mut chars: Vec<char> = p.chars().collect();
     while let Some(c) = chars.pop() {
@@ -9529,7 +9611,7 @@ mod tests {
                 for cat in ["all", "c1", "c4"] {
                     for langs in [vec![], vec!["DE".to_string()], vec!["EN".to_string()]] {
                         for (lim, off) in [(0, 0), (5, 0), (7, 21), (50, 10), (10, 1000)] {
-                            let got = db.list_xtream_vod_titles_filtered("s1", cat, is_series, &langs, sort, lim, off).unwrap();
+                            let got = db.list_xtream_vod_titles_filtered("s1", cat, is_series, &langs, sort, lim, off, "").unwrap();
                             let want = db.list_xtream_vod_titles_reference("s1", cat, is_series, &langs, sort, lim, off).unwrap();
                             assert_eq!(page_ids(&got), page_ids(&want), "{sort} {cat} {langs:?} {lim}/{off} series={is_series}");
                             checked += 1;
@@ -9591,7 +9673,7 @@ mod tests {
                 for cat in ["all".to_string(), cat_of("Kids"), cat_of("DE | Filme")] {
                     for langs in [vec![], vec!["DE".to_string()], vec!["EN".to_string()]] {
                         for (lim, off) in [(0, 0), (5, 0), (7, 21), (50, 10), (10, 1000)] {
-                            let got = db.list_m3u_vod_titles_filtered("m1", &cat, is_series, &langs, sort, lim, off).unwrap();
+                            let got = db.list_m3u_vod_titles_filtered("m1", &cat, is_series, &langs, sort, lim, off, "").unwrap();
                             let want = db.list_m3u_vod_titles_reference("m1", &cat, is_series, &langs, sort, lim, off).unwrap();
                             assert_eq!(page_ids(&got), page_ids(&want), "{sort} {cat} {langs:?} {lim}/{off} series={is_series}");
                         }
@@ -9599,6 +9681,119 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The reference for a browse search (P3-07): the unsearched list, kept where every word of
+    /// the normalized query is in the normalized title, then cut.
+    fn searched(all: VodTitlePage, q: &str, lim: usize, off: usize) -> (usize, Vec<(String, String, String)>) {
+        let words: Vec<String> = search::normalize(q).split_whitespace().map(str::to_string).collect();
+        let kept: Vec<VodTitle> = all
+            .items
+            .into_iter()
+            .filter(|t| {
+                let n = search::normalize(&t.name);
+                words.iter().all(|w| n.contains(w.as_str()))
+            })
+            .collect();
+        let total = kept.len();
+        let items = kept.into_iter().skip(off).take(if lim == 0 { usize::MAX } else { lim }).collect();
+        page_ids(&VodTitlePage { items, total, stale: false })
+    }
+
+    /// Words that read the same through the trigram table and LIKE (ASCII, nothing to fold).
+    /// "drama" and "movies" are only in category names, which a browse search does not read.
+    const BROWSE_ASCII_QUERIES: [&str; 10] = ["alpha", "ALPHA 2", "zz top", "ii", "beta", "xyzzy", "a", "show 1", "drama", "movies"];
+    /// Words only the trigram table folds: accents, Greek case.
+    const BROWSE_FOLDED_QUERIES: [&str; 4] = ["clair", "été", "Ωmeg", "orf"];
+
+    #[test]
+    fn vod_browse_search_keeps_titles_with_every_word() {
+        let db = Database::open_in_memory().unwrap();
+        db.upsert_source(&make_test_source("s1")).unwrap();
+        let m3u = SourceSummary { source_type: SourceType::M3u, display_host: "list.test".into(), ..make_test_source("m1") };
+        db.upsert_source(&m3u).unwrap();
+        let cats: Vec<VodCategory> = [("c1", "DE | Action"), ("c2", "EN | Drama"), ("c4", "Kids")]
+            .iter()
+            .map(|(id, name)| VodCategory { id: (*id).into(), name: (*name).into() })
+            .collect();
+        let mut rng = Lcg(23);
+        let titles: Vec<VodTitle> = (0..300)
+            .map(|i| VodTitle {
+                id: format!("{}", rng.pick(&(0..200).collect::<Vec<_>>())),
+                name: format!("{} {}", rng.pick(&VOD_NAMES), rng.pick(&["", "2", "II", "Show 1", "top 12"])).trim_end().to_string(),
+                category_id: rng.pick(&["c1", "c2", "c4"]).to_string(),
+                year: rng.pick(&["2019", "", "2001"]).to_string(),
+                plot: format!("p{i}"),
+                ..Default::default()
+            })
+            .collect();
+        db.replace_xtream_vod_for_test("s1", false, &cats, &titles);
+        let mut text = String::from("#EXTM3U\n");
+        for i in 0..200 {
+            let g = rng.pick(&["DE | Filme", "EN | Movies", "Kids"]);
+            text.push_str(&format!(
+                "#EXTINF:-1 group-title=\"{g}\",{} {}\nhttp://list.test/movie/u/p/{i}.mkv\n",
+                rng.pick(&VOD_NAMES),
+                rng.pick(&["", "2", "II", "top 12"]),
+            ));
+        }
+        for show in 0..30 {
+            let name = format!("{} Show {show}", rng.pick(&VOD_NAMES));
+            for e in 1..=2 {
+                text.push_str(&format!("#EXTINF:-1 group-title=\"Kids\",{name} S01E{e:02}\nhttp://list.test/series/u/p/{show}{e}.mkv\n"));
+            }
+        }
+        let parsed = crate::parsers::m3u::parse_m3u(&text);
+        let (g, c) = crate::commands::m3u_catalog_inserts("m1", &parsed.channels, "", "");
+        db.replace_m3u_catalog_and_vod("m1", &g, &c, &parsed.vod_items, 1000, false).unwrap();
+        let kids = crate::parsers::m3u::m3u_group_id("m1", "Kids");
+
+        let check = |queries: &[&str]| -> usize {
+            let mut hits = 0;
+            for q in queries {
+                for sort in ["default", "az", "year_desc"] {
+                    for langs in [vec![], vec!["DE".to_string()]] {
+                        for (lim, off) in [(0, 0), (5, 0), (3, 2)] {
+                            for cat in ["all", "c1", "c4"] {
+                                let got = db.list_xtream_vod_titles_filtered("s1", cat, false, &langs, sort, lim, off, q).unwrap();
+                                let all = db.list_xtream_vod_titles_reference("s1", cat, false, &langs, sort, 0, 0).unwrap();
+                                let want = searched(all, q, lim, off);
+                                hits += want.0;
+                                assert_eq!(page_ids(&got), want, "xtream {q:?} {sort} {cat} {langs:?} {lim}/{off}");
+                            }
+                            for is_series in [false, true] {
+                                for cat in ["all".to_string(), kids.clone()] {
+                                    let got = db.list_m3u_vod_titles_filtered("m1", &cat, is_series, &langs, sort, lim, off, q).unwrap();
+                                    let all = db.list_m3u_vod_titles_reference("m1", &cat, is_series, &langs, sort, 0, 0).unwrap();
+                                    let want = searched(all, q, lim, off);
+                                    hits += want.0;
+                                    assert_eq!(page_ids(&got), want, "m3u {q:?} {sort} {cat} {langs:?} {lim}/{off} series={is_series}");
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            hits
+        };
+        // Words of three or more characters go through the trigram table here.
+        let m = db.browse_title_match("alpha 2").unwrap();
+        assert!(m.fts.is_some() && m.likes == vec!["%2%".to_string()]);
+        assert!(check(&BROWSE_ASCII_QUERIES) > 1000);
+        assert!(check(&BROWSE_FOLDED_QUERIES) > 100);
+        // A series is found by its own name, not by its episodes' titles.
+        let p = db.list_m3u_vod_titles_filtered("m1", "all", true, &[], "default", 0, 0, "s01e01").unwrap();
+        assert_eq!(p.total, 0);
+        // An empty or punctuation-only query is no search.
+        for q in ["", "  ", "--"] {
+            let got = db.list_xtream_vod_titles_filtered("s1", "all", false, &[], "default", 0, 0, q).unwrap();
+            assert_eq!(page_ids(&got), page_ids(&db.list_xtream_vod_titles_reference("s1", "all", false, &[], "default", 0, 0).unwrap()));
+        }
+        // With the search tables off, every word goes through LIKE.
+        db.set_setting("search_fts_enabled", &false).unwrap();
+        let m = db.browse_title_match("alpha 2").unwrap();
+        assert!(m.fts.is_none() && m.likes.len() == 2);
+        assert!(check(&BROWSE_ASCII_QUERIES) > 1000);
     }
 
     /// A source's guide: `channels` channels with 30-minute programmes from `from_ms` to `to_ms`.

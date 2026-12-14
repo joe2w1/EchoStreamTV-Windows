@@ -17,6 +17,16 @@ import { promptParentalPin } from "./PinModal";
 
 const LANG_STORAGE_KEY = "echostream_vod_lang";
 const PAGE_LIMIT = 200;
+/** A search runs this long after the last key (P3-07). */
+const SEARCH_DEBOUNCE_MS = 250;
+/** Past this many cards the grid keeps only the rows around the view in the page (P3-07). */
+const WINDOW_ABOVE = 1000;
+/** Rows kept above and below the view while windowed. */
+const OVERSCAN_ROWS = 3;
+/** The grid's geometry in main.css (`.vod-grid`): padding, gap, a card's narrowest width. */
+const GRID_PAD = 6;
+const GRID_GAP = 16;
+const CARD_MIN_W = 160;
 
 type VodMode = "movies" | "series" | "continue" | "history" | "watchlist";
 
@@ -181,9 +191,17 @@ export function createVodView(): VodViewHandle {
   let selectedSourceId = store.get().uiPrefs.vodSourceId || "";
   let lastPrimarySourceId = "";
   let searchQuery = "";
-  let loadingMore = false;
   /** The shown list is stale and a background sync is refreshing it (P2-07). */
   let titlesStale = false;
+  /** Bumped by every new list: mode, source, category, language, sort or search. A response for
+   *  an older list is dropped (P3-07); Load More keeps the number of the list it extends. */
+  let viewSeq = 0;
+  /** The list a Load More is running for, or -1. */
+  let loadingMoreSeq = -1;
+  let searchTimer = 0;
+  /** The last Continue / History and Watchlist lists, filtered again on a search (P3-07). */
+  let progressEntries: VodResumeEntry[] = [];
+  let watchlistItems: Awaited<ReturnType<typeof api.listWatchlist>> = [];
 
   const header = el("div", "panel-header");
   const left = el("div");
@@ -313,26 +331,51 @@ export function createVodView(): VodViewHandle {
 
   const updateBrowseSubtitle = (src: SourceSummary) => {
     const label = isSeriesMode() ? "Series" : "Movies";
-    subtitle.textContent = `${label} · ${src.name} (${src.sourceType.toUpperCase()}) · Showing ${titles.length} of ${totalTitles}${titlesStale ? " · Updating…" : ""}`;
+    const q = searchQuery.trim();
+    subtitle.textContent = `${label} · ${src.name} (${src.sourceType.toUpperCase()}) · Showing ${titles.length} of ${totalTitles}${q ? ` matching "${q}"` : ""}${titlesStale ? " · Updating…" : ""}`;
   };
 
-  const fetchTitlePage = async (offset: number, limit = PAGE_LIMIT) => {
+  /** Loads a page of the browse list (P3-07). Offset 0 starts a new list: the shown cards are
+   *  dimmed until it arrives, unless `quiet` (a background refresh). A later page (Load More)
+   *  extends the list shown, and is dropped if another list replaced it meanwhile. */
+  const fetchTitlePage = async (offset: number, limit = PAGE_LIMIT, quiet = false) => {
     const src = resolveSelectedSource();
     if (!src) return;
-    const page = await api.fetchVodTitlesFiltered(
-      src.id,
-      selectedCatId,
-      isSeriesMode(),
-      effectiveLangFilter(),
-      sortBy,
-      limit,
-      offset,
-    );
-    titles = offset === 0 ? page.items : [...titles, ...page.items];
+    const seq = offset === 0 ? ++viewSeq : viewSeq;
+    if (offset === 0 && !quiet) grid.classList.add("is-loading");
+    let page;
+    try {
+      page = await api.fetchVodTitlesFiltered(
+        src.id,
+        selectedCatId,
+        isSeriesMode(),
+        effectiveLangFilter(),
+        sortBy,
+        limit,
+        offset,
+        searchQuery.trim(),
+      );
+    } catch (err) {
+      if (offset > 0) throw err;
+      if (seq === viewSeq) {
+        grid.classList.remove("is-loading");
+        showToast(`VOD load error: ${err}`, "warn");
+      }
+      return;
+    }
+    if (seq !== viewSeq) return;
     totalTitles = page.total;
     titlesStale = !!page.stale;
-    updateBrowseSubtitle(src);
-    renderTitles();
+    if (offset === 0) {
+      titles = page.items;
+      updateBrowseSubtitle(src);
+      renderTitles();
+    } else {
+      const from = titles.length;
+      titles = titles.concat(page.items);
+      updateBrowseSubtitle(src);
+      appendTitles(from);
+    }
   };
 
   const renderCategories = () => {
@@ -368,8 +411,9 @@ export function createVodView(): VodViewHandle {
     const src = resolveSelectedSource();
     if (!src) {
       loadedSourceId = "";
+      ++viewSeq;
       clear(catRow);
-      clear(grid);
+      resetGrid();
       subtitle.textContent = "Link and enable an active source to browse On-Demand.";
       grid.appendChild(el("p", "panel-subtitle", "No active streaming sources found."));
       return;
@@ -377,20 +421,24 @@ export function createVodView(): VodViewHandle {
 
     loadedSourceId = src.id;
     selectedSourceId = src.id;
+    const seq = ++viewSeq;
+    grid.classList.add("is-loading");
 
     try {
       const [cats, langs] = await Promise.all([
         api.fetchVodCategories(src.id, isSeriesMode()),
         api.listVodLanguages(src.id, isSeriesMode()),
       ]);
+      if (seq !== viewSeq) return;
       categories = cats;
       languages = langs;
       renderLanguageOptions();
       renderCategories();
       await fetchTitlePage(0);
     } catch (err) {
+      if (seq !== viewSeq) return;
       clear(catRow);
-      clear(grid);
+      resetGrid();
       grid.appendChild(el("p", "panel-subtitle", `Could not load On-Demand titles from ${src.name}.`));
       showToast(`VOD load error: ${err}`, "warn");
     }
@@ -404,17 +452,19 @@ export function createVodView(): VodViewHandle {
     if (!src || src.id !== loadedSourceId || refreshing) return;
     refreshing = true;
     const top = grid.scrollTop;
+    const seq = viewSeq;
     try {
       const [cats, langs] = await Promise.all([
         api.fetchVodCategories(src.id, isSeriesMode()),
         api.listVodLanguages(src.id, isSeriesMode()),
       ]);
+      if (seq !== viewSeq) return;
       categories = cats;
       languages = langs;
       if (selectedCatId !== "all" && !cats.some((c) => c.id === selectedCatId)) selectedCatId = "all";
       renderLanguageOptions();
       renderCategories();
-      await fetchTitlePage(0, Math.max(PAGE_LIMIT, titles.length));
+      await fetchTitlePage(0, Math.max(PAGE_LIMIT, titles.length), true);
       grid.scrollTop = top;
     } catch {
       // keep the list shown
@@ -431,61 +481,248 @@ export function createVodView(): VodViewHandle {
     }
   });
 
-  const renderTitles = () => {
+  // ---- The browse grid (P3-07) ----
+  // A new list is drawn once; Load More appends only its own cards. Past WINDOW_ABOVE cards only
+  // the rows around the view are in the page, as IPTVnator's grid-window.ts: two full-width
+  // spacers stand in for the rows above and below, so the scroll height stays the whole list's,
+  // and every card gets one fixed height for the arithmetic. (Not the grid's padding, as
+  // IPTVnator does: here the grid is the scroll container, and padding would make it taller.)
+  let windowed = false;
+  let cols = 1;
+  let rowH = 0;
+  /** A card's height below its poster, and its poster's height per pixel of card width. */
+  let cardExtraH = 0;
+  let posterRatio = 1.5;
+  /** Windowed: the cards in the page by title index, and that range. */
+  const shownCards = new Map<number, HTMLElement>();
+  let winStart = 0;
+  let winEnd = 0;
+  let windowQueued = false;
+  let moreWrap: HTMLElement | null = null;
+  const makeSpacer = () => {
+    const sp = el("div", "vod-window-spacer");
+    sp.style.gridColumn = "1 / -1";
+    return sp;
+  };
+  const topSpacer = makeSpacer();
+  const bottomSpacer = makeSpacer();
+
+  const buildTitleCard = (t: VodTitle): HTMLElement => {
+    const card = el("div", "vod-card");
+    card.appendChild(buildPosterBox(t.name, t.poster));
+    const info = el("div", "vod-card-info");
+    info.append(
+      el("div", "ch-name", t.name),
+      el("div", "ch-sub", [t.year, t.rating && t.rating !== "0" ? `★ ${t.rating}` : ""].filter(Boolean).join(" · ")),
+    );
+    card.appendChild(info);
+    card.onclick = () => void openDetailModal(t, loadedSourceId);
+    return card;
+  };
+
+  const dropCard = (card: HTMLElement) => {
+    resetImagesIn(card);
+    card.remove();
+  };
+
+  /** Empties the grid and leaves window mode; for a new list or another view. */
+  const resetGrid = () => {
     resetImagesIn(grid);
     clear(grid);
-    const q = searchQuery.trim().toLowerCase();
-    const filtered = q ? titles.filter((t) => t.name.toLowerCase().includes(q)) : titles;
-    if (!filtered.length) {
-      grid.appendChild(
-        el("p", "panel-subtitle", q ? `No titles matching "${searchQuery.trim()}".` : "No titles in this category."),
-      );
+    grid.classList.remove("is-loading", "windowed");
+    grid.style.removeProperty("--vod-row-h");
+    windowed = false;
+    shownCards.clear();
+    winStart = winEnd = 0;
+    moreWrap = null;
+  };
+
+  const loadMore = async () => {
+    if (loadingMoreSeq === viewSeq) return;
+    const seq = (loadingMoreSeq = viewSeq);
+    syncMoreButton();
+    try {
+      await fetchTitlePage(titles.length);
+    } catch (err) {
+      if (seq === viewSeq) showToast(`Failed to load more titles: ${err}`, "warn");
+    } finally {
+      if (loadingMoreSeq === seq) loadingMoreSeq = -1;
+      if (seq === viewSeq) syncMoreButton();
+    }
+  };
+
+  /** Shows the Load More row after the last card while titles remain: while windowed, only
+   *  when the window reaches the end of the list. */
+  const syncMoreButton = () => {
+    if (!isBrowseMode() || titles.length >= totalTitles) {
+      moreWrap?.remove();
+      moreWrap = null;
       return;
     }
-
-    for (const t of filtered) {
-      const card = el("div", "vod-card");
-      card.appendChild(buildPosterBox(t.name, t.poster));
-
-      const info = el("div", "vod-card-info");
-      info.append(
-        el("div", "ch-name", t.name),
-        el("div", "ch-sub", [t.year, t.rating && t.rating !== "0" ? `★ ${t.rating}` : ""].filter(Boolean).join(" · ")),
-      );
-      card.appendChild(info);
-      card.onclick = () => void openDetailModal(t, loadedSourceId);
-      grid.appendChild(card);
-    }
-
-    if (isBrowseMode() && titles.length < totalTitles) {
-      const moreWrap = el("div");
+    if (!moreWrap) {
+      moreWrap = el("div");
       moreWrap.style.gridColumn = "1 / -1";
       moreWrap.style.display = "flex";
       moreWrap.style.justifyContent = "center";
       moreWrap.style.padding = "10px 0 4px";
-
-      const moreBtn = el(
-        "button",
-        "btn-glass",
-        loadingMore ? "Loading..." : `Load More (${titles.length} / ${totalTitles})`,
-      ) as HTMLButtonElement;
-      moreBtn.disabled = loadingMore;
-      moreBtn.onclick = async () => {
-        if (loadingMore) return;
-        loadingMore = true;
-        moreBtn.textContent = "Loading...";
-        moreBtn.disabled = true;
-        try {
-          await fetchTitlePage(titles.length);
-        } catch (err) {
-          showToast(`Failed to load more titles: ${err}`, "warn");
-        } finally {
-          loadingMore = false;
-        }
-      };
-      moreWrap.appendChild(moreBtn);
-      grid.appendChild(moreWrap);
+      const btn = el("button", "btn-glass") as HTMLButtonElement;
+      btn.onclick = () => void loadMore();
+      moreWrap.appendChild(btn);
     }
+    const btn = moreWrap.firstElementChild as HTMLButtonElement;
+    const busy = loadingMoreSeq === viewSeq;
+    btn.disabled = busy;
+    btn.textContent = busy ? "Loading..." : `Load More (${titles.length} / ${totalTitles})`;
+    if (windowed && winEnd < titles.length) moreWrap.remove();
+    else if (grid.lastElementChild !== moreWrap) grid.appendChild(moreWrap);
+  };
+
+  /** Reads the card geometry from the cards in the page and enters window mode. The cards
+   *  stay, as the window's first range (they are titles 0.. in page order); the first draw
+   *  then drops the ones out of view, so the ones in view keep their loaded posters. */
+  const enterWindowed = () => {
+    const cards = [...grid.querySelectorAll<HTMLElement>(":scope > .vod-card")];
+    if (!cards.length || grid.clientWidth === 0) return false;
+    let extra = 0;
+    for (const card of cards.slice(0, 60)) {
+      const poster = card.firstElementChild as HTMLElement;
+      extra = Math.max(extra, card.offsetHeight - poster.offsetHeight);
+      posterRatio = poster.offsetHeight / Math.max(1, card.offsetWidth);
+    }
+    cardExtraH = extra;
+    windowed = true;
+    grid.classList.add("windowed");
+    measureWindow();
+    shownCards.clear();
+    cards.forEach((card, i) => shownCards.set(i, card));
+    winStart = 0;
+    winEnd = cards.length;
+    drawWindow();
+    return true;
+  };
+
+  /** Columns and row height for the grid's current width. */
+  const measureWindow = () => {
+    const inner = grid.clientWidth - 2 * GRID_PAD;
+    cols = Math.max(1, Math.floor((inner + GRID_GAP) / (CARD_MIN_W + GRID_GAP)));
+    const cardW = (inner - (cols - 1) * GRID_GAP) / cols;
+    rowH = Math.ceil(cardW * posterRatio + cardExtraH);
+    grid.style.setProperty("--vod-row-h", `${rowH}px`);
+  };
+
+  /** Puts the rows around the view in the page; cards still in range stay, by title index,
+   *  also across a width change (the grid places them in page order). */
+  const drawWindow = () => {
+    windowQueued = false;
+    if (!windowed) return;
+    const n = titles.length;
+    const pitch = rowH + GRID_GAP;
+    const totalRows = Math.ceil(n / cols);
+    const top = Math.max(0, grid.scrollTop - GRID_PAD);
+    const firstVisible = Math.min(totalRows - 1, Math.floor(top / pitch));
+    const lastVisible = Math.min(totalRows - 1, Math.floor((top + grid.clientHeight) / pitch));
+    const firstRow = Math.max(0, firstVisible - OVERSCAN_ROWS);
+    const endRow = Math.min(totalRows, lastVisible + 1 + OVERSCAN_ROWS);
+    const start = firstRow * cols;
+    const end = Math.min(n, endRow * cols);
+    // A spacer's row plus the gap after it is the height of the rows it stands for.
+    const setSpacer = (sp: HTMLElement, rows: number, atStart: boolean) => {
+      if (rows <= 0) {
+        sp.remove();
+        return;
+      }
+      sp.style.height = `${rows * pitch - GRID_GAP}px`;
+      if (!sp.isConnected) {
+        if (atStart) grid.prepend(sp);
+        else grid.appendChild(sp);
+      }
+    };
+    if (start === winStart && end === winEnd) {
+      setSpacer(topSpacer, firstRow, true);
+      setSpacer(bottomSpacer, totalRows - endRow, false);
+      syncMoreButton();
+      return;
+    }
+    if (end <= winStart || start >= winEnd) {
+      for (const card of shownCards.values()) dropCard(card);
+      shownCards.clear();
+      winStart = winEnd = start;
+    }
+    for (const [i, card] of shownCards) {
+      if (i < start || i >= end) {
+        dropCard(card);
+        shownCards.delete(i);
+      }
+    }
+    setSpacer(topSpacer, firstRow, true);
+    setSpacer(bottomSpacer, totalRows - endRow, false);
+    // The grid places cards in page order: new rows above go before the first card kept, new
+    // rows below after the last.
+    const tail = bottomSpacer.isConnected ? bottomSpacer : moreWrap && moreWrap.parentNode === grid ? moreWrap : null;
+    const firstKept = shownCards.get(Math.max(start, winStart)) ?? tail;
+    const above = document.createDocumentFragment();
+    for (let i = start; i < Math.min(end, Math.max(start, winStart)); i++) {
+      const card = buildTitleCard(titles[i]);
+      shownCards.set(i, card);
+      above.appendChild(card);
+    }
+    grid.insertBefore(above, firstKept);
+    const below = document.createDocumentFragment();
+    for (let i = Math.max(start, winEnd); i < end; i++) {
+      const card = buildTitleCard(titles[i]);
+      shownCards.set(i, card);
+      below.appendChild(card);
+    }
+    grid.insertBefore(below, tail);
+    winStart = start;
+    winEnd = end;
+    syncMoreButton();
+  };
+
+  const queueWindowDraw = () => {
+    if (windowQueued) return;
+    windowQueued = true;
+    requestAnimationFrame(() => drawWindow());
+  };
+  grid.addEventListener("scroll", () => {
+    if (windowed) queueWindowDraw();
+  }, { passive: true });
+  new ResizeObserver(() => {
+    if (!windowed || grid.clientWidth === 0) return;
+    measureWindow();
+    drawWindow();
+  }).observe(grid);
+
+  /** Draws a new browse list from the top. */
+  const renderTitles = () => {
+    resetGrid();
+    grid.scrollTop = 0;
+    const q = searchQuery.trim();
+    if (!titles.length) {
+      grid.appendChild(el("p", "panel-subtitle", q ? `No titles matching "${q}".` : "No titles in this category."));
+      return;
+    }
+    // A long list (a refresh of one already past the limit) draws one screen, measures it and
+    // switches to window mode.
+    const first = titles.length > WINDOW_ABOVE ? Math.min(titles.length, 60) : titles.length;
+    const frag = document.createDocumentFragment();
+    for (let i = 0; i < first; i++) frag.appendChild(buildTitleCard(titles[i]));
+    grid.appendChild(frag);
+    if (titles.length > WINDOW_ABOVE && enterWindowed()) return;
+    syncMoreButton();
+  };
+
+  /** Adds the cards of a page Load More fetched, from title index `from`. */
+  const appendTitles = (from: number) => {
+    if (!windowed) {
+      const frag = document.createDocumentFragment();
+      for (let i = from; i < titles.length; i++) frag.appendChild(buildTitleCard(titles[i]));
+      grid.insertBefore(frag, moreWrap && moreWrap.parentNode === grid ? moreWrap : null);
+      if (titles.length > WINDOW_ABOVE && enterWindowed()) return;
+      syncMoreButton();
+      return;
+    }
+    drawWindow();
   };
 
   const openProgressChooser = (
@@ -636,116 +873,146 @@ export function createVodView(): VodViewHandle {
   };
 
   const loadProgressView = async (unfinishedOnly: boolean) => {
+    const seq = ++viewSeq;
     syncModeButtons();
     clear(catRow);
-    clear(grid);
+    resetGrid();
     subtitle.textContent = unfinishedOnly
       ? "Resume movies and episodes you started"
       : "Recently watched movies and episodes";
 
     try {
       const entries = await api.listWatchProgress(unfinishedOnly, unfinishedOnly ? 100 : 200);
-      const q = searchQuery.trim().toLowerCase();
-      const filtered = q
-        ? entries.filter(
-            (e) => e.title.toLowerCase().includes(q) || e.subtitle.toLowerCase().includes(q),
-          )
-        : entries;
-
-      if (!filtered.length) {
-        grid.appendChild(
-          el(
-            "p",
-            "panel-subtitle",
-            unfinishedOnly ? "Nothing in Continue Watching yet." : "No watch history yet.",
-          ),
-        );
-        return;
-      }
-
-      for (const entry of filtered) {
-        const card = el("div", "vod-card");
-        const posterWrap = buildPosterBox(entry.title, entry.posterUrl);
-        appendProgressOverlay(posterWrap, entry.positionSec, entry.durationSec, entry.finished);
-        card.appendChild(posterWrap);
-
-        const info = el("div", "vod-card-info");
-        const subText =
-          entry.subtitle || (entry.kind === "episode" ? `S${entry.season}E${entry.episode}` : "Movie");
-        const timeText =
-          entry.durationSec > 0
-            ? `${formatDurationSec(entry.positionSec)} of ${formatDurationSec(entry.durationSec)}`
-            : formatDurationSec(entry.positionSec);
-
-        info.append(
-          el("div", "ch-name", entry.title),
-          el("div", "ch-sub", subText),
-          el("div", "ch-sub", timeText),
-        );
-        card.appendChild(info);
-        card.onclick = () =>
-          openProgressChooser(entry, () => {
-            void loadProgressView(unfinishedOnly);
-          });
-        grid.appendChild(card);
-      }
+      if (seq !== viewSeq) return;
+      progressEntries = entries;
+      renderProgress(unfinishedOnly);
     } catch (err) {
-      grid.appendChild(el("p", "panel-subtitle", `Error loading progress: ${err}`));
+      if (seq === viewSeq) grid.appendChild(el("p", "panel-subtitle", `Error loading progress: ${err}`));
     }
   };
 
+  const renderProgress = (unfinishedOnly: boolean) => {
+    resetGrid();
+    const q = searchQuery.trim().toLowerCase();
+    const filtered = q
+      ? progressEntries.filter(
+          (e) => e.title.toLowerCase().includes(q) || e.subtitle.toLowerCase().includes(q),
+        )
+      : progressEntries;
+
+    if (!filtered.length) {
+      grid.appendChild(
+        el(
+          "p",
+          "panel-subtitle",
+          q && progressEntries.length
+            ? `No titles matching "${searchQuery.trim()}".`
+            : unfinishedOnly
+              ? "Nothing in Continue Watching yet."
+              : "No watch history yet.",
+        ),
+      );
+      return;
+    }
+
+    const frag = document.createDocumentFragment();
+    for (const entry of filtered) {
+      const card = el("div", "vod-card");
+      const posterWrap = buildPosterBox(entry.title, entry.posterUrl);
+      appendProgressOverlay(posterWrap, entry.positionSec, entry.durationSec, entry.finished);
+      card.appendChild(posterWrap);
+
+      const info = el("div", "vod-card-info");
+      const subText =
+        entry.subtitle || (entry.kind === "episode" ? `S${entry.season}E${entry.episode}` : "Movie");
+      const timeText =
+        entry.durationSec > 0
+          ? `${formatDurationSec(entry.positionSec)} of ${formatDurationSec(entry.durationSec)}`
+          : formatDurationSec(entry.positionSec);
+
+      info.append(
+        el("div", "ch-name", entry.title),
+        el("div", "ch-sub", subText),
+        el("div", "ch-sub", timeText),
+      );
+      card.appendChild(info);
+      card.onclick = () =>
+        openProgressChooser(entry, () => {
+          void loadProgressView(unfinishedOnly);
+        });
+      frag.appendChild(card);
+    }
+    grid.appendChild(frag);
+  };
+
   const loadWatchlistView = async () => {
+    const seq = ++viewSeq;
     syncModeButtons();
     clear(catRow);
-    clear(grid);
+    resetGrid();
     subtitle.textContent = "Saved Movies & Series";
 
     try {
       const items = await api.listWatchlist();
-      const q = searchQuery.trim().toLowerCase();
-      const filtered = q ? items.filter((w) => w.title.toLowerCase().includes(q)) : items;
-
-      if (!filtered.length) {
-        grid.appendChild(el("p", "panel-subtitle", "Your Watchlist is empty."));
-        return;
-      }
-
-      for (const w of filtered) {
-        const card = el("div", "vod-card");
-        card.appendChild(buildPosterBox(w.title, w.posterUrl));
-
-        const info = el("div", "vod-card-info");
-        const kindLabel = w.kind === "series" ? "Series" : "Movie";
-        info.append(
-          el("div", "ch-name", w.title),
-          el(
-            "div",
-            "ch-sub",
-            [kindLabel, w.year, w.rating && w.rating !== "0" ? `★ ${w.rating}` : ""]
-              .filter(Boolean)
-              .join(" · "),
-          ),
-        );
-        card.appendChild(info);
-        card.onclick = () =>
-          void openDetailModal(
-            {
-              id: extractWatchlistId(w.itemKey, w.sourceId),
-              name: w.title,
-              poster: w.posterUrl,
-              rating: w.rating,
-              year: w.year,
-              ext: "mp4",
-              plot: "",
-              isSeries: w.kind === "series",
-            },
-            w.sourceId,
-          );
-        grid.appendChild(card);
-      }
+      if (seq !== viewSeq) return;
+      watchlistItems = items;
+      renderWatchlist();
     } catch (err) {
-      grid.appendChild(el("p", "panel-subtitle", `Error loading Watchlist: ${err}`));
+      if (seq === viewSeq) grid.appendChild(el("p", "panel-subtitle", `Error loading Watchlist: ${err}`));
     }
+  };
+
+  const renderWatchlist = () => {
+    resetGrid();
+    const q = searchQuery.trim().toLowerCase();
+    const filtered = q ? watchlistItems.filter((w) => w.title.toLowerCase().includes(q)) : watchlistItems;
+
+    if (!filtered.length) {
+      grid.appendChild(
+        el(
+          "p",
+          "panel-subtitle",
+          q && watchlistItems.length ? `No titles matching "${searchQuery.trim()}".` : "Your Watchlist is empty.",
+        ),
+      );
+      return;
+    }
+
+    const frag = document.createDocumentFragment();
+    for (const w of filtered) {
+      const card = el("div", "vod-card");
+      card.appendChild(buildPosterBox(w.title, w.posterUrl));
+
+      const info = el("div", "vod-card-info");
+      const kindLabel = w.kind === "series" ? "Series" : "Movie";
+      info.append(
+        el("div", "ch-name", w.title),
+        el(
+          "div",
+          "ch-sub",
+          [kindLabel, w.year, w.rating && w.rating !== "0" ? `★ ${w.rating}` : ""]
+            .filter(Boolean)
+            .join(" · "),
+        ),
+      );
+      card.appendChild(info);
+      card.onclick = () =>
+        void openDetailModal(
+          {
+            id: extractWatchlistId(w.itemKey, w.sourceId),
+            name: w.title,
+            poster: w.posterUrl,
+            rating: w.rating,
+            year: w.year,
+            ext: "mp4",
+            plot: "",
+            isSeries: w.kind === "series",
+          },
+          w.sourceId,
+        );
+      frag.appendChild(card);
+    }
+    grid.appendChild(frag);
   };
 
   const createWatchlistButton = async (params: {
@@ -1371,12 +1638,19 @@ export function createVodView(): VodViewHandle {
     }
   };
 
+  // A search runs once typing pauses (P3-07): Movies and Series ask the backend for the whole
+  // list; Continue, History and Watchlist filter the list already loaded.
   searchInput.oninput = () => {
-    searchQuery = searchInput.value;
-    if (isBrowseMode()) renderTitles();
-    else if (mode === "continue") void loadProgressView(true);
-    else if (mode === "history") void loadProgressView(false);
-    else if (mode === "watchlist") void loadWatchlistView();
+    window.clearTimeout(searchTimer);
+    searchTimer = window.setTimeout(() => {
+      const changed = searchInput.value.trim() !== searchQuery.trim();
+      searchQuery = searchInput.value;
+      if (!changed) return;
+      if (isBrowseMode()) void fetchTitlePage(0);
+      else if (mode === "continue") renderProgress(true);
+      else if (mode === "history") renderProgress(false);
+      else if (mode === "watchlist") renderWatchlist();
+    }, SEARCH_DEBOUNCE_MS);
   };
 
   movBtn.onclick = () => {
