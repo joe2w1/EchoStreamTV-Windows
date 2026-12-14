@@ -209,6 +209,8 @@ impl Database {
                  PRAGMA busy_timeout = 5000;
                  PRAGMA foreign_keys = ON;"
             ))?;
+            // Room for the guide window's four bucketed statements beside the rest (P2-17).
+            rconn.set_prepared_statement_cache_capacity(64);
             readers.push(Mutex::new(rconn));
         }
 
@@ -2766,7 +2768,7 @@ impl Database {
         let mut deduped: Vec<String> = Vec::with_capacity(tvg_ids.len());
         let mut seen: HashSet<String> = HashSet::with_capacity(tvg_ids.len());
         for raw in tvg_ids {
-            let norm = raw.trim().to_lowercase();
+            let norm = guide_key(raw);
             if !norm.is_empty() && seen.insert(norm.clone()) {
                 deduped.push(norm);
             }
@@ -2779,20 +2781,26 @@ impl Database {
         let hi = to_ms.saturating_add(m);
         let conn = self.read_conn_interactive();
         let mut out = Vec::new();
-        // Query in chunks to respect SQLite variable limit
-        for chunk in deduped.chunks(400) {
-            let placeholders = vec!["?"; chunk.len()].join(",");
+        // Up to 400 keys per statement, the list padded to a bucket size (repeating its last key)
+        // so one cached statement per size serves every request. Each source's shown generation
+        // leads the index, so rows a running import is staging are never read; CROSS JOIN keeps
+        // the sources as the outer loop whatever the table statistics say.
+        let largest = GUIDE_KEY_BUCKETS[GUIDE_KEY_BUCKETS.len() - 1];
+        for chunk in deduped.chunks(largest) {
+            let size = GUIDE_KEY_BUCKETS.iter().copied().find(|b| *b >= chunk.len()).unwrap_or(largest);
+            let placeholders = vec!["?"; size].join(",");
             let sql = format!(
                 "SELECT p.id, p.source_id, p.channel_tvg_id, p.title, p.description, p.start_utc_ms, p.stop_utc_ms,
                         p.category, p.episode, p.poster_url
-                 FROM epg_programs p
-                 WHERE LOWER(p.channel_tvg_id) IN ({placeholders}) AND p.stop_utc_ms > ? AND p.start_utc_ms < ?
-                   AND p.gen = (SELECT s.active_epg_gen FROM sources s WHERE s.id = p.source_id)
+                 FROM sources s
+                 CROSS JOIN epg_programs p ON p.gen = s.active_epg_gen AND p.source_id = s.id
+                 WHERE p.channel_key IN ({placeholders}) AND p.stop_utc_ms > ? AND p.start_utc_ms < ?
                  ORDER BY p.start_utc_ms ASC"
             );
-            let mut stmt = conn.prepare(&sql)?;
+            let mut stmt = conn.prepare_cached(&sql)?;
             let mut param_vals: Vec<rusqlite::types::Value> = chunk
                 .iter()
+                .chain(std::iter::repeat(&chunk[chunk.len() - 1]).take(size - chunk.len()))
                 .map(|s| rusqlite::types::Value::Text(s.clone()))
                 .collect();
             param_vals.push(rusqlite::types::Value::Integer(lo));
@@ -4514,13 +4522,9 @@ fn migrate_conn(conn: &mut Connection) -> AppResult<()> {
             category TEXT NOT NULL DEFAULT '',
             episode TEXT NOT NULL DEFAULT '',
             poster_url TEXT NOT NULL DEFAULT '',
+            channel_key TEXT NOT NULL DEFAULT '',
             PRIMARY KEY (id, gen)
         );
-
-        CREATE INDEX IF NOT EXISTS idx_epg_lookup_lower
-            ON epg_programs(LOWER(channel_tvg_id), start_utc_ms, stop_utc_ms);
-        CREATE INDEX IF NOT EXISTS idx_epg_lower_stop
-            ON epg_programs(LOWER(channel_tvg_id), stop_utc_ms, start_utc_ms);
 
         CREATE TABLE IF NOT EXISTS vod_locks (
             item_key TEXT PRIMARY KEY,
@@ -4828,18 +4832,16 @@ fn migrate_conn(conn: &mut Connection) -> AppResult<()> {
                     category TEXT NOT NULL DEFAULT '',
                     episode TEXT NOT NULL DEFAULT '',
                     poster_url TEXT NOT NULL DEFAULT '',
+                    channel_key TEXT NOT NULL DEFAULT '',
                     PRIMARY KEY (id, gen)
                 );
                  INSERT INTO epg_programs_gen
-                    (id, gen, source_id, channel_tvg_id, title, description, start_utc_ms, stop_utc_ms, category, episode, poster_url)
-                 SELECT id, 0, source_id, channel_tvg_id, title, description, start_utc_ms, stop_utc_ms, category, episode, poster_url
+                    (id, gen, source_id, channel_tvg_id, title, description, start_utc_ms, stop_utc_ms, category, episode, poster_url, channel_key)
+                 SELECT id, 0, source_id, channel_tvg_id, title, description, start_utc_ms, stop_utc_ms, category, episode, poster_url,
+                        LOWER(TRIM(channel_tvg_id))
                  FROM epg_programs;
                  DROP TABLE epg_programs;
-                 ALTER TABLE epg_programs_gen RENAME TO epg_programs;
-                 CREATE INDEX IF NOT EXISTS idx_epg_lookup_lower
-                    ON epg_programs(LOWER(channel_tvg_id), start_utc_ms, stop_utc_ms);
-                 CREATE INDEX IF NOT EXISTS idx_epg_lower_stop
-                    ON epg_programs(LOWER(channel_tvg_id), stop_utc_ms, start_utc_ms);",
+                 ALTER TABLE epg_programs_gen RENAME TO epg_programs;",
             )?;
         }
         // The search rows are refilled after launch by `run_pending_index` (P2-21): on a 1M-row
@@ -4995,6 +4997,40 @@ fn migrate_conn(conn: &mut Connection) -> AppResult<()> {
              FROM vod_item_rows WHERE kind = 'series' AND series_name != ''
              GROUP BY source_id, gen, series_name;
              PRAGMA user_version = 10;",
+        )?;
+        tx.commit()?;
+    }
+    if user_version < 11 {
+        let _perf = tracing::info_span!("perf.migration", version = 11u64).entered();
+        // The guide's lookup key, lower-cased in Rust like the keys the guide views send:
+        // SQLite's LOWER() folds ASCII only, so a key with a non-ASCII capital never matched
+        // (P2-17). One index led by the generation replaces the two LOWER() ones.
+        let tx = conn.transaction()?;
+        let has_key = tx
+            .prepare("SELECT 1 FROM pragma_table_info('epg_programs') WHERE name = 'channel_key'")?
+            .exists([])?;
+        if !has_key {
+            tx.execute_batch("ALTER TABLE epg_programs ADD COLUMN channel_key TEXT NOT NULL DEFAULT '';")?;
+        }
+        tx.execute_batch(
+            "UPDATE epg_programs SET channel_key = LOWER(TRIM(channel_tvg_id))
+             WHERE channel_key = '' AND channel_tvg_id NOT GLOB '*[^ -~]*';",
+        )?;
+        {
+            let non_ascii: Vec<(i64, String)> = tx
+                .prepare("SELECT rowid, channel_tvg_id FROM epg_programs WHERE channel_tvg_id GLOB '*[^ -~]*'")?
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<Result<_, _>>()?;
+            let mut upd = tx.prepare("UPDATE epg_programs SET channel_key = ?2 WHERE rowid = ?1")?;
+            for (rowid, raw) in non_ascii {
+                upd.execute(params![rowid, guide_key(&raw)])?;
+            }
+        }
+        tx.execute_batch(
+            "DROP INDEX IF EXISTS idx_epg_lookup_lower;
+             DROP INDEX IF EXISTS idx_epg_lower_stop;
+             CREATE INDEX IF NOT EXISTS idx_epg_gen_key ON epg_programs(gen, channel_key, start_utc_ms, stop_utc_ms);
+             PRAGMA user_version = 11;",
         )?;
         tx.commit()?;
     }
@@ -6047,14 +6083,24 @@ impl Database {
     }
 }
 
+/// A guide row's lookup key: its channel key trimmed and lower-cased (Unicode), as
+/// `query_epg_window_shifted` lower-cases the keys it is asked for (P2-17).
+fn guide_key(raw: &str) -> String {
+    raw.trim().to_lowercase()
+}
+
+/// IN-list sizes the guide window query is prepared for, so `prepare_cached` reuses one
+/// statement per size instead of compiling one per request (P2-17).
+const GUIDE_KEY_BUCKETS: [usize; 4] = [50, 100, 200, 400];
+
 /// Inserts programmes under generation `gen`. Each search row shares its programme's rowid,
 /// so one generation can be deleted chunk by chunk and search joins by rowid (P2-08). The same
 /// programme twice in one import keeps the last copy, as `INSERT OR REPLACE` did.
 fn insert_epg_programs_tx(tx: &rusqlite::Transaction<'_>, gen: i64, programs: &[EpgProgram]) -> AppResult<()> {
     let mut ins = tx.prepare_cached(
         "INSERT OR IGNORE INTO epg_programs
-         (id, gen, source_id, channel_tvg_id, title, description, start_utc_ms, stop_utc_ms, category, episode, poster_url)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+         (id, gen, source_id, channel_tvg_id, title, description, start_utc_ms, stop_utc_ms, category, episode, poster_url, channel_key)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
     )?;
     let mut fts_ins = tx.prepare_cached(
         "INSERT INTO epg_fts (rowid, program_id, source_id, channel_tvg_id, title, description)
@@ -6063,14 +6109,15 @@ fn insert_epg_programs_tx(tx: &rusqlite::Transaction<'_>, gen: i64, programs: &[
     let mut find = tx.prepare_cached("SELECT rowid FROM epg_programs WHERE id = ?1 AND gen = ?2")?;
     let mut upd = tx.prepare_cached(
         "UPDATE epg_programs SET channel_tvg_id = ?2, title = ?3, description = ?4, start_utc_ms = ?5,
-         stop_utc_ms = ?6, category = ?7, episode = ?8, poster_url = ?9 WHERE rowid = ?1",
+         stop_utc_ms = ?6, category = ?7, episode = ?8, poster_url = ?9, channel_key = ?10 WHERE rowid = ?1",
     )?;
     let mut fts_upd =
         tx.prepare_cached("UPDATE epg_fts SET channel_tvg_id = ?2, title = ?3, description = ?4 WHERE rowid = ?1")?;
     for p in programs {
+        let key = guide_key(&p.channel_tvg_id);
         let inserted = ins.execute(params![
             p.id, gen, p.source_id, p.channel_tvg_id, p.title, p.description,
-            p.start_utc_ms, p.stop_utc_ms, p.category, p.episode, p.poster_url,
+            p.start_utc_ms, p.stop_utc_ms, p.category, p.episode, p.poster_url, key,
         ])?;
         if inserted == 1 {
             let rowid = tx.last_insert_rowid();
@@ -6079,7 +6126,7 @@ fn insert_epg_programs_tx(tx: &rusqlite::Transaction<'_>, gen: i64, programs: &[
             let rowid: i64 = find.query_row(params![p.id, gen], |r| r.get(0))?;
             upd.execute(params![
                 rowid, p.channel_tvg_id, p.title, p.description, p.start_utc_ms, p.stop_utc_ms,
-                p.category, p.episode, p.poster_url,
+                p.category, p.episode, p.poster_url, key,
             ])?;
             fts_upd.execute(params![rowid, p.channel_tvg_id, p.title, p.description])?;
         }
@@ -6152,6 +6199,62 @@ mod tests {
             )
             .unwrap();
         st.query_map([q], |r| r.get(0)).unwrap().map(Result::unwrap).collect()
+    }
+
+    #[test]
+    fn the_guide_window_matches_keys_with_non_ascii_capitals() {
+        // Keys are lower-cased in Rust (Unicode) on both sides; SQLite's LOWER() folds ASCII
+        // only, so "Первый канал" or "ÖRF1.at" never matched (P2-17).
+        let db = Database::open_in_memory().unwrap();
+        db.upsert_source(&make_test_source("s1")).unwrap();
+        let g = db.begin_epg_stage("s1").unwrap();
+        let on = |id: &str, ch: &str| EpgProgram { channel_tvg_id: ch.into(), ..prog(id, &format!("on {ch}")) };
+        db.stage_epg_batch(g, &[on("a", "Первый канал"), on("b", "ÖRF1.at"), on("c", "CNN.us"), on("d", "école.fr")])
+            .unwrap();
+        db.commit_epg_stage("s1", g).unwrap();
+        let titles = |keys: &[&str]| {
+            let keys: Vec<String> = keys.iter().map(|k| k.to_string()).collect();
+            let mut v: Vec<String> = db.query_epg_window(&keys, 0, 10_000).unwrap().into_iter().map(|p| p.title).collect();
+            v.sort();
+            v
+        };
+        assert_eq!(titles(&["первый КАНАЛ"]), ["on Первый канал"]);
+        assert_eq!(titles(&["örf1.AT", "cnn.US"]), ["on CNN.us", "on ÖRF1.at"]);
+        assert_eq!(titles(&["ÉCOLE.FR"]), ["on école.fr"]);
+    }
+
+    #[test]
+    fn migration_11_fills_the_guide_key_of_existing_rows() {
+        let db = Database::open_in_memory().unwrap();
+        db.upsert_source(&make_test_source("s1")).unwrap();
+        {
+            let mut w = db.writer.lock();
+            w.execute_batch(
+                "INSERT INTO epg_programs (id, gen, source_id, channel_tvg_id, title, start_utc_ms, stop_utc_ms)
+                 VALUES ('a', 0, 's1', 'Первый канал', 'first', 1000, 2000), ('b', 0, 's1', 'CNN.us', 'cnn', 1000, 2000);
+                 PRAGMA user_version = 10;",
+            )
+            .unwrap();
+            migrate_conn(&mut w).unwrap();
+            let v: i64 = w.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+            assert_eq!(v, 11);
+        }
+        let titles = |k: &str| db.query_epg_window(&[k.to_string()], 0, 10_000).unwrap().into_iter().map(|p| p.title).collect::<Vec<_>>();
+        assert_eq!(titles("ПЕРВЫЙ КАНАЛ"), ["first"]);
+        assert_eq!(titles("cnn.US"), ["cnn"]);
+        let plan: Vec<String> = db
+            .writer
+            .lock()
+            .prepare(
+                "EXPLAIN QUERY PLAN SELECT p.id FROM sources s CROSS JOIN epg_programs p ON p.gen = s.active_epg_gen AND p.source_id = s.id
+                 WHERE p.channel_key IN ('a', 'b') AND p.stop_utc_ms > 0 AND p.start_utc_ms < 9",
+            )
+            .unwrap()
+            .query_map([], |r| r.get::<_, String>(3))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert!(plan.iter().any(|l| l.contains("idx_epg_gen_key")), "{plan:?}");
     }
 
     #[test]
@@ -6702,7 +6805,7 @@ mod tests {
         {
             let conn = db.read_conn();
             let uv: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-            assert_eq!(uv, 10);
+            assert_eq!(uv, 11);
             let mut tbl_stmt = conn
                 .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
                 .unwrap();
@@ -6750,7 +6853,8 @@ mod tests {
             ] {
                 assert!(idxs.contains(i), "{i}");
             }
-            assert!(idxs.contains("idx_epg_lower_stop"));
+            assert!(idxs.contains("idx_epg_gen_key"));
+            assert!(!idxs.contains("idx_epg_lower_stop") && !idxs.contains("idx_epg_lookup_lower"));
             assert!(idxs.contains("idx_xtream_vod_cat"));
             assert!(idxs.contains("idx_vod_details_source"));
             assert!(idxs.contains("idx_watch_progress_updated"));
