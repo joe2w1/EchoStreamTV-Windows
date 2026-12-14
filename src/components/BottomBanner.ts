@@ -1,4 +1,5 @@
 import { api } from "../api/tauri";
+import { formatKeyCode } from "../state/shortcuts";
 import { store } from "../state/store";
 import { vodContinuity } from "../state/vodContinuity";
 import type { ChannelItem, EpgProgram } from "../types";
@@ -262,8 +263,7 @@ export function createBottomBanner(
     window.setTimeout(() => cancel.focus(), 20);
   };
 
-  const stopVodBtn = el("button", "btn-danger hidden", "⏹ Stop (S)");
-  stopVodBtn.title = "Stop VOD and return to details (Esc / S)";
+  const stopVodBtn = el("button", "btn-danger hidden", "⏹ Stop");
   stopVodBtn.onclick = () => onStopVod?.();
 
   const nextEpBtn = el("button", "btn-primary hidden", "⏭ Next Episode");
@@ -336,6 +336,11 @@ export function createBottomBanner(
     const session = vodContinuity.getActiveSession();
     const isVod = session !== null;
     stopVodBtn.classList.toggle("hidden", !isVod);
+    if (isVod) {
+      const key = formatKeyCode(store.get().keybindings.stopVod);
+      stopVodBtn.textContent = `⏹ Stop (${key})`;
+      stopVodBtn.title = `Stop VOD and return to details (Esc / ${key})`;
+    }
 
     if (!session || session.kind !== "episode") {
       lastVodEpisodeKey = "";

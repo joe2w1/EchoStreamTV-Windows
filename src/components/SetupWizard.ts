@@ -15,9 +15,15 @@ export function createSetupWizard(
   let tab: "xtream" | "m3u" | "qr" = "xtream";
   let pollTimer: number | null = null;
   let session: PairingSessionInfo | null = null;
+  // P3-16: bumped by finish, a tab switch and New Code. A pairing start or poll that finishes
+  // after the bump belongs to a screen that is gone: it cancels its session and stops.
+  let pairingGen = 0;
 
-  // Drop the Rust-side pairing session the UI no longer polls.
-  const forgetSession = () => {
+  // Stop polling and drop the Rust-side pairing session the UI no longer polls.
+  const stopPairing = () => {
+    pairingGen++;
+    if (pollTimer !== null) window.clearInterval(pollTimer);
+    pollTimer = null;
     if (session) void api.cancelRelayPairing(session.handle).catch(() => {});
     session = null;
   };
@@ -49,8 +55,7 @@ export function createSetupWizard(
   body.style.gap = "10px";
 
   const finish = async () => {
-    if (pollTimer !== null) window.clearInterval(pollTimer);
-    forgetSession();
+    stopPairing();
     if (isInstallerMode) {
       await api.finishInstallerSetup();
     } else {
@@ -61,11 +66,7 @@ export function createSetupWizard(
   };
 
   const renderBody = () => {
-    if (pollTimer !== null) {
-      window.clearInterval(pollTimer);
-      pollTimer = null;
-    }
-    forgetSession();
+    stopPairing();
     clear(tabs);
     clear(body);
 
@@ -165,21 +166,31 @@ export function createSetupWizard(
       const skipBtn = el("button", "btn-glass", "Skip for Now");
 
       const startQr = async () => {
-        if (pollTimer !== null) window.clearInterval(pollTimer);
-        forgetSession();
+        stopPairing();
+        const gen = pairingGen;
         newBtn.disabled = true;
         clear(qrBox);
         status.textContent = "Generating encrypted pairing session...";
         try {
-          session = await api.startRelayPairing();
+          const started = await api.startRelayPairing();
+          if (gen !== pairingGen) {
+            // Left this tab or finished while the session was being created.
+            void api.cancelRelayPairing(started.handle).catch(() => {});
+            return;
+          }
+          session = started;
           appendTrustedSvg(qrBox, session.qrSvg);
           status.textContent = "Scan with your phone to send credentials end-to-end encrypted.";
+          let polling = false;
           pollTimer = window.setInterval(async () => {
-            if (!session) return;
+            if (gen !== pairingGen || !session || polling) return;
+            polling = true;
             try {
               const res = await api.pollRelayPairing(session.handle);
+              if (gen !== pairingGen) return; // left the tab while this poll was in flight
               if (res.status === "received" && res.account) {
                 if (pollTimer !== null) window.clearInterval(pollTimer);
+                pollTimer = null;
                 const acc = res.account;
                 clear(body);
                 body.appendChild(
@@ -206,14 +217,17 @@ export function createSetupWizard(
                 discardBtn.focus();
               } else if (res.status === "expired") {
                 if (pollTimer !== null) window.clearInterval(pollTimer);
+                pollTimer = null;
                 status.textContent = "QR code expired. Click ↻ New Code.";
               }
             } catch {
               // ignore transient
+            } finally {
+              polling = false;
             }
           }, 3000);
         } catch (err) {
-          status.textContent = `Could not reach relay: ${err}`;
+          if (gen === pairingGen) status.textContent = `Could not reach relay: ${err}`;
         } finally {
           newBtn.disabled = false;
         }

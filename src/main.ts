@@ -21,6 +21,7 @@ import { dayNumber, earliestExpiringSource } from "./utils/accountExpiry";
 import { clear, el, showToast } from "./utils/dom";
 import { errorMessage } from "./utils/scrub";
 import { startJobTracking } from "./state/jobs";
+import { navigateToView, openSettingsDrawer, toggleSettingsDrawer } from "./state/navigation";
 
 async function boot(): Promise<void> {
   const root = document.getElementById("app")!;
@@ -123,9 +124,8 @@ async function boot(): Promise<void> {
 
   const stopVodAndReturnToDetail = async () => {
     const info = await vodContinuity.stopAndReturnToDetail();
-    bypassVodLock = true;
+    // Back from VOD playback to its detail page: VOD was already unlocked.
     store.set({ activeView: "vod", drawerOpen: false });
-    bypassVodLock = false;
     if (info) {
       vodView.openItem(info.sourceId, info.item);
     }
@@ -135,10 +135,6 @@ async function boot(): Promise<void> {
   const topHud = createTopHud(() => void toggleFullscreen());
   const leftRail = createLeftRail(() => void returnToLiveTv());
   const stage = el("main", "overlay-stage");
-
-  let bypassSettingsLock = false;
-  let bypassVodLock = false;
-  let pinPromptPending = false;
 
   const quickGuide = createQuickGuide(
     (id) => void tuneChannel(id),
@@ -154,13 +150,7 @@ async function boot(): Promise<void> {
     (id) => void tuneChannel(id),
     (groupId) => store.set({ selectedGroupId: groupId, activeView: "quick-guide", drawerOpen: false }),
     async (sourceId, item: VodTitle) => {
-      if (store.get().display.parentalLockVod) {
-        const ok = await promptParentalPin("On-Demand (VOD) is locked behind Parental PIN.", { scope: "vod" });
-        if (!ok) return;
-      }
-      bypassVodLock = true;
-      store.set({ activeView: "vod", drawerOpen: false });
-      bypassVodLock = false;
+      if (!(await navigateToView("vod"))) return;
       vodView.openItem(sourceId, item);
     },
     async (chId, title, startMs, stopMs) => {
@@ -199,49 +189,9 @@ async function boot(): Promise<void> {
     void vodContinuity.flushAndClear();
   });
 
-  let prevDrawerOpen = store.get().drawerOpen;
-  let prevActiveView = store.get().activeView;
-
+  // P3-15: the parental PIN for VOD and Settings is asked for before the store changes
+  // (state/navigation.ts), not by reverting the change here after other views have reacted.
   store.subscribe((s) => {
-    if (!prevDrawerOpen && s.drawerOpen) {
-      prevDrawerOpen = true;
-      if (s.display.parentalLockSettings && !bypassSettingsLock && !pinPromptPending) {
-        pinPromptPending = true;
-        store.set({ drawerOpen: false });
-        void promptParentalPin("Settings are locked behind Parental PIN.", { scope: "settings" }).then((ok) => {
-          pinPromptPending = false;
-          if (ok) {
-            bypassSettingsLock = true;
-            store.set({ drawerOpen: true });
-            bypassSettingsLock = false;
-          }
-        });
-        return;
-      }
-    } else {
-      prevDrawerOpen = s.drawerOpen;
-    }
-
-    if (prevActiveView !== "vod" && s.activeView === "vod") {
-      const returnView = prevActiveView;
-      prevActiveView = "vod";
-      if (s.display.parentalLockVod && !bypassVodLock && !pinPromptPending) {
-        pinPromptPending = true;
-        store.set({ activeView: returnView });
-        void promptParentalPin("On-Demand (VOD) is locked behind Parental PIN.", { scope: "vod" }).then((ok) => {
-          pinPromptPending = false;
-          if (ok) {
-            bypassVodLock = true;
-            store.set({ activeView: "vod", drawerOpen: false });
-            bypassVodLock = false;
-          }
-        });
-        return;
-      }
-    } else {
-      prevActiveView = s.activeView;
-    }
-
     quickGuide.classList.toggle("hidden", s.activeView !== "quick-guide");
     epgGrid.classList.toggle("hidden", s.activeView !== "epg");
     multiview.element.classList.toggle("hidden", s.activeView !== "multiview");
@@ -270,7 +220,7 @@ async function boot(): Promise<void> {
     } catch {
       // ignore localStorage errors
     }
-    openAccountExpiryModal(expiring, () => store.set({ drawerOpen: true, settingsTab: "account" }));
+    openAccountExpiryModal(expiring, () => void openSettingsDrawer("account"));
   };
 
   await store.reloadCatalogData({ firstWindow: true, includeSettings: false });
@@ -485,6 +435,9 @@ async function boot(): Promise<void> {
 
     if (isFormControl) return;
     if (modalOpen) return;
+    // P3-21: the shortcuts are single keys; with Ctrl, Alt or the Windows key held they belong to
+    // the system or WebView2 (Ctrl+F, Ctrl+W, Alt+F4…), so the app does nothing. Shift is allowed.
+    if (e.ctrlKey || e.altKey || e.metaKey) return;
 
     if (s.drawerOpen) {
       if (e.code === kb.back || e.code === kb.settings) {
@@ -496,7 +449,7 @@ async function boot(): Promise<void> {
 
     // Multi-View quick audio tile keys 1-9 (top row + numpad)
     const mvMatch = /^(?:Digit|Numpad)([1-9])$/.exec(e.code);
-    if (s.activeView === "multiview" && mvMatch && !e.ctrlKey && !e.altKey && !e.metaKey) {
+    if (s.activeView === "multiview" && mvMatch) {
       e.preventDefault();
       void multiview.setAudioTile(Number(mvMatch[1]) - 1);
       return;
@@ -530,7 +483,7 @@ async function boot(): Promise<void> {
 
     // Channel number entry 0-9 (top row + numpad)
     const digitMatch = /^(?:Digit|Numpad)([0-9])$/.exec(e.code);
-    if (digitMatch && !e.ctrlKey && !e.altKey && !e.metaKey) {
+    if (digitMatch) {
       e.preventDefault();
       const next = (digitBuf + digitMatch[1]).replace(/^0+(?=\d)/, "");
       if (next.length > MAX_DIGITS) return;
@@ -564,13 +517,13 @@ async function boot(): Promise<void> {
       store.set({ activeView: s.activeView === "multiview" ? "live" : "multiview", drawerOpen: false });
     } else if (e.code === kb.vod) {
       e.preventDefault();
-      store.set({ activeView: s.activeView === "vod" ? "live" : "vod", drawerOpen: false });
+      void navigateToView(s.activeView === "vod" ? "live" : "vod");
     } else if (e.code === kb.search) {
       e.preventDefault();
       store.set({ activeView: "search", drawerOpen: false });
     } else if (e.code === kb.settings) {
       e.preventDefault();
-      store.set({ drawerOpen: !s.drawerOpen });
+      toggleSettingsDrawer();
     } else if (e.code === kb.lastChannel) {
       e.preventDefault();
       if (s.prevChannelId) void tuneChannel(s.prevChannelId);
@@ -595,14 +548,7 @@ async function boot(): Promise<void> {
         store.patchChannelEdit(ch.channelRef, { isFavorite: nextFav });
         void api.saveChannelEdit({ channelRef: ch.channelRef, isFavorite: nextFav });
       }
-    } else if (
-      e.code === "KeyS" &&
-      !e.ctrlKey &&
-      !e.altKey &&
-      !e.metaKey &&
-      s.activeView === "live" &&
-      vodContinuity.isActive()
-    ) {
+    } else if (e.code === kb.stopVod && s.activeView === "live" && vodContinuity.isActive()) {
       e.preventDefault();
       void stopVodAndReturnToDetail();
       return;

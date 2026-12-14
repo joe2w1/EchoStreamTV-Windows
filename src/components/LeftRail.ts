@@ -1,3 +1,4 @@
+import { navigateToView, toggleSettingsDrawer } from "../state/navigation";
 import { ActiveView, store } from "../state/store";
 import { appendTrustedSvg, el } from "../utils/dom";
 
@@ -91,7 +92,7 @@ export function createLeftRail(onReturnToLive?: () => void): HTMLElement {
     btn.append(iconSpan, el("span", "rail-label", item.label));
     btn.onclick = () => {
       if (item.id === "settings") {
-        store.set({ drawerOpen: !store.get().drawerOpen });
+        toggleSettingsDrawer();
       } else if (item.id === "live") {
         while (store.closeTopModal()) {}
         if (onReturnToLive) {
@@ -100,7 +101,7 @@ export function createLeftRail(onReturnToLive?: () => void): HTMLElement {
           store.set({ activeView: "live", drawerOpen: false });
         }
       } else {
-        store.set({ activeView: item.id, drawerOpen: false });
+        void navigateToView(item.id);
       }
       expanded = false;
       rail.classList.remove("expanded");
