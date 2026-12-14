@@ -775,6 +775,9 @@ pub async fn fetch_vod_titles(
     Ok(out)
 }
 
+/// Downloads one Xtream VOD list (movies or series) and makes it the list shown (P2-09).
+/// Returns the result and a generation the caller deletes in the background: the previous list
+/// after a flip, or this import's rows after a failure or a cancel.
 pub async fn sync_xtream_vod_cache(
     client: &Client,
     db: Arc<Database>,
@@ -784,7 +787,7 @@ pub async fn sync_xtream_vod_cache(
     referrer: &str,
     is_series: bool,
     now_ms: i64,
-) -> AppResult<(usize, usize)> {
+) -> (AppResult<(usize, usize)>, Option<i64>) {
     let action = if is_series { "get_series" } else { "get_vod_streams" };
     let base = creds.server.trim_end_matches('/');
     let titles_url = format!(
@@ -793,83 +796,88 @@ pub async fn sync_xtream_vod_cache(
         urlencoding_component(&creds.password),
     );
 
-    let (categories, titles_resp) = tokio::try_join!(
+    let (categories, titles_resp) = match tokio::try_join!(
         fetch_vod_categories(client, creds, user_agent, referrer, is_series),
         send_with_headers(client, &titles_url, user_agent, referrer),
-    )?;
+    ) {
+        Ok(lists) => lists,
+        Err(e) => return (Err(e), None),
+    };
 
     let (reader, pump_handle) = spawn_response_reader(titles_resp);
     let source_id_owned = source_id.to_string();
     let cat_count = categories.len();
+    let cat_names = crate::db::sqlite::vod_category_names(&categories);
     let categories_for_commit = categories;
 
-    // New titles go to a staging table; the live tables change only in one transaction after
-    // the whole body arrived and parsed (P1-01).
+    // New titles go in as a new generation beside the list shown, which changes only at the
+    // flip, after the whole body arrived and parsed (P1-01, P2-09).
     let db_for_parse = Arc::clone(&db);
     let job = crate::jobs::current();
     let parse_handle = tokio::task::spawn_blocking(move || {
         let _job = job.map(crate::jobs::enter);
         let db = db_for_parse;
-        db.begin_xtream_vod_stage(&source_id_owned, is_series)?;
-        let mut batch: Vec<VodTitle> = Vec::with_capacity(5000);
-        let mut start_order = 0usize;
-        let mut total_titles = 0usize;
-
-        stream_json_array(reader, |item| {
-            if let Some(title) = parse_vod_title_from_value(&item, is_series) {
-                batch.push(title);
-                if batch.len() >= 5000 {
-                    crate::jobs::check()?; // Cancel lands between batches (P2-12)
-                    db.stage_xtream_vod_title_batch(&source_id_owned, is_series, &batch, start_order)?;
-                    start_order += batch.len();
-                    total_titles += batch.len();
-                    batch.clear();
+        let gen = db.begin_xtream_vod_stage(&source_id_owned, is_series)?;
+        let parsed = (|| -> AppResult<(usize, usize)> {
+            let mut batch: Vec<VodTitle> = Vec::with_capacity(5000);
+            let mut start_order = 0usize;
+            let mut total_titles = 0usize;
+            stream_json_array(reader, |item| {
+                if let Some(title) = parse_vod_title_from_value(&item, is_series) {
+                    batch.push(title);
+                    if batch.len() >= 5000 {
+                        crate::jobs::check()?; // Cancel lands between batches (P2-12)
+                        db.stage_xtream_vod_title_batch(&source_id_owned, is_series, gen, &batch, start_order, &cat_names)?;
+                        start_order += batch.len();
+                        total_titles += batch.len();
+                        batch.clear();
+                    }
                 }
+                Ok(())
+            })?;
+            if !batch.is_empty() {
+                db.stage_xtream_vod_title_batch(&source_id_owned, is_series, gen, &batch, start_order, &cat_names)?;
+                total_titles += batch.len();
             }
-            Ok(())
-        })?;
-
-        if !batch.is_empty() {
-            db.stage_xtream_vod_title_batch(&source_id_owned, is_series, &batch, start_order)?;
-            total_titles += batch.len();
-            batch.clear();
-        }
-        Ok::<(usize, usize), AppError>((cat_count, total_titles))
+            Ok((cat_count, total_titles))
+        })();
+        Ok::<_, AppError>((gen, parsed))
     });
 
-    let parse_res = parse_handle
-        .await
-        .map_err(|e| AppError::Invalid(format!("VOD cache sync task failed: {e}")));
+    let (gen, parse_res) = match parse_handle.await {
+        Ok(Ok((gen, parsed))) => (Some(gen), parsed),
+        Ok(Err(e)) => (None, Err(e)),
+        Err(e) => (None, Err(AppError::Invalid(format!("VOD cache sync task failed: {e}")))),
+    };
     let pump_res = pump_handle.await;
     let source_id_owned = source_id.to_string();
     let outcome = match (parse_res, pump_res) {
         (_, Ok(Err(pump_err))) => Err(AppError::Invalid(format!("VOD download failed: {pump_err}"))),
         (_, Err(join_err)) => Err(AppError::Invalid(format!("VOD download failed: {join_err}"))),
-        (Err(e), _) | (Ok(Err(e)), _) => Err(e),
-        (Ok(Ok(counts)), Ok(Ok(()))) => Ok(counts),
+        (Err(e), _) => Err(e),
+        (Ok(counts), Ok(Ok(()))) => Ok(counts),
     };
-    // Cancelled after the last batch: discard rather than commit.
+    // Cancelled after the last batch: discard rather than flip.
     let outcome = outcome.and_then(|c| crate::jobs::check().map(|_| c));
-    let db_for_commit = Arc::clone(&db);
-    match outcome {
-        Ok(counts) => {
-            if let Some(j) = crate::jobs::current() {
-                j.phase("Saving titles", 0);
-            }
-            tokio::task::spawn_blocking(move || {
-                db_for_commit.commit_xtream_vod_stage(&source_id_owned, is_series, &categories_for_commit, now_ms)
-            })
-            .await
-            .map_err(|e| AppError::Invalid(format!("VOD cache commit task failed: {e}")))??;
-            Ok(counts)
-        }
-        Err(e) => {
-            let _ = tokio::task::spawn_blocking(move || {
-                db_for_commit.discard_xtream_vod_stage(&source_id_owned, is_series)
-            })
-            .await;
-            Err(e)
-        }
+    let Some(gen) = gen else {
+        return (outcome, None);
+    };
+    let counts = match outcome {
+        Ok(counts) => counts,
+        Err(e) => return (Err(e), Some(gen)),
+    };
+    if let Some(j) = crate::jobs::current() {
+        j.phase("Saving titles", 0);
+    }
+    let flipped = tokio::task::spawn_blocking(move || {
+        db.flip_xtream_vod_stage(&source_id_owned, is_series, gen, &categories_for_commit, now_ms)
+    })
+    .await
+    .map_err(|e| AppError::Invalid(format!("VOD cache commit task failed: {e}")))
+    .and_then(|r| r);
+    match flipped {
+        Ok(old) => (Ok(counts), Some(old)),
+        Err(e) => (Err(e), Some(gen)),
     }
 }
 

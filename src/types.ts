@@ -297,10 +297,17 @@ export interface VodSeriesDetail {
   seasons: VodSeason[];
 }
 
+/** Sent after a refresh, guide import or VOD sync commits (P2-06). */
+export interface CatalogUpdated {
+  sourceId: string;
+  /** "channels" (catalogue, M3U VOD included), "guide", "movies" or "series". */
+  kinds: string[];
+}
+
 /** Progress of a long-running job (P2-12): a catalogue refresh, guide sync or VOD sync. */
 export interface JobEvent {
   jobId: number;
-  kind: "catalog" | "epg" | "vod";
+  kind: "catalog" | "epg" | "vod" | "index";
   sourceId: string;
   sourceName: string;
   phase: string;
@@ -399,6 +406,8 @@ export interface VodLanguageCount {
 export interface VodTitlePage {
   items: VodTitle[];
   total: number;
+  /** Older than its refresh interval; a background sync is refreshing it (P2-07). */
+  stale?: boolean;
 }
 
 export interface ChannelSearchHit {
@@ -437,6 +446,8 @@ export interface UnifiedSearchResults {
   movies: VodSearchHit[];
   series: VodSearchHit[];
   programs: EpgSearchHit[];
+  /** The guide's search rows are still being rebuilt after an update (P2-21). */
+  indexing?: boolean;
 }
 
 export type LiveSortMode = "custom" | "az" | "za" | "num";

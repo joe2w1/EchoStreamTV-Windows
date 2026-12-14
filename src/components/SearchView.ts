@@ -37,6 +37,7 @@ function filterCachedResults(cached: UnifiedSearchResults, q: string): UnifiedSe
   return {
     query: q,
     elapsedMs: cached.elapsedMs,
+    indexing: cached.indexing,
     channels: cached.channels.filter(
       (h) =>
         h.channel.displayName.toLowerCase().includes(ql) ||
@@ -380,6 +381,12 @@ export function createSearchView(
     const res = currentResults;
     const showAll = activeScope === "all";
     let renderedCount = 0;
+
+    if (res.indexing && (showAll || activeScope === "programs")) {
+      resultsBox.appendChild(
+        el("p", "panel-subtitle", "The TV guide search index is still being rebuilt after the update; guide results may be incomplete.")
+      );
+    }
 
     if ((showAll || activeScope === "channels") && res.channels.length) {
       appendSectionHeader("Live Channels", res.channels.length);

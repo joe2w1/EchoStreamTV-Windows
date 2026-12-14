@@ -10,6 +10,7 @@ pub mod perf;
 pub mod player;
 pub mod recording;
 pub mod relay;
+pub mod scheduler;
 pub mod security;
 pub mod teardown;
 
@@ -69,6 +70,7 @@ fn spawn_deadlock_detector() {
 pub fn run() {
     crash::install_panic_hook();
     perf::init();
+    perf::launch_started();
 
     #[cfg(feature = "deadlock_detection")]
     spawn_deadlock_detector();
@@ -82,7 +84,10 @@ pub fn run() {
         .setup(move |app| {
             let _perf_launch = tracing::info_span!("perf.launch", phase = "setup").entered();
             let db_path = app_data_dir()?.join("echostream.db");
-            let db = Arc::new(Database::open(&db_path)?);
+            let db = {
+                let _perf = tracing::info_span!("perf.db_open").entered();
+                Arc::new(Database::open(&db_path)?)
+            };
             crate::crash::set_crash_db(&db);
             let http = Client::builder()
                 .connect_timeout(Duration::from_secs(15))
@@ -115,7 +120,10 @@ pub fn run() {
                 Arc::clone(&live_share),
             );
             // Rows a crash or a killed process left in `recording` (P1-19), before the first tick.
-            let (reconciled, continued) = dvr.reconcile_interrupted();
+            let (reconciled, continued) = {
+                let _perf = tracing::info_span!("perf.dvr_reconcile").entered();
+                dvr.reconcile_interrupted()
+            };
             if reconciled > 0 {
                 eprintln!("DVR: {reconciled} interrupted recording(s) settled, {continued} continued");
             }
@@ -157,7 +165,7 @@ pub fn run() {
                 creds_cache: Arc::clone(&creds_cache),
                 relay_sessions: Arc::new(crate::relay::RelaySessions::default()),
                 zap_book,
-                jobs,
+                jobs: Arc::clone(&jobs),
             });
 
             let player_for_events = Arc::clone(&player);
@@ -211,103 +219,63 @@ pub fn run() {
                 _ => {}
             });
 
+            // Auto-refresh and VOD freshness run in the backend (P2-06); the renderer only
+            // reloads when `catalog-updated` arrives.
+            {
+                let app_for_updates = app.handle().clone();
+                jobs.on_catalog_updated(move |ev| {
+                    let _ = tauri::Emitter::emit(&app_for_updates, "catalog-updated", ev);
+                });
+            }
             if !installer_setup_mode {
-                let db_for_warm = Arc::clone(&db);
-                let http_for_warm = http;
-                let player_for_warm = Arc::clone(&player);
-                let creds_cache_for_warm = Arc::clone(&creds_cache);
-                tauri::async_runtime::spawn(async move {
-                    tokio::time::sleep(Duration::from_secs(20)).await;
-                    let sources = match tokio::task::spawn_blocking({
-                        let db = Arc::clone(&db_for_warm);
-                        move || db.list_sources()
-                    })
-                    .await
-                    {
-                        Ok(Ok(s)) => s,
-                        _ => return,
+                crate::scheduler::spawn(app.handle().clone());
+            }
+            // Search rows a migration left to refill (P2-21), after the first screen so the
+            // channel list does not wait for them: a Search index job with progress and Cancel.
+            if !installer_setup_mode && db.index_pending() {
+                let db_ix = Arc::clone(&db);
+                let jobs_ix = Arc::clone(&jobs);
+                let player_ix = Arc::clone(&player);
+                let _ = std::thread::Builder::new().name("search-index".into()).spawn(move || {
+                    crate::perf::wait_launch_ready(Duration::from_secs(15));
+                    let t0 = std::time::Instant::now();
+                    let guard = jobs_ix.start("index", "", "TV guide", "Indexing");
+                    let res = {
+                        let _job = crate::jobs::enter(guard.job().clone());
+                        let _perf = tracing::info_span!("perf.index_backfill").entered();
+                        db_ix.run_pending_index()
                     };
-
-                    let now_ms = chrono::Utc::now().timestamp_millis();
-                    const VOD_CACHE_TTL_MS: i64 = 86_400_000;
-
-                    for src in sources {
-                        if !src.is_active || src.source_type != crate::models::SourceType::Xtream {
-                            continue;
-                        }
-                        let creds = {
-                            let cached = creds_cache_for_warm
-                                .read()
-                                .get(&src.id)
-                                .map(|z| z.clone_inner());
-                            if let Some(c) = cached {
-                                Some(c)
-                            } else {
-                                let sid = src.id.clone();
-                                let loaded = tokio::task::spawn_blocking(move || {
-                                    crate::security::vault::load_source_credentials(&sid)
-                                })
-                                .await
-                                .ok()
-                                .and_then(|r| r.ok())
-                                .flatten();
-                                if let Some(ref c) = loaded {
-                                    creds_cache_for_warm.write().insert(
-                                        src.id.clone(),
-                                        ZeroizingSourceCredentials::new(c.clone()),
-                                    );
-                                }
-                                loaded
-                            }
-                        };
-                        let Some(crate::models::SourceCredentials::Xtream(xc)) = creds else {
-                            continue;
-                        };
-
-                        for is_series in [false, true] {
-                            let synced_at = tokio::task::spawn_blocking({
-                                let db = Arc::clone(&db_for_warm);
-                                let sid = src.id.clone();
-                                move || db.get_xtream_vod_cache_synced_at(&sid, is_series)
-                            })
-                            .await
-                            .ok()
-                            .and_then(|r| r.ok())
-                            .flatten();
-
-                            let is_stale = match synced_at {
-                                Some(ts) => now_ms - ts >= VOD_CACHE_TTL_MS,
-                                None => true,
-                            };
-                            if is_stale {
-                                let label = if is_series { "Series" } else { "Movies" };
-                                match crate::parsers::xtream::sync_xtream_vod_cache(
-                                    &http_for_warm,
-                                    Arc::clone(&db_for_warm),
-                                    &src.id,
-                                    &xc,
-                                    &src.user_agent,
-                                    &src.referrer,
-                                    is_series,
-                                    now_ms,
-                                )
-                                .await
-                                {
-                                    Ok((cats, titles)) => {
-                                        player_for_warm.push_log(&format!(
-                                            "Background VOD {} warm for '{}': {} categories, {} titles",
-                                            label, src.name, cats, titles
-                                        ));
-                                    }
-                                    Err(e) => {
-                                        player_for_warm.push_log(&format!(
-                                            "Background VOD {} warm failed for '{}': {}",
-                                            label, src.name, e
-                                        ));
-                                    }
-                                }
-                            }
-                        }
+                    match guard.finish(res) {
+                        Ok(n) => player_ix.push_log(&format!(
+                            "Search index rebuilt after the update: {n} TV guide rows in {:.1} s",
+                            t0.elapsed().as_secs_f64()
+                        )),
+                        Err(e) => player_ix.push_log(&format!(
+                            "Search index rebuild stopped ({e}); it continues at the next start"
+                        )),
+                    }
+                });
+            }
+            // Guide generations left by a crash or a teardown mid-import (listed when the
+            // database opened), deleted in chunks off the start-up path (P2-08).
+            {
+                let db_purge = Arc::clone(&db);
+                let player_purge = Arc::clone(&player);
+                tauri::async_runtime::spawn_blocking(move || {
+                    match db_purge.purge_orphan_epg_gens() {
+                        Ok(0) => {}
+                        Ok(n) => player_purge.push_log(&format!("Removed {n} guide rows left by an unfinished import")),
+                        Err(e) => player_purge.push_log(&format!("Could not remove an unfinished guide import: {e}")),
+                    }
+                    match db_purge.purge_orphan_vod_gens() {
+                        Ok(0) => {}
+                        Ok(n) => player_purge.push_log(&format!("Removed {n} VOD titles left by an unfinished import or cleanup")),
+                        Err(e) => player_purge.push_log(&format!("Could not remove an unfinished VOD import: {e}")),
+                    }
+                    match db_purge.purge_orphan_catalog_gens() {
+                        Ok(0) => {}
+                        Ok(n) => player_purge.push_log(&format!("Removed {n} catalogue rows left by an unfinished refresh or cleanup")),
+                        Err(e) => player_purge.push_log(&format!("Could not remove an unfinished catalogue refresh: {e}")),
                     }
                 });
             }
@@ -316,6 +284,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::is_installer_setup_mode,
+            commands::perf_launch_ready,
             commands::finish_installer_setup,
             commands::list_sources,
             commands::test_xtream_connection_cmd,

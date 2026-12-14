@@ -16,6 +16,10 @@
 //! Cancellation is cooperative: it lands at the next batch boundary (a few hundred rows) or
 //! download chunk. A catalogue replace is one transaction, so a cancelled refresh rolls back
 //! and leaves the previous catalogue; a guide or Xtream VOD import discards its staging.
+//!
+//! Single flight (P2-05): [`JobManager::start_single`] runs at most one job per (kind, variant,
+//! source). A second caller gets a [`Follower`] that waits for the running job's outcome
+//! instead of downloading the same thing again, as IPTVnator's `epg-fetch-queue.ts` does.
 
 use parking_lot::Mutex;
 use serde::Serialize;
@@ -41,6 +45,53 @@ pub enum JobState {
     Cancelled,
 }
 
+/// How a job ended, as a follower sees it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Outcome {
+    pub state: JobState,
+    pub message: Option<String>,
+}
+
+impl Outcome {
+    /// `Ok` for a completed job; a failed job's message as `AppError::Invalid`; `Cancelled`.
+    pub fn into_result(self) -> AppResult<()> {
+        match self.state {
+            JobState::Completed => Ok(()),
+            JobState::Cancelled => Err(AppError::Cancelled),
+            JobState::Failed | JobState::Running => Err(AppError::Invalid(
+                self.message.unwrap_or_else(|| "the sync failed".into()),
+            )),
+        }
+    }
+}
+
+/// The result of [`JobManager::start_single`].
+pub enum Flight {
+    /// No such job was running: the caller runs it.
+    Lead(JobGuard),
+    /// The same job is already running: wait for it with [`Follower::outcome`].
+    Follow(Follower),
+}
+
+pub struct Follower {
+    job_id: u64,
+    rx: tokio::sync::watch::Receiver<Option<Outcome>>,
+}
+
+impl Follower {
+    pub fn job_id(&self) -> u64 {
+        self.job_id
+    }
+
+    /// Waits until the job being followed ends.
+    pub async fn outcome(mut self) -> Outcome {
+        match self.rx.wait_for(|o| o.is_some()).await {
+            Ok(o) => o.clone().expect("checked by wait_for"),
+            Err(_) => Outcome { state: JobState::Failed, message: Some("the job stopped unexpectedly".into()) },
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct JobEvent {
@@ -59,10 +110,24 @@ pub struct JobEvent {
 
 type Sink = Arc<dyn Fn(&JobEvent) -> bool + Send + Sync>;
 
+/// Sent as `catalog-updated` after a refresh, guide import or VOD sync commits (P2-06).
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct CatalogUpdated {
+    pub source_id: String,
+    /// "channels" (catalogue, M3U VOD included), "guide", "movies" or "series".
+    pub kinds: Vec<String>,
+}
+
+type UpdatedSink = Arc<dyn Fn(&CatalogUpdated) + Send + Sync>;
+
 pub struct JobManager {
     next_id: AtomicU64,
     jobs: Mutex<HashMap<u64, Job>>,
+    /// Single-flight jobs by key; an entry is removed when its job ends.
+    flights: Mutex<HashMap<String, Job>>,
     sinks: Mutex<Vec<Sink>>,
+    updated: Mutex<Option<UpdatedSink>>,
     /// Set when the app starts closing: jobs started afterwards begin cancelled.
     closing: AtomicBool,
     me: Weak<JobManager>,
@@ -85,6 +150,9 @@ struct JobInner {
     cancel_notify: tokio::sync::Notify,
     finished: AtomicBool,
     progress: Mutex<Progress>,
+    /// The single-flight key, for jobs started by `start_single`.
+    key: Option<String>,
+    done: tokio::sync::watch::Sender<Option<Outcome>>,
     mgr: Weak<JobManager>,
 }
 
@@ -102,13 +170,41 @@ impl JobManager {
         Arc::new_cyclic(|me| JobManager {
             next_id: AtomicU64::new(1),
             jobs: Mutex::new(HashMap::new()),
+            flights: Mutex::new(HashMap::new()),
             sinks: Mutex::new(Vec::new()),
+            updated: Mutex::new(None),
             closing: AtomicBool::new(false),
             me: me.clone(),
         })
     }
 
     pub fn start(&self, kind: &str, source_id: &str, source_name: &str, phase: &str) -> JobGuard {
+        let job = self.create(kind, source_id, source_name, phase, None);
+        self.announce(&job);
+        JobGuard(job)
+    }
+
+    /// Starts the job unless the same (kind, variant, source) is already running, in which
+    /// case the caller follows the running one (P2-05). `variant` separates jobs of one kind
+    /// that download different things, such as VOD movies and series.
+    pub fn start_single(&self, kind: &str, variant: &str, source_id: &str, source_name: &str, phase: &str) -> Flight {
+        let key = format!("{kind}/{variant}/{source_id}");
+        let job = {
+            let mut flights = self.flights.lock();
+            if let Some(running) = flights.get(&key) {
+                if !running.0.finished.load(Ordering::Acquire) {
+                    return Flight::Follow(Follower { job_id: running.id(), rx: running.0.done.subscribe() });
+                }
+            }
+            let job = self.create(kind, source_id, source_name, phase, Some(key.clone()));
+            flights.insert(key, job.clone());
+            job
+        };
+        self.announce(&job);
+        Flight::Lead(JobGuard(job))
+    }
+
+    fn create(&self, kind: &str, source_id: &str, source_name: &str, phase: &str, key: Option<String>) -> Job {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let job = Job(Arc::new(JobInner {
             id,
@@ -127,15 +223,19 @@ impl JobManager {
                 last_emit: None,
                 pending: false,
             }),
+            key,
+            done: tokio::sync::watch::channel(None).0,
             mgr: self.me.clone(),
         }));
         self.jobs.lock().insert(id, job.clone());
-        {
-            let mut p = job.0.progress.lock();
-            p.last_emit = Some(Instant::now());
-            self.emit(&job.event(&p, JobState::Running, None));
-        }
-        JobGuard(job)
+        job
+    }
+
+    /// Sends a new job's first event (outside the flights lock: a sink may be slow).
+    fn announce(&self, job: &Job) {
+        let mut p = job.0.progress.lock();
+        p.last_emit = Some(Instant::now());
+        self.emit(&job.event(&p, JobState::Running, None));
     }
 
     /// Adds a subscriber and returns the jobs running now, so a late subscriber can draw them.
@@ -192,6 +292,24 @@ impl JobManager {
 
     pub fn running(&self) -> usize {
         self.jobs.lock().len()
+    }
+
+    /// True once the teardown has begun.
+    pub fn is_closing(&self) -> bool {
+        self.closing.load(Ordering::Acquire)
+    }
+
+    /// Where `catalog-updated` goes (the app sets an emitter at start-up).
+    pub fn on_catalog_updated(&self, sink: impl Fn(&CatalogUpdated) + Send + Sync + 'static) {
+        *self.updated.lock() = Some(Arc::new(sink));
+    }
+
+    /// Announces that a source's data changed in a commit (P2-06).
+    pub fn catalog_updated(&self, source_id: &str, kinds: &[&str]) {
+        let sink = self.updated.lock().clone();
+        if let Some(s) = sink {
+            s(&CatalogUpdated { source_id: source_id.to_string(), kinds: kinds.iter().map(|k| k.to_string()).collect() });
+        }
     }
 
     fn emit(&self, ev: &JobEvent) {
@@ -307,9 +425,16 @@ impl Job {
                 p.pending = false;
                 mgr.emit(&self.event(&p, JobState::Running, None));
             }
-            mgr.emit(&self.event(&p, state, message));
+            mgr.emit(&self.event(&p, state, message.clone()));
         }
         mgr.jobs.lock().remove(&self.0.id);
+        if let Some(key) = &self.0.key {
+            let mut flights = mgr.flights.lock();
+            if flights.get(key).map(|j| j.id()) == Some(self.0.id) {
+                flights.remove(key);
+            }
+        }
+        self.0.done.send_replace(Some(Outcome { state, message }));
     }
 
     fn event(&self, p: &Progress, state: JobState, message: Option<String>) -> JobEvent {
@@ -553,6 +678,61 @@ mod tests {
         assert!(later.job().is_cancelled(), "a job queued behind the cancelled one");
         assert!(matches!(later.finish(Ok::<(), AppError>(())), Err(AppError::Cancelled)));
         let _ = running.finish(Ok::<(), AppError>(()));
+    }
+
+    #[tokio::test]
+    async fn a_second_start_of_the_same_job_follows_it_and_gets_its_outcome() {
+        let mgr = JobManager::new();
+        let Flight::Lead(lead) = mgr.start_single("vod", "movies", "s1", "Source", "download") else {
+            panic!("nothing was running")
+        };
+        let Flight::Follow(f1) = mgr.start_single("vod", "movies", "s1", "Source", "download") else {
+            panic!("the same job is running")
+        };
+        assert_eq!(f1.job_id(), lead.job().id());
+        let Flight::Lead(other) = mgr.start_single("vod", "series", "s1", "Source", "download") else {
+            panic!("another variant runs on its own")
+        };
+        let Flight::Lead(other_src) = mgr.start_single("vod", "movies", "s2", "Source 2", "download") else {
+            panic!("another source runs on its own")
+        };
+        assert_eq!(mgr.running(), 3);
+        let waiter = tokio::spawn(f1.outcome());
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!waiter.is_finished(), "the follower waits for the leader");
+        let _ = lead.finish::<()>(Err(AppError::Invalid("HTTP 503".into())));
+        let o = waiter.await.unwrap();
+        assert_eq!(o.state, JobState::Failed);
+        assert!(matches!(o.into_result(), Err(AppError::Invalid(m)) if m.contains("503")));
+        // A follower that arrives after the end gets a new job.
+        assert!(matches!(mgr.start_single("vod", "movies", "s1", "Source", "download"), Flight::Lead(_)));
+        let _ = other.finish(Ok::<(), AppError>(()));
+        let _ = other_src.finish(Ok::<(), AppError>(()));
+    }
+
+    #[tokio::test]
+    async fn followers_see_completed_and_cancelled_and_a_dropped_leader() {
+        let mgr = JobManager::new();
+        for end in ["completed", "cancelled", "dropped"] {
+            let Flight::Lead(lead) = mgr.start_single("catalog", "", "s1", "Source", "download") else { panic!() };
+            let Flight::Follow(f) = mgr.start_single("catalog", "", "s1", "Source", "download") else { panic!() };
+            match end {
+                "completed" => {
+                    let _ = lead.finish(Ok::<(), AppError>(()));
+                    assert!(f.outcome().await.into_result().is_ok());
+                }
+                "cancelled" => {
+                    lead.job().cancel();
+                    let _ = lead.finish(Ok::<(), AppError>(()));
+                    assert!(matches!(f.outcome().await.into_result(), Err(AppError::Cancelled)));
+                }
+                _ => {
+                    drop(lead);
+                    assert_eq!(f.outcome().await.state, JobState::Failed);
+                }
+            }
+        }
+        assert_eq!(mgr.running(), 0);
     }
 
     #[test]

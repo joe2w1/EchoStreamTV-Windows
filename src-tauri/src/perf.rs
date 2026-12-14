@@ -4,7 +4,8 @@
 //! close. Without the variable no subscriber is installed and the spans cost almost nothing.
 //!
 //! Span names: `perf.launch`, `perf.zap`, `perf.search`, `perf.vod_page`, `perf.epg_import`,
-//! `perf.epg_window` (Audit section 2.6).
+//! `perf.epg_window` (Audit section 2.6); start-up adds `perf.db_open`, `perf.migration` (one per
+//! schema step that runs, field `version`) and `perf.dvr_reconcile` (P2-21).
 
 use std::io::Write;
 use std::time::Instant;
@@ -69,6 +70,35 @@ impl<S: Subscriber + for<'a> LookupSpan<'a>> Layer<S> for PerfLayer {
         let mut f = self.out.lock();
         let _ = writeln!(f, "{}", serde_json::Value::Object(line));
     }
+}
+
+/// `perf.launch` with `phase = "ready"` (P2-21): opened by `launch_started` right after `init`,
+/// closed when the renderer first shows the channel list, so it is start to channel list.
+static LAUNCH_READY: Mutex<Option<(Instant, tracing::Span)>> = parking_lot::const_mutex(None);
+
+pub fn launch_started() {
+    *LAUNCH_READY.lock() = Some((Instant::now(), tracing::info_span!("perf.launch", phase = "ready")));
+}
+
+static READY: Mutex<bool> = parking_lot::const_mutex(false);
+static READY_CV: parking_lot::Condvar = parking_lot::Condvar::new();
+
+/// Closes the launch span and wakes `wait_launch_ready`. Returns the milliseconds since
+/// `launch_started` the first time only.
+pub fn launch_ready() -> Option<f64> {
+    *READY.lock() = true;
+    READY_CV.notify_all();
+    let (t0, span) = LAUNCH_READY.lock().take()?;
+    drop(span);
+    Some(t0.elapsed().as_secs_f64() * 1e3)
+}
+
+/// Waits until the renderer has shown the channel list, or `timeout`. Work that can wait for
+/// the first screen (P2-21) starts after it. Returns whether the list was shown.
+pub fn wait_launch_ready(timeout: std::time::Duration) -> bool {
+    let mut ready = READY.lock();
+    READY_CV.wait_while_for(&mut ready, |r| !*r, timeout);
+    *ready
 }
 
 /// Installs the layer when `ECHO_PERF=1`. Call once, first thing in `run()`.

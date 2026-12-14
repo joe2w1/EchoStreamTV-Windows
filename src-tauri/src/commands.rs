@@ -35,7 +35,7 @@ use crate::security::{
     vault::{self, ZeroizingSourceCredentials},
 };
 
-const VOD_CACHE_TTL_MS: i64 = 86_400_000;
+pub(crate) const VOD_CACHE_TTL_MS: i64 = 86_400_000;
 const VOD_DETAILS_CACHE_TTL_MS: i64 = 7 * 86_400_000;
 const EPG_FALLBACK_CACHE_TTL_MS: i64 = 15 * 60_000;
 const MULTIVIEW_STATE_SETTINGS_KEY: &str = "multiview_state_v1";
@@ -126,7 +126,7 @@ impl AppState {
     }
 }
 
-async fn run_blocking<F, T>(f: F) -> AppResult<T>
+pub(crate) async fn run_blocking<F, T>(f: F) -> AppResult<T>
 where
     F: FnOnce() -> AppResult<T> + Send + 'static,
     T: Send + 'static,
@@ -181,6 +181,15 @@ fn host_from_url(raw: &str) -> String {
             })
         })
         .unwrap_or_else(|| "source".into())
+}
+
+/// The renderer has shown the channel list for the first time since launch (P2-21). Closes the
+/// `perf.launch` "ready" span and logs the time once; later calls do nothing.
+#[tauri::command]
+pub fn perf_launch_ready(state: State<'_, AppState>) {
+    if let Some(ms) = crate::perf::launch_ready() {
+        state.player.push_log(&format!("Launch: channel list shown {ms:.0} ms after start"));
+    }
 }
 
 #[tauri::command]
@@ -673,14 +682,27 @@ async fn run_epg_sync_for_source(
         player.push_log(&format!("EPG sync skipped for '{}': empty XMLTV URL", source_name));
         return;
     }
-    // Runs as a job: progress events, and Cancel discards the staged guide (P2-12).
-    let guard = jobs.start("epg", &source_id, &source_name, "Downloading guide");
+    // Runs as a job: progress events, and Cancel discards the staged guide (P2-12). One guide
+    // sync per source at a time (P2-05): a second one started meanwhile is skipped.
+    let guard = match jobs.start_single("epg", "", &source_id, &source_name, "Downloading guide") {
+        crate::jobs::Flight::Lead(g) => g,
+        crate::jobs::Flight::Follow(f) => {
+            player.push_log(&format!(
+                "EPG sync for '{}' is already running (job {}); not starting another",
+                source_name,
+                f.job_id()
+            ));
+            return;
+        }
+    };
     let res = crate::jobs::scope(
         guard.job().clone(),
-        epg_sync_job(http, db, player, source_id, source_name, xmltv_url, user_agent, referrer, now_ms),
+        epg_sync_job(http, db, player, source_id.clone(), source_name, xmltv_url, user_agent, referrer, now_ms),
     )
     .await;
-    let _ = guard.finish(res);
+    if guard.finish(res).is_ok() {
+        jobs.catalog_updated(&source_id, &["guide"]);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -755,16 +777,22 @@ async fn epg_sync_job(
     let sid = source_id.clone();
     let db_for_epg = Arc::clone(&db);
 
-    // Stage the new guide and swap it in only after the whole download parsed; a failed
-    // download keeps the previous guide (P1-01).
-    let parse_res = run_blocking(move || {
-        db_for_epg.begin_epg_stage(&sid)?;
-        xmltv::parse_xmltv_stream(&sid, reader, &allowed, win_start, win_end, 5000, |batch| {
+    // Write the new guide as a new generation and make it the guide only after the whole
+    // download parsed; until then every read shows the previous one, and a failed download
+    // keeps it (P1-01, P2-08).
+    let staged = run_blocking(move || {
+        let gen = db_for_epg.begin_epg_stage(&sid)?;
+        let res = xmltv::parse_xmltv_stream(&sid, reader, &allowed, win_start, win_end, 5000, |batch| {
             crate::jobs::check()?; // Cancel lands between batches
-            db_for_epg.stage_epg_batch(batch)
-        })
+            db_for_epg.stage_epg_batch(gen, batch)
+        });
+        Ok((gen, res))
     })
     .await;
+    let (gen, parse_res) = match staged {
+        Ok((gen, res)) => (Some(gen), res),
+        Err(e) => (None, Err(e)),
+    };
 
     let pump_res = pump_handle.await;
     let pump_err = match pump_res {
@@ -785,20 +813,55 @@ async fn epg_sync_job(
             }
             let db_c = Arc::clone(&db);
             let sid_c = source_id.clone();
-            run_blocking(move || db_c.commit_epg_stage(&sid_c).map(|_| count)).await
+            let gen = gen.expect("a parsed import has a generation");
+            match run_blocking(move || db_c.flip_epg_stage(&sid_c, gen)).await {
+                Ok(None) => Ok(0),
+                Ok(Some(old)) => {
+                    // The new guide shows from here; removing the old one is housekeeping
+                    // (P2-08). It is not cancelled; if the app closes first, the next start
+                    // finishes it.
+                    player.push_log(&format!("EPG synced for '{}': {} programs", source_name, count));
+                    if let Some(j) = crate::jobs::current() {
+                        j.phase("Removing the old guide", 0);
+                    }
+                    let t0 = std::time::Instant::now();
+                    let db_c = Arc::clone(&db);
+                    let sid_c = source_id.clone();
+                    match run_blocking(move || db_c.delete_epg_gen(&sid_c, old)).await {
+                        Ok(n) => player.push_log(&format!(
+                            "EPG cleanup for '{}': removed {} old programmes in {} ms",
+                            source_name,
+                            n,
+                            t0.elapsed().as_millis()
+                        )),
+                        Err(e) => player.push_log(&format!(
+                            "EPG cleanup for '{}' stopped: {} (the next start finishes it)",
+                            source_name, e
+                        )),
+                    }
+                    Ok(count.max(1))
+                }
+                Err(e) => Err(e),
+            }
         }
         Err(e) => {
-            let db_c = Arc::clone(&db);
-            let sid_c = source_id.clone();
-            let _ = run_blocking(move || db_c.discard_epg_stage(&sid_c)).await;
+            if let Some(gen) = gen {
+                let db_c = Arc::clone(&db);
+                let sid_c = source_id.clone();
+                let _ = run_blocking(move || db_c.discard_epg_stage(&sid_c, gen)).await;
+            }
             Err(e)
         }
     };
     match parse_res {
-        Ok(count) => {
-            player.push_log(&format!("EPG synced for '{}': {} programs", source_name, count));
-            Ok(count)
+        Ok(0) => {
+            player.push_log(&format!(
+                "EPG sync for '{}' found no programmes for its channels; kept the previous guide",
+                source_name
+            ));
+            Ok(0)
         }
+        Ok(count) => Ok(count), // logged at the flip
         Err(e) => {
             if crate::jobs::check().is_err() {
                 player.push_log(&format!("EPG sync cancelled for '{}'; kept the previous guide", source_name));
@@ -890,6 +953,204 @@ fn spawn_background_epg_sync(
     });
 }
 
+/// What [`sync_vod_single`] did.
+pub(crate) enum VodSyncRun {
+    /// This call ran the sync: categories and titles stored.
+    Synced(usize, usize),
+    /// The same sync was already running; this call waited for it.
+    Joined(crate::jobs::Outcome),
+}
+
+/// The one way to sync an Xtream VOD list (P2-05): at most one sync per (source, movies or
+/// series) runs at a time, as a job with progress and Cancel (P2-12). A second caller waits
+/// for the running sync instead of downloading the list again.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn sync_vod_single(
+    jobs: &Arc<crate::jobs::JobManager>,
+    http: &Client,
+    db: Arc<Database>,
+    player: &Arc<PlayerManager>,
+    source_id: &str,
+    source_name: &str,
+    creds: &XtreamCredentials,
+    user_agent: &str,
+    referrer: &str,
+    is_series: bool,
+    now_ms: i64,
+) -> AppResult<VodSyncRun> {
+    let (variant, phase) = if is_series { ("series", "Downloading series") } else { ("movies", "Downloading movies") };
+    match jobs.start_single("vod", variant, source_id, source_name, phase) {
+        crate::jobs::Flight::Follow(f) => Ok(VodSyncRun::Joined(f.outcome().await)),
+        crate::jobs::Flight::Lead(guard) => {
+            let (res, stale_gen) = crate::jobs::scope(
+                guard.job().clone(),
+                xtream::sync_xtream_vod_cache(http, Arc::clone(&db), source_id, creds, user_agent, referrer, is_series, now_ms),
+            )
+            .await;
+            let res = guard.finish(res);
+            if res.is_ok() {
+                jobs.catalog_updated(source_id, &[variant]);
+            }
+            if let Some(gen) = stale_gen {
+                spawn_vod_cleanup(db, Arc::clone(player), source_id, source_name, is_series, gen);
+            }
+            res.map(|(cats, titles)| VodSyncRun::Synced(cats, titles))
+        }
+    }
+}
+
+/// The refresh log line for a catalogue save (P2-22): the new catalogue is shown after one short
+/// transaction; the longest writer transaction is what a toggle or a zap could wait behind.
+fn catalog_save_log(name: &str, saved: &crate::db::sqlite::CatalogWriteStats) -> String {
+    let tail = if saved.cleanup_incomplete { "; the old rows' removal stopped (the next start finishes it)" } else { "" };
+    format!(
+        "Catalogue saved for '{}': shown after {:.0} ms, {} writer transactions, longest {:.0} ms; removed {} old rows in {:.0} ms total{}",
+        name, saved.shown_after_ms, saved.transactions, saved.longest_tx_ms, saved.removed, saved.total_ms, tail
+    )
+}
+
+/// Deletes a VOD generation nobody reads any more (the list a sync replaced, or a failed or
+/// cancelled import) after the sync has ended, so nobody waiting for the sync waits for it
+/// too (P2-09). A teardown stops it; the next start finishes it.
+fn spawn_vod_cleanup(
+    db: Arc<Database>,
+    player: Arc<PlayerManager>,
+    source_id: &str,
+    source_name: &str,
+    is_series: bool,
+    gen: i64,
+) {
+    let (source_id, source_name) = (source_id.to_string(), source_name.to_string());
+    let label = if is_series { "Series" } else { "Movies" };
+    tauri::async_runtime::spawn_blocking(move || {
+        let t0 = std::time::Instant::now();
+        match db.delete_xtream_vod_gen(&source_id, is_series, gen) {
+            Ok(n) => player.push_log(&format!(
+                "VOD {label} cleanup for '{source_name}': removed {n} titles in {} ms",
+                t0.elapsed().as_millis()
+            )),
+            Err(e) => player.push_log(&format!(
+                "VOD {label} cleanup for '{source_name}' stopped: {e} (the next start finishes it)"
+            )),
+        }
+    });
+}
+
+/// For the VOD commands: syncs a stale list through [`sync_vod_single`], waiting for a sync
+/// already running; errors as the command's own.
+async fn sync_stale_vod_for_command(
+    state: &AppState,
+    source_id: &str,
+    creds: &XtreamCredentials,
+    is_series: bool,
+    now_ms: i64,
+) -> AppResult<()> {
+    let db = Arc::clone(&state.db);
+    let sid = source_id.to_string();
+    let src = run_blocking(move || db.get_source_by_id(&sid)).await?;
+    let (name, ua, rf) = src
+        .map(|s| (s.name, s.user_agent, s.referrer))
+        .unwrap_or_else(|| (source_id.to_string(), String::new(), String::new()));
+    match sync_vod_single(
+        &state.jobs,
+        &state.http,
+        Arc::clone(&state.db),
+        &state.player,
+        source_id,
+        &name,
+        creds,
+        &ua,
+        &rf,
+        is_series,
+        now_ms,
+    )
+    .await?
+    {
+        VodSyncRun::Synced(..) => Ok(()),
+        VodSyncRun::Joined(outcome) => outcome.into_result(),
+    }
+}
+
+/// When an Xtream VOD list can be shown (P2-07): a fresh list at once; a stale list that has
+/// titles at once too, while a background sync refreshes it (its `catalog-updated` reloads the
+/// open page); a list never synced, or empty, waits for the sync. Returns whether the titles
+/// served are stale.
+async fn serve_xtream_vod(
+    state: &AppState,
+    source_id: &str,
+    creds: &XtreamCredentials,
+    is_series: bool,
+) -> AppResult<bool> {
+    let now_ms = Utc::now().timestamp_millis();
+    let db = Arc::clone(&state.db);
+    let sid = source_id.to_string();
+    let (synced_at, has_titles) = run_blocking(move || {
+        Ok((db.get_xtream_vod_cache_synced_at(&sid, is_series)?, db.has_xtream_vod_titles(&sid, is_series)?))
+    })
+    .await?;
+    if synced_at.is_some_and(|ts| now_ms - ts < VOD_CACHE_TTL_MS) {
+        return Ok(false);
+    }
+    if !has_titles {
+        sync_stale_vod_for_command(state, source_id, creds, is_series, now_ms).await?;
+        return Ok(false);
+    }
+    spawn_background_vod_sync(state, source_id, creds, is_series);
+    Ok(true)
+}
+
+/// Starts the sync of a stale VOD list behind a page already shown (P2-07), through P2-05's single
+/// flight (a running sync is joined, not repeated). A list tried in the last
+/// [`crate::scheduler::RETRY_BACKOFF`] is not tried again from here: a provider that is down, or
+/// a sync the user cancelled, is not retried on every page; the scheduler keeps its own backoff.
+fn spawn_background_vod_sync(state: &AppState, source_id: &str, creds: &XtreamCredentials, is_series: bool) {
+    static TRIED: std::sync::OnceLock<parking_lot::Mutex<HashMap<(String, bool), std::time::Instant>>> =
+        std::sync::OnceLock::new();
+    {
+        let mut tried = TRIED.get_or_init(Default::default).lock();
+        let key = (source_id.to_string(), is_series);
+        if tried.get(&key).is_some_and(|t| t.elapsed() < crate::scheduler::RETRY_BACKOFF) {
+            return;
+        }
+        tried.insert(key, std::time::Instant::now());
+    }
+    let (jobs, http, db, player) =
+        (Arc::clone(&state.jobs), state.http.clone(), Arc::clone(&state.db), Arc::clone(&state.player));
+    let (source_id, creds) = (source_id.to_string(), creds.clone());
+    tauri::async_runtime::spawn(async move {
+        let db2 = Arc::clone(&db);
+        let sid = source_id.clone();
+        let src = run_blocking(move || db2.get_source_by_id(&sid)).await.ok().flatten();
+        let (name, ua, rf) = src
+            .map(|s| (s.name, s.user_agent, s.referrer))
+            .unwrap_or_else(|| (source_id.clone(), String::new(), String::new()));
+        let label = if is_series { "series" } else { "movies" };
+        let res = sync_vod_single(
+            &jobs,
+            &http,
+            db,
+            &player,
+            &source_id,
+            &name,
+            &creds,
+            &ua,
+            &rf,
+            is_series,
+            Utc::now().timestamp_millis(),
+        )
+        .await;
+        match res {
+            Ok(VodSyncRun::Synced(cats, titles)) => player.push_log(&format!(
+                "VOD {label} list for '{name}' was stale and was shown; refreshed in the background: {cats} categories, {titles} titles"
+            )),
+            Ok(VodSyncRun::Joined(_)) => {}
+            Err(e) => player.push_log(&format!(
+                "VOD {label} list for '{name}' was stale and was shown; its background refresh failed: {e}"
+            )),
+        }
+    });
+}
+
 fn spawn_background_xtream_post_sync(
     jobs: Arc<crate::jobs::JobManager>,
     http: Client,
@@ -920,22 +1181,31 @@ fn spawn_background_xtream_post_sync(
 
         for is_series in [false, true] {
             let label = if is_series { "Series" } else { "Movies" };
-            let guard = jobs.start("vod", &source_id, &source_name, &format!("Downloading {}", label.to_lowercase()));
-            let res = crate::jobs::scope(
-                guard.job().clone(),
-                xtream::sync_xtream_vod_cache(
-                    &http,
-                    Arc::clone(&db),
-                    &source_id,
-                    &creds,
-                    &user_agent,
-                    &referrer,
-                    is_series,
-                    now_ms,
-                ),
+            let res = sync_vod_single(
+                &jobs,
+                &http,
+                Arc::clone(&db),
+                &player,
+                &source_id,
+                &source_name,
+                &creds,
+                &user_agent,
+                &referrer,
+                is_series,
+                now_ms,
             )
             .await;
-            match guard.finish(res) {
+            match res {
+                Ok(VodSyncRun::Joined(outcome)) => {
+                    // Whoever started that sync reports its result.
+                    player.push_log(&format!(
+                        "VOD {} sync for '{}' was already running; it ended {:?}",
+                        label, source_name, outcome.state
+                    ));
+                    if outcome.state == crate::jobs::JobState::Cancelled {
+                        break;
+                    }
+                }
                 Err(AppError::Cancelled) => {
                     player.push_log(&format!(
                         "VOD {} sync cancelled for '{}'; kept the previous list",
@@ -943,7 +1213,7 @@ fn spawn_background_xtream_post_sync(
                     ));
                     break; // a cancelled VOD sync stops this source's remaining VOD sync
                 }
-                Ok((cats, titles)) => {
+                Ok(VodSyncRun::Synced(cats, titles)) => {
                     player.push_log(&format!(
                         "VOD {} cache synced for '{}': {} categories, {} titles",
                         label, source_name, cats, titles
@@ -960,7 +1230,7 @@ fn spawn_background_xtream_post_sync(
     });
 }
 
-async fn refresh_source_catalog_inner(
+pub(crate) async fn refresh_source_catalog_inner(
     state: &AppState,
     source_id: &str,
 ) -> AppResult<SourceSummary> {
@@ -991,12 +1261,35 @@ async fn refresh_source_catalog_inner(
     };
     // The rest runs as a job: progress events, and Cancel stops it at the next batch with the
     // previous catalogue intact (P2-12).
-    let guard = state.jobs.start("catalog", source_id, &src.name, "Downloading");
+    // One refresh per source at a time (P2-05): a second caller (a double click, the
+    // auto-refresh) waits for the running one and returns its result.
+    let guard = match state.jobs.start_single("catalog", "", source_id, &src.name, "Downloading") {
+        crate::jobs::Flight::Lead(g) => g,
+        crate::jobs::Flight::Follow(f) => {
+            state.player.push_log(&format!(
+                "Source refresh for '{}' is already running (job {}); waiting for it",
+                src.name,
+                f.job_id()
+            ));
+            f.outcome().await.into_result()?;
+            let db = Arc::clone(&state.db);
+            let sid = source_id.to_string();
+            return run_blocking(move || {
+                db.get_source_by_id(&sid)?
+                    .ok_or_else(|| AppError::Invalid("Source not found".into()))
+            })
+            .await;
+        }
+    };
     let res = crate::jobs::scope(guard.job().clone(), refresh_catalog_job(state, source_id, src, creds)).await;
     if matches!(res, Err(AppError::Cancelled)) || guard.job().is_cancelled() {
         state.player.push_log(&format!("Source refresh cancelled for {source_id}; kept the previous catalog"));
     }
-    guard.finish(res)
+    let res = guard.finish(res);
+    if res.is_ok() {
+        state.jobs.catalog_updated(source_id, &["channels"]);
+    }
+    res
 }
 
 async fn refresh_catalog_job(
@@ -1037,8 +1330,8 @@ async fn refresh_catalog_job(
                     let expiry_epoch = test_res.expiry_epoch;
                     let max_connections = test_res.max_connections;
                     let server_offset_sec = test_res.server_offset_sec;
-                    if let Err(e) = run_blocking(move || {
-                        db.replace_catalog(&sid, &groups, &channels, now_ms)?;
+                    let saved = match run_blocking(move || {
+                        let saved = db.replace_catalog(&sid, &groups, &channels, now_ms)?;
                         db.update_source_epg_flag(&sid, true)?;
                         if should_update_account {
                             db.update_source_account_info(
@@ -1048,15 +1341,19 @@ async fn refresh_catalog_job(
                                 server_offset_sec,
                             )?;
                         }
-                        Ok(())
+                        Ok(saved)
                     })
                     .await
                     {
-                        state
-                            .player
-                            .push_log(&format!("Xtream DB save failed for '{}': {}", src.name, e));
-                        return Err(e);
-                    }
+                        Ok(saved) => saved,
+                        Err(e) => {
+                            state
+                                .player
+                                .push_log(&format!("Xtream DB save failed for '{}': {}", src.name, e));
+                            return Err(e);
+                        }
+                    };
+                    state.player.push_log(&catalog_save_log(&src.name, &saved));
 
                     state.player.push_log(&format!(
                         "Synced Xtream '{}': {} groups, {} channels",
@@ -1171,7 +1468,7 @@ async fn refresh_catalog_job(
             let (grp_cnt, ch_cnt, vod_cnt) = (groups.len(), channels.len(), vod_items.len());
             let db = Arc::clone(&state.db);
             let sid = source_id.to_string();
-            run_blocking(move || {
+            let saved = run_blocking(move || {
                 db.replace_m3u_catalog_and_vod(&sid, &groups, &channels, &vod_items, now_ms, has_epg)
             })
             .await
@@ -1181,6 +1478,7 @@ async fn refresh_catalog_job(
                     .push_log(&format!("M3U save failed for '{}': {}", src.name, e));
                 e
             })?;
+            state.player.push_log(&catalog_save_log(&src.name, &saved));
 
             if let Some(ref xc) = derived_xc {
                 let test_res = xtream::test_xtream_connection_with_headers(
@@ -2459,32 +2757,7 @@ pub async fn fetch_vod_categories_cmd(
     let creds = state.get_credentials_async(&source_id).await?;
     match creds {
         SourceCredentials::Xtream(xc) => {
-            let now_ms = Utc::now().timestamp_millis();
-            let db = Arc::clone(&state.db);
-            let sid = source_id.clone();
-            let synced_at =
-                run_blocking(move || db.get_xtream_vod_cache_synced_at(&sid, is_series)).await?;
-            let is_fresh = synced_at.is_some_and(|ts| now_ms - ts < VOD_CACHE_TTL_MS);
-
-            if !is_fresh {
-                let db = Arc::clone(&state.db);
-                let sid = source_id.clone();
-                let src = run_blocking(move || db.get_source_by_id(&sid)).await?;
-                let (ua, rf) = src
-                    .map(|s| (s.user_agent, s.referrer))
-                    .unwrap_or_default();
-                xtream::sync_xtream_vod_cache(
-                    &state.http,
-                    Arc::clone(&state.db),
-                    &source_id,
-                    &xc,
-                    &ua,
-                    &rf,
-                    is_series,
-                    now_ms,
-                )
-                .await?;
-            }
+            serve_xtream_vod(&state, &source_id, &xc, is_series).await?;
 
             let db = Arc::clone(&state.db);
             run_blocking(move || db.list_xtream_vod_categories(&source_id, is_series)).await
@@ -2506,32 +2779,7 @@ pub async fn fetch_vod_titles_cmd(
     let creds = state.get_credentials_async(&source_id).await?;
     match creds {
         SourceCredentials::Xtream(xc) => {
-            let now_ms = Utc::now().timestamp_millis();
-            let db = Arc::clone(&state.db);
-            let sid = source_id.clone();
-            let synced_at =
-                run_blocking(move || db.get_xtream_vod_cache_synced_at(&sid, is_series)).await?;
-            let is_fresh = synced_at.is_some_and(|ts| now_ms - ts < VOD_CACHE_TTL_MS);
-
-            if !is_fresh {
-                let db = Arc::clone(&state.db);
-                let sid = source_id.clone();
-                let src = run_blocking(move || db.get_source_by_id(&sid)).await?;
-                let (ua, rf) = src
-                    .map(|s| (s.user_agent, s.referrer))
-                    .unwrap_or_default();
-                xtream::sync_xtream_vod_cache(
-                    &state.http,
-                    Arc::clone(&state.db),
-                    &source_id,
-                    &xc,
-                    &ua,
-                    &rf,
-                    is_series,
-                    now_ms,
-                )
-                .await?;
-            }
+            serve_xtream_vod(&state, &source_id, &xc, is_series).await?;
 
             let db = Arc::clone(&state.db);
             run_blocking(move || db.list_xtream_vod_titles(&source_id, &category_id, is_series))
@@ -3482,32 +3730,7 @@ pub async fn fetch_vod_titles_filtered_cmd(
     let creds = state.get_credentials_async(&source_id).await?;
     match creds {
         SourceCredentials::Xtream(xc) => {
-            let now_ms = Utc::now().timestamp_millis();
-            let db = Arc::clone(&state.db);
-            let sid = source_id.clone();
-            let synced_at =
-                run_blocking(move || db.get_xtream_vod_cache_synced_at(&sid, is_series)).await?;
-            let is_fresh = synced_at.is_some_and(|ts| now_ms - ts < VOD_CACHE_TTL_MS);
-
-            if !is_fresh {
-                let db = Arc::clone(&state.db);
-                let sid = source_id.clone();
-                let src = run_blocking(move || db.get_source_by_id(&sid)).await?;
-                let (ua, rf) = src
-                    .map(|s| (s.user_agent, s.referrer))
-                    .unwrap_or_default();
-                xtream::sync_xtream_vod_cache(
-                    &state.http,
-                    Arc::clone(&state.db),
-                    &source_id,
-                    &xc,
-                    &ua,
-                    &rf,
-                    is_series,
-                    now_ms,
-                )
-                .await?;
-            }
+            let stale = serve_xtream_vod(&state, &source_id, &xc, is_series).await?;
 
             let db = Arc::clone(&state.db);
             run_blocking(move || {
@@ -3523,6 +3746,7 @@ pub async fn fetch_vod_titles_filtered_cmd(
                 )
             })
             .await
+            .map(|page| VodTitlePage { stale, ..page })
         }
         SourceCredentials::M3u(_) => {
             let db = Arc::clone(&state.db);

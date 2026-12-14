@@ -182,6 +182,8 @@ export function createVodView(): VodViewHandle {
   let lastPrimarySourceId = "";
   let searchQuery = "";
   let loadingMore = false;
+  /** The shown list is stale and a background sync is refreshing it (P2-07). */
+  let titlesStale = false;
 
   const header = el("div", "panel-header");
   const left = el("div");
@@ -311,10 +313,10 @@ export function createVodView(): VodViewHandle {
 
   const updateBrowseSubtitle = (src: SourceSummary) => {
     const label = isSeriesMode() ? "Series" : "Movies";
-    subtitle.textContent = `${label} · ${src.name} (${src.sourceType.toUpperCase()}) · Showing ${titles.length} of ${totalTitles}`;
+    subtitle.textContent = `${label} · ${src.name} (${src.sourceType.toUpperCase()}) · Showing ${titles.length} of ${totalTitles}${titlesStale ? " · Updating…" : ""}`;
   };
 
-  const fetchTitlePage = async (offset: number) => {
+  const fetchTitlePage = async (offset: number, limit = PAGE_LIMIT) => {
     const src = resolveSelectedSource();
     if (!src) return;
     const page = await api.fetchVodTitlesFiltered(
@@ -323,11 +325,12 @@ export function createVodView(): VodViewHandle {
       isSeriesMode(),
       effectiveLangFilter(),
       sortBy,
-      PAGE_LIMIT,
+      limit,
       offset,
     );
     titles = offset === 0 ? page.items : [...titles, ...page.items];
     totalTitles = page.total;
+    titlesStale = !!page.stale;
     updateBrowseSubtitle(src);
     renderTitles();
   };
@@ -392,6 +395,41 @@ export function createVodView(): VodViewHandle {
       showToast(`VOD load error: ${err}`, "warn");
     }
   };
+
+  // P2-07: a stale list is shown at once while it syncs. When the sync commits, the open page is
+  // re-read in place: the titles already loaded stay loaded and the scroll position is kept.
+  let refreshing = false;
+  const refreshInPlace = async () => {
+    const src = resolveSelectedSource();
+    if (!src || src.id !== loadedSourceId || refreshing) return;
+    refreshing = true;
+    const top = grid.scrollTop;
+    try {
+      const [cats, langs] = await Promise.all([
+        api.fetchVodCategories(src.id, isSeriesMode()),
+        api.listVodLanguages(src.id, isSeriesMode()),
+      ]);
+      categories = cats;
+      languages = langs;
+      if (selectedCatId !== "all" && !cats.some((c) => c.id === selectedCatId)) selectedCatId = "all";
+      renderLanguageOptions();
+      renderCategories();
+      await fetchTitlePage(0, Math.max(PAGE_LIMIT, titles.length));
+      grid.scrollTop = top;
+    } catch {
+      // keep the list shown
+    } finally {
+      refreshing = false;
+    }
+  };
+  void api.onCatalogUpdated((ev) => {
+    if (!isBrowseMode() || store.get().activeView !== "vod" || ev.sourceId !== loadedSourceId) return;
+    const src = resolveSelectedSource();
+    const kind = isSeriesMode() ? "series" : "movies";
+    if (ev.kinds.includes(kind) || (src?.sourceType === "m3u" && ev.kinds.includes("channels"))) {
+      void refreshInPlace();
+    }
+  });
 
   const renderTitles = () => {
     resetImagesIn(grid);

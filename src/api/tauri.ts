@@ -9,6 +9,7 @@ import type {
   ConnectionTestResult,
   DisplaySettings,
   JobEvent,
+  CatalogUpdated,
   EditSessionInfo,
   EpgProgram,
   MultiViewPersistedState,
@@ -41,6 +42,7 @@ import type {
 
 export const api = {
   isInstallerSetupMode: () => invoke<boolean>("is_installer_setup_mode"),
+  perfLaunchReady: () => invoke<void>("perf_launch_ready"),
   finishInstallerSetup: () => invoke<void>("finish_installer_setup"),
 
   listSources: () => invoke<SourceSummary[]>("list_sources"),
@@ -278,6 +280,9 @@ export const api = {
     listen<PlayerTelemetry>("player-telemetry", (ev) => cb(ev.payload)),
   onSyncProblem: (cb: (message: string) => void): Promise<UnlistenFn> =>
     listen<string>("sync-problem", (ev) => cb(ev.payload)),
+  /** A source's data changed in a commit; the backend scheduler refreshes sources (P2-06). */
+  onCatalogUpdated: (cb: (ev: CatalogUpdated) => void): Promise<UnlistenFn> =>
+    listen<CatalogUpdated>("catalog-updated", (ev) => cb(ev.payload)),
   onMultiviewStatus: (cb: (slots: MultiViewSlotStatusInfo[]) => void): Promise<UnlistenFn> =>
     listen<MultiViewSlotStatusInfo[]>("multiview-status", (ev) => cb(ev.payload)),
 

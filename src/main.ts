@@ -259,6 +259,8 @@ async function boot(): Promise<void> {
   };
 
   await store.reloadCatalogData();
+  // Launch time (P2-21): the backend closes its `perf.launch` span once the list has painted.
+  requestAnimationFrame(() => requestAnimationFrame(() => void api.perfLaunchReady().catch(() => {})));
   maybeWarnAccountExpiry();
 
   // An unreadable database key is reported, never replaced silently (P1-22).
@@ -281,35 +283,32 @@ async function boot(): Promise<void> {
     })
     .catch(() => {});
 
-  let refreshInFlight = false;
-  const runAutoRefreshIfNeeded = async (forceCheckInitial: boolean) => {
-    if (refreshInFlight) return;
-    const cur = store.get();
-    const hours = cur.display.autoRefreshHours;
-    const now = Date.now();
-    const staleSources = cur.sources.filter((src) => {
-      if (!src.isActive) return false;
-      if (forceCheckInitial && (src.lastSyncMs === 0 || (src.channelCount === 0 && src.vodCount === 0))) return true;
-      if (hours > 0 && now - src.lastSyncMs > hours * 3600_000) return true;
-      return false;
-    });
-    if (!staleSources.length) return;
-    refreshInFlight = true;
-    try {
-      for (const src of staleSources) {
-        try {
-          await api.refreshSourceCatalog(src.id);
-        } catch {
-          // ignore background refresh failures
-        }
+  // The backend refreshes stale sources on its own schedule (P2-06); the renderer reloads when
+  // a commit is announced. Updates arriving together are merged, and one already covered by a
+  // reload that started after it (a manual refresh reloads itself) is skipped.
+  {
+    let pending = new Set<string>();
+    let firstAt = 0;
+    let timer = 0;
+    const apply = async () => {
+      timer = 0;
+      const kinds = pending;
+      const since = firstAt;
+      pending = new Set();
+      if (store.lastCatalogReloadAt >= since) return;
+      if (kinds.has("channels")) {
+        await store.reloadCatalogData();
+        maybeWarnAccountExpiry();
+      } else {
+        store.set({ sources: await api.listSources() });
       }
-      await store.reloadCatalogData();
-      maybeWarnAccountExpiry();
-    } finally {
-      refreshInFlight = false;
-    }
-  };
-  window.setTimeout(() => void runAutoRefreshIfNeeded(true), 20_000);
+    };
+    void api.onCatalogUpdated((ev) => {
+      if (!pending.size) firstAt = Date.now();
+      ev.kinds.forEach((k) => pending.add(k));
+      if (!timer) timer = window.setTimeout(() => void apply().catch(() => {}), 750);
+    });
+  }
 
   if (store.get().sources.length === 0) {
     root.appendChild(
@@ -769,7 +768,6 @@ async function boot(): Promise<void> {
   };
 
   // Reminder, Sleep Timer, Inactivity & Auto-Refresh scheduler (every 1s; auto-refresh throttled to 15s)
-  let lastAutoRefreshCheckAt = 0;
   window.setInterval(async () => {
     const now = Date.now();
     const cur = store.get();
@@ -820,16 +818,6 @@ async function boot(): Promise<void> {
       }
     }
 
-    if (now - lastAutoRefreshCheckAt >= 15_000) {
-      lastAutoRefreshCheckAt = now;
-      if (
-        !cur.drawerOpen &&
-        cur.modalStack.length === 0 &&
-        (cur.activeView === "live" || now - lastInteractionAt >= 60_000)
-      ) {
-        void runAutoRefreshIfNeeded(false);
-      }
-    }
   }, 1000);
 }
 

@@ -444,6 +444,10 @@ pub struct VodLanguageCount {
 pub struct VodTitlePage {
     pub items: Vec<VodTitle>,
     pub total: usize,
+    /// The list is older than its refresh interval and a background sync is refreshing it
+    /// (P2-07); `catalog-updated` follows when it commits.
+    #[serde(default)]
+    pub stale: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -492,6 +496,9 @@ pub struct UnifiedSearchResults {
     pub movies: Vec<VodSearchHit>,
     pub series: Vec<VodSearchHit>,
     pub programs: Vec<EpgSearchHit>,
+    /// The guide's search rows are still being refilled after an update (P2-21).
+    #[serde(default)]
+    pub indexing: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
