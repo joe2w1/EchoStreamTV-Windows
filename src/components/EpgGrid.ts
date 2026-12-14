@@ -4,6 +4,7 @@ import type { ChannelItem, EpgProgram } from "../types";
 import { clear, el, formatTime, showToast } from "../utils/dom";
 import { promptParentalPin } from "./PinModal";
 import { isCancelledError } from "../state/jobs";
+import { cachedFallback, clearFallbacks, inViewFirst, onFallback, wantFallbacks, type FallbackRequest } from "../state/epgFallbackQueue";
 
 const getRowHeight = () => Math.max(62, Math.round(62 * Math.max(1, store.get().display.textScale || 1)));
 const WINDOW_HOURS = 6;
@@ -102,8 +103,6 @@ export function createEpgGrid(onTuneChannel: (id: string) => void): HTMLElement 
   let windowStartMs = Math.floor(Date.now() / 1800_000) * 1800_000 - 3600_000;
   let filteredChannels: ChannelItem[] = [];
   const byTvg = new Map<string, EpgProgram[]>();
-  const fallbackCache = new Map<string, EpgProgram[]>();
-  const fallbackInFlight = new Set<string>();
 
   let storeDebounceTimer: number | null = null;
   let scrollFetchTimer: number | null = null;
@@ -169,7 +168,7 @@ export function createEpgGrid(onTuneChannel: (id: string) => void): HTMLElement 
         await api.refreshSourceCatalog(src.id);
       }
       byTvg.clear();
-      fallbackCache.clear();
+      clearFallbacks();
       await store.reloadCatalogData();
       await renderGrid(true);
       showToast("TV guide & channels refreshed", "ok");
@@ -457,7 +456,7 @@ export function createEpgGrid(onTuneChannel: (id: string) => void): HTMLElement 
       (provKey ? byTvg.get(provKey) : undefined) ??
       (dispKey ? byTvg.get(dispKey) : undefined);
     if (xmltv && xmltv.length > 0) return xmltv;
-    return fallbackCache.get(`${ch.id}:${windowStartMs}:${endMs}`) ?? [];
+    return cachedFallback({ channelId: ch.id, mode: "table", fromMs: windowStartMs, toMs: endMs }) ?? [];
   };
 
   // Rows on screen, by list index (P3-06): a vertical scroll keeps the rows still in range and
@@ -664,11 +663,11 @@ export function createEpgGrid(onTuneChannel: (id: string) => void): HTMLElement 
   };
 
   const fetchVisibleEpg = async (version: number) => {
-    if (filteredChannels.length === 0) return;
+    if (filteredChannels.length === 0) return wantFallbacks("guide", []);
     const s = store.get();
     const { startIdx, endIdx } = getVisibleRange();
     const visible = filteredChannels.slice(startIdx, endIdx + 1);
-    if (visible.length === 0) return;
+    if (visible.length === 0) return wantFallbacks("guide", []);
 
     const startMs = windowStartMs;
     const endMs = startMs + WINDOW_HOURS * 3600_000;
@@ -708,10 +707,14 @@ export function createEpgGrid(onTuneChannel: (id: string) => void): HTMLElement 
       }
     }
 
-    // Xtream get_simple_data_table fallback for visible Xtream channels missing XMLTV
-    const missingXtream = visible.filter((ch) => {
+    // Xtream get_simple_data_table fallback for the shown Xtream channels with no XMLTV, through
+    // the queue shared with the Quick Guide (P3-08): two calls at a time, 200 ms apart, and
+    // channels scrolled away before their turn are not asked for. Answers redraw the rows.
+    const missingXtream: FallbackRequest[] = [];
+    const firstInView = Math.floor(gridScroll.scrollTop / getRowHeight()) - startIdx;
+    for (const ch of inViewFirst(visible, firstInView)) {
       const src = sourceById.get(ch.sourceId);
-      if (src?.sourceType !== "xtream") return false;
+      if (src?.sourceType !== "xtream") continue;
       const tvgKey = (ch.tvgId || "").trim().toLowerCase();
       const tvgNameKey = (ch.tvgName || "").trim().toLowerCase();
       const provKey = (ch.providerName || "").trim().toLowerCase();
@@ -721,32 +724,9 @@ export function createEpgGrid(onTuneChannel: (id: string) => void): HTMLElement 
         (tvgNameKey && (byTvg.get(tvgNameKey)?.length ?? 0) > 0) ||
         (provKey && (byTvg.get(provKey)?.length ?? 0) > 0) ||
         (dispKey && (byTvg.get(dispKey)?.length ?? 0) > 0);
-      if (hasXmltv) return false;
-      const cacheKey = `${ch.id}:${startMs}:${endMs}`;
-      return !fallbackCache.has(cacheKey) && !fallbackInFlight.has(cacheKey);
-    });
-
-    if (missingXtream.length > 0) {
-      let updated = false;
-      await Promise.all(
-        missingXtream.map(async (ch) => {
-          const cacheKey = `${ch.id}:${startMs}:${endMs}`;
-          fallbackInFlight.add(cacheKey);
-          try {
-            const progs = await api.fetchChannelEpgFallback(ch.id, "table", startMs, endMs);
-            fallbackCache.set(cacheKey, progs);
-            if (progs.length > 0) updated = true;
-          } catch {
-            fallbackCache.set(cacheKey, []);
-          } finally {
-            fallbackInFlight.delete(cacheKey);
-          }
-        })
-      );
-      if (updated && version === renderVersion && store.get().activeView === "epg") {
-        renderVisibleRows();
-      }
+      if (!hasXmltv) missingXtream.push({ channelId: ch.id, mode: "table", fromMs: startMs, toMs: endMs });
     }
+    if (version === renderVersion) wantFallbacks("guide", missingXtream);
   };
 
   // The chips are rebuilt only when the categories or the selection change: a large list has
@@ -836,6 +816,12 @@ export function createEpgGrid(onTuneChannel: (id: string) => void): HTMLElement 
     renderVisibleRows();
     await fetchVisibleEpg(version);
   };
+
+  onFallback("guide", (req, programs) => {
+    if (!programs?.length || req.fromMs !== windowStartMs || store.get().activeView !== "epg") return;
+    rowsStale = true;
+    queueRowsDraw();
+  });
 
   // A horizontal scroll moves the ruler and the programme tracks natively (the channel column
   // is sticky): rows change only with the vertical position (P3-06).
@@ -927,7 +913,7 @@ export function createEpgGrid(onTuneChannel: (id: string) => void): HTMLElement 
   populateDaySelect();
 
   store.subscribe(() => {
-    if (store.get().activeView !== "epg") return;
+    if (store.get().activeView !== "epg") return wantFallbacks("guide", []);
     populateDaySelect();
     renderCategories();
     if (storeDebounceTimer !== null) window.clearTimeout(storeDebounceTimer);

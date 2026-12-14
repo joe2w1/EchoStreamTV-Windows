@@ -5,7 +5,8 @@
 //!
 //! Span names: `perf.launch`, `perf.zap`, `perf.search`, `perf.vod_page`, `perf.epg_import`,
 //! `perf.epg_window` (Audit section 2.6); start-up adds `perf.db_open`, `perf.migration` (one per
-//! schema step that runs, field `version`) and `perf.dvr_reconcile` (P2-21).
+//! schema step that runs, field `version`) and `perf.dvr_reconcile` (P2-21); every per-channel
+//! guide call to a provider adds `perf.epg_fallback` with `in_flight`, the calls running then (P3-08).
 
 use std::io::Write;
 use std::time::Instant;
