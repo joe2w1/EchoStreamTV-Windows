@@ -212,6 +212,29 @@ pub fn build_fts5_query(query: &str) -> Option<String> {
     }
 }
 
+/// The match expression for the title search tables (P2-13). With the trigram tokenizer each
+/// normalized word of three or more characters must appear anywhere in a title (`"max"` finds
+/// "Cinemax"); shorter words cannot be looked up there, so they are left to the ranking and the
+/// LIKE fallback, and a query of only short words gets `None`. Without trigram (an SQLite build
+/// that lacks it) this is `build_fts5_query`'s word-prefix match.
+pub fn build_fts5_title_query(query: &str, trigram: bool) -> Option<String> {
+    if !trigram {
+        return build_fts5_query(query);
+    }
+    let norm = normalize(query);
+    let tokens: Vec<String> = norm
+        .split_whitespace()
+        .filter(|t| t.chars().count() >= 3)
+        .take(6)
+        .map(|tok| format!("\"{tok}\""))
+        .collect();
+    if tokens.is_empty() {
+        None
+    } else {
+        Some(tokens.join(" "))
+    }
+}
+
 /// Temporal bucket of an EPG programme relative to `now_ms`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ProgrammeWhen {
@@ -363,6 +386,11 @@ mod tests {
             Some("\"cnn\"* \"24\"* \"7\"* \"hd\"*".to_string())
         );
         assert_eq!(build_fts5_query("   ---   "), None);
+        assert_eq!(build_fts5_title_query("Cine-MAX hd", true).as_deref(), Some("\"cine\" \"max\""));
+        assert_eq!(build_fts5_title_query("hd tv", true), None, "words under 3 characters are left to LIKE");
+        assert_eq!(build_fts5_title_query("Ñandú", true).as_deref(), Some("\"nandu\""));
+        assert_eq!(build_fts5_title_query("ニュース", true).as_deref(), Some("\"ニュース\""));
+        assert_eq!(build_fts5_title_query("max", false).as_deref(), Some("\"max\"*"));
         // Truncates at 6 tokens
         assert_eq!(
             build_fts5_query("one two three four five six seven eight"),

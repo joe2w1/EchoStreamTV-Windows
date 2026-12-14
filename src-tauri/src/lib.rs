@@ -2,6 +2,7 @@ pub mod bookkeeping;
 pub mod commands;
 pub mod crash;
 pub mod db;
+pub mod epg_cache;
 pub mod error;
 pub mod jobs;
 pub mod models;
@@ -12,6 +13,7 @@ pub mod recording;
 pub mod relay;
 pub mod scheduler;
 pub mod security;
+pub mod startup;
 pub mod teardown;
 
 use parking_lot::RwLock;
@@ -20,7 +22,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use reqwest::Client;
-use tauri::{LogicalSize, Manager, Size, WindowEvent};
+use tauri::{AppHandle, LogicalSize, Manager, Size, WindowEvent};
 
 use crate::commands::AppState;
 use crate::db::app_data_dir;
@@ -66,6 +68,198 @@ fn spawn_deadlock_detector() {
         });
 }
 
+/// Everything `setup` does once the database is open: on the UI thread, at once when no migration
+/// is due, otherwise after it (P2-24).
+fn finish_setup(app: &AppHandle, db: Arc<Database>, installer_setup_mode: bool) -> Result<(), Box<dyn std::error::Error>> {
+    crate::crash::set_crash_db(&db);
+    let http = Client::builder()
+        .connect_timeout(Duration::from_secs(15))
+        .read_timeout(Duration::from_secs(90))
+        .user_agent("EchoStreamTV/1.7.0")
+        .build()?;
+
+    let window = app
+        .get_webview_window("main")
+        .expect("main window must exist");
+
+    let hwnd = window
+        .hwnd()
+        .map(|h| h.0 as isize)
+        .unwrap_or(0);
+
+    let live_share = crate::recording::live_share::LiveShare::new();
+    let dvr = crate::recording::DvrManager::new(
+        Arc::clone(&db),
+        app_data_dir()?.join("recordings"),
+        Arc::clone(&live_share),
+    );
+    // Rows a crash or a killed process left in `recording` (P1-19), before the first tick.
+    let (reconciled, continued) = {
+        let _perf = tracing::info_span!("perf.dvr_reconcile").entered();
+        dvr.reconcile_interrupted()
+    };
+    if reconciled > 0 {
+        eprintln!("DVR: {reconciled} interrupted recording(s) settled, {continued} continued");
+    }
+    dvr.spawn_scheduler();
+
+    let player = PlayerManager::new(
+        app.clone(),
+        Arc::clone(&db),
+        http.clone(),
+        hwnd,
+        Arc::clone(&live_share),
+    );
+
+    let initial_playback = db.get_playback_settings().unwrap_or_default();
+    let playback_settings = Arc::new(RwLock::new(initial_playback));
+    let creds_cache = Arc::new(RwLock::new(HashMap::<String, ZeroizingSourceCredentials>::new()));
+    let epg_fallback_cache = Arc::new(parking_lot::Mutex::new(crate::epg_cache::EpgFallbackCache::new(
+        commands::EPG_FALLBACK_CACHE_ENTRIES,
+        commands::EPG_FALLBACK_CACHE_TTL_MS,
+    )));
+
+    let zap_book = crate::bookkeeping::ZapBookkeeper::start(Arc::clone(&db));
+    let jobs = crate::jobs::JobManager::new();
+    let teardown = crate::teardown::Teardown::new(
+        Arc::clone(&player),
+        Arc::clone(&dvr),
+        Arc::clone(&db),
+        Arc::clone(&zap_book),
+        Arc::clone(&jobs),
+    );
+    app.manage(Arc::clone(&teardown));
+
+    app.manage(AppState {
+        db: Arc::clone(&db),
+        http: http.clone(),
+        player: Arc::clone(&player),
+        live_share,
+        dvr,
+        epg_fallback_cache,
+        installer_setup_mode,
+        playback_settings: Arc::clone(&playback_settings),
+        creds_cache: Arc::clone(&creds_cache),
+        relay_sessions: Arc::new(crate::relay::RelaySessions::default()),
+        zap_book,
+        jobs: Arc::clone(&jobs),
+    });
+
+    let player_for_events = Arc::clone(&player);
+    let teardown_for_events = Arc::clone(&teardown);
+    let app_for_events = app.clone();
+    let playback_for_events = Arc::clone(&playback_settings);
+    let win_for_events = window.clone();
+    window.on_window_event(move |ev| match ev {
+        WindowEvent::Resized(_) => {
+            player_for_events.set_fullscreen(win_for_events.is_fullscreen().unwrap_or(false));
+            player_for_events.sync_video_bounds();
+            if win_for_events.is_minimized().unwrap_or(false) {
+                player_for_events.stop_multiview();
+                if playback_for_events.read().pause_on_minimize {
+                    player_for_events.stop_primary();
+                }
+            }
+        }
+        WindowEvent::Moved(_) => {
+            player_for_events.set_fullscreen(win_for_events.is_fullscreen().unwrap_or(false));
+            player_for_events.sync_video_bounds();
+        }
+        // P1-21: hide at once, tear down on a worker (4 s cap), then destroy the video
+        // windows on the UI thread and exit.
+        WindowEvent::CloseRequested { api, .. } => {
+            api.prevent_close();
+            let _ = win_for_events.hide();
+            player_for_events.hide_host_windows();
+            let teardown = Arc::clone(&teardown_for_events);
+            let app = app_for_events.clone();
+            let spawned = std::thread::Builder::new().name("close-requested".into()).spawn(move || {
+                teardown.run_bounded(crate::teardown::TEARDOWN_CAP);
+                let player = Arc::clone(teardown.player());
+                let app_main = app.clone();
+                let _ = app.run_on_main_thread(move || {
+                    player.destroy_host_windows();
+                    app_main.exit(0);
+                });
+            });
+            if spawned.is_err() {
+                teardown_for_events.run_bounded(crate::teardown::TEARDOWN_CAP);
+                player_for_events.destroy_host_windows();
+                app_for_events.exit(0);
+            }
+        }
+        // Already on the UI thread; a no-op if the close button started the teardown.
+        WindowEvent::Destroyed => {
+            teardown_for_events.run_bounded(crate::teardown::TEARDOWN_CAP);
+            player_for_events.destroy_host_windows();
+        }
+        _ => {}
+    });
+
+    // Auto-refresh and VOD freshness run in the backend (P2-06); the renderer only
+    // reloads when `catalog-updated` arrives.
+    {
+        let app_for_updates = app.clone();
+        jobs.on_catalog_updated(move |ev| {
+            let _ = tauri::Emitter::emit(&app_for_updates, "catalog-updated", ev);
+        });
+    }
+    if !installer_setup_mode {
+        crate::scheduler::spawn(app.clone());
+    }
+    // Search rows a migration left to refill (P2-21; every search table since P2-13),
+    // after the first screen so the channel list does not wait for them: a Search index
+    // job with progress and Cancel.
+    if !installer_setup_mode && db.index_pending() {
+        let db_ix = Arc::clone(&db);
+        let jobs_ix = Arc::clone(&jobs);
+        let player_ix = Arc::clone(&player);
+        let _ = std::thread::Builder::new().name("search-index".into()).spawn(move || {
+            crate::perf::wait_launch_ready(Duration::from_secs(15));
+            let t0 = std::time::Instant::now();
+            let guard = jobs_ix.start("index", "", "Channels, VOD and TV guide", "Indexing");
+            let res = {
+                let _job = crate::jobs::enter(guard.job().clone());
+                let _perf = tracing::info_span!("perf.index_backfill").entered();
+                db_ix.run_pending_index()
+            };
+            match guard.finish(res) {
+                Ok(n) => player_ix.push_log(&format!(
+                    "Search index rebuilt after the update: {n} rows in {:.1} s",
+                    t0.elapsed().as_secs_f64()
+                )),
+                Err(e) => player_ix.push_log(&format!(
+                    "Search index rebuild stopped ({e}); it continues at the next start"
+                )),
+            }
+        });
+    }
+    // Guide generations left by a crash or a teardown mid-import (listed when the
+    // database opened), deleted in chunks off the start-up path (P2-08).
+    {
+        let db_purge = Arc::clone(&db);
+        let player_purge = Arc::clone(&player);
+        tauri::async_runtime::spawn_blocking(move || {
+            match db_purge.purge_orphan_epg_gens() {
+                Ok(0) => {}
+                Ok(n) => player_purge.push_log(&format!("Removed {n} guide rows left by an unfinished import")),
+                Err(e) => player_purge.push_log(&format!("Could not remove an unfinished guide import: {e}")),
+            }
+            match db_purge.purge_orphan_vod_gens() {
+                Ok(0) => {}
+                Ok(n) => player_purge.push_log(&format!("Removed {n} VOD titles left by an unfinished import or cleanup")),
+                Err(e) => player_purge.push_log(&format!("Could not remove an unfinished VOD import: {e}")),
+            }
+            match db_purge.purge_orphan_catalog_gens() {
+                Ok(0) => {}
+                Ok(n) => player_purge.push_log(&format!("Removed {n} catalogue rows left by an unfinished refresh or cleanup")),
+                Err(e) => player_purge.push_log(&format!("Could not remove an unfinished catalogue refresh: {e}")),
+            }
+        });
+    }
+    Ok(())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     crash::install_panic_hook();
@@ -84,22 +278,10 @@ pub fn run() {
         .setup(move |app| {
             let _perf_launch = tracing::info_span!("perf.launch", phase = "setup").entered();
             let db_path = app_data_dir()?.join("echostream.db");
-            let db = {
-                let _perf = tracing::info_span!("perf.db_open").entered();
-                Arc::new(Database::open(&db_path)?)
-            };
-            crate::crash::set_crash_db(&db);
-            let http = Client::builder()
-                .connect_timeout(Duration::from_secs(15))
-                .read_timeout(Duration::from_secs(90))
-                .user_agent("EchoStreamTV/1.7.0")
-                .build()?;
-
-            let window = app
-                .get_webview_window("main")
-                .expect("main window must exist");
-
             if installer_setup_mode {
+                let window = app
+                    .get_webview_window("main")
+                    .expect("main window must exist");
                 let _ = window.set_title("EchoStreamTV — Initial Account Setup");
                 let _ = window.set_size(Size::Logical(LogicalSize {
                     width: 780.0,
@@ -107,182 +289,54 @@ pub fn run() {
                 }));
                 let _ = window.center();
             }
-
-            let hwnd = window
-                .hwnd()
-                .map(|h| h.0 as isize)
-                .unwrap_or(0);
-
-            let live_share = crate::recording::live_share::LiveShare::new();
-            let dvr = crate::recording::DvrManager::new(
-                Arc::clone(&db),
-                app_data_dir()?.join("recordings"),
-                Arc::clone(&live_share),
-            );
-            // Rows a crash or a killed process left in `recording` (P1-19), before the first tick.
-            let (reconciled, continued) = {
-                let _perf = tracing::info_span!("perf.dvr_reconcile").entered();
-                dvr.reconcile_interrupted()
-            };
-            if reconciled > 0 {
-                eprintln!("DVR: {reconciled} interrupted recording(s) settled, {continued} continued");
-            }
-            dvr.spawn_scheduler();
-
-            let player = PlayerManager::new(
-                app.handle().clone(),
-                Arc::clone(&db),
-                http.clone(),
-                hwnd,
-                Arc::clone(&live_share),
-            );
-
-            let initial_playback = db.get_playback_settings().unwrap_or_default();
-            let playback_settings = Arc::new(RwLock::new(initial_playback));
-            let creds_cache = Arc::new(RwLock::new(HashMap::<String, ZeroizingSourceCredentials>::new()));
-            let epg_fallback_cache = Arc::new(RwLock::new(HashMap::new()));
-
-            let zap_book = crate::bookkeeping::ZapBookkeeper::start(Arc::clone(&db));
-            let jobs = crate::jobs::JobManager::new();
-            let teardown = crate::teardown::Teardown::new(
-                Arc::clone(&player),
-                Arc::clone(&dvr),
-                Arc::clone(&db),
-                Arc::clone(&zap_book),
-                Arc::clone(&jobs),
-            );
-            app.manage(Arc::clone(&teardown));
-
-            app.manage(AppState {
-                db: Arc::clone(&db),
-                http: http.clone(),
-                player: Arc::clone(&player),
-                live_share,
-                dvr,
-                epg_fallback_cache,
-                installer_setup_mode,
-                playback_settings: Arc::clone(&playback_settings),
-                creds_cache: Arc::clone(&creds_cache),
-                relay_sessions: Arc::new(crate::relay::RelaySessions::default()),
-                zap_book,
-                jobs: Arc::clone(&jobs),
-            });
-
-            let player_for_events = Arc::clone(&player);
-            let teardown_for_events = Arc::clone(&teardown);
-            let app_for_events = app.handle().clone();
-            let playback_for_events = Arc::clone(&playback_settings);
-            let win_for_events = window.clone();
-            window.on_window_event(move |ev| match ev {
-                WindowEvent::Resized(_) => {
-                    player_for_events.set_fullscreen(win_for_events.is_fullscreen().unwrap_or(false));
-                    player_for_events.sync_video_bounds();
-                    if win_for_events.is_minimized().unwrap_or(false) {
-                        player_for_events.stop_multiview();
-                        if playback_for_events.read().pause_on_minimize {
-                            player_for_events.stop_primary();
-                        }
-                    }
-                }
-                WindowEvent::Moved(_) => {
-                    player_for_events.set_fullscreen(win_for_events.is_fullscreen().unwrap_or(false));
-                    player_for_events.sync_video_bounds();
-                }
-                // P1-21: hide at once, tear down on a worker (4 s cap), then destroy the video
-                // windows on the UI thread and exit.
-                WindowEvent::CloseRequested { api, .. } => {
-                    api.prevent_close();
-                    let _ = win_for_events.hide();
-                    player_for_events.hide_host_windows();
-                    let teardown = Arc::clone(&teardown_for_events);
-                    let app = app_for_events.clone();
-                    let spawned = std::thread::Builder::new().name("close-requested".into()).spawn(move || {
-                        teardown.run_bounded(crate::teardown::TEARDOWN_CAP);
-                        let player = Arc::clone(teardown.player());
-                        let app_main = app.clone();
-                        let _ = app.run_on_main_thread(move || {
-                            player.destroy_host_windows();
-                            app_main.exit(0);
-                        });
-                    });
-                    if spawned.is_err() {
-                        teardown_for_events.run_bounded(crate::teardown::TEARDOWN_CAP);
-                        player_for_events.destroy_host_windows();
-                        app_for_events.exit(0);
-                    }
-                }
-                // Already on the UI thread; a no-op if the close button started the teardown.
-                WindowEvent::Destroyed => {
-                    teardown_for_events.run_bounded(crate::teardown::TEARDOWN_CAP);
-                    player_for_events.destroy_host_windows();
-                }
-                _ => {}
-            });
-
-            // Auto-refresh and VOD freshness run in the backend (P2-06); the renderer only
-            // reloads when `catalog-updated` arrives.
-            {
-                let app_for_updates = app.handle().clone();
-                jobs.on_catalog_updated(move |ev| {
-                    let _ = tauri::Emitter::emit(&app_for_updates, "catalog-updated", ev);
-                });
-            }
-            if !installer_setup_mode {
-                crate::scheduler::spawn(app.handle().clone());
-            }
-            // Search rows a migration left to refill (P2-21), after the first screen so the
-            // channel list does not wait for them: a Search index job with progress and Cancel.
-            if !installer_setup_mode && db.index_pending() {
-                let db_ix = Arc::clone(&db);
-                let jobs_ix = Arc::clone(&jobs);
-                let player_ix = Arc::clone(&player);
-                let _ = std::thread::Builder::new().name("search-index".into()).spawn(move || {
-                    crate::perf::wait_launch_ready(Duration::from_secs(15));
-                    let t0 = std::time::Instant::now();
-                    let guard = jobs_ix.start("index", "", "TV guide", "Indexing");
-                    let res = {
-                        let _job = crate::jobs::enter(guard.job().clone());
-                        let _perf = tracing::info_span!("perf.index_backfill").entered();
-                        db_ix.run_pending_index()
+            // P2-24: a schema migration runs on its own thread behind the start-up screen; the
+            // rest of the set-up follows on the UI thread once the database is open.
+            match crate::db::sqlite::pending_migration(&db_path)? {
+                None => {
+                    app.manage(Arc::new(crate::startup::Startup::ready()));
+                    let db = {
+                        let _perf = tracing::info_span!("perf.db_open").entered();
+                        Arc::new(Database::open(&db_path)?)
                     };
-                    match guard.finish(res) {
-                        Ok(n) => player_ix.push_log(&format!(
-                            "Search index rebuilt after the update: {n} TV guide rows in {:.1} s",
-                            t0.elapsed().as_secs_f64()
-                        )),
-                        Err(e) => player_ix.push_log(&format!(
-                            "Search index rebuild stopped ({e}); it continues at the next start"
-                        )),
-                    }
-                });
+                    finish_setup(app.handle(), db, installer_setup_mode)?;
+                }
+                Some(from) => {
+                    let to = crate::db::sqlite::SCHEMA_VERSION;
+                    let startup = Arc::new(crate::startup::Startup::migrating(from, to));
+                    app.manage(Arc::clone(&startup));
+                    let handle = app.handle().clone();
+                    std::thread::Builder::new().name("db-migrate".into()).spawn(move || {
+                        let opened = {
+                            let _perf = tracing::info_span!("perf.db_open", from = from as u64).entered();
+                            Database::open_with_progress(&db_path, &mut |version, name| {
+                                startup.step(&handle, version, name)
+                            })
+                        };
+                        let db = match opened {
+                            Ok(db) => Arc::new(db),
+                            Err(e) => {
+                                startup.finish(&handle, Err(format!("The library could not be updated: {e}")));
+                                return;
+                            }
+                        };
+                        let main = handle.clone();
+                        let queued = handle.run_on_main_thread(move || {
+                            let res = {
+                                let _perf = tracing::info_span!("perf.launch", phase = "setup_after_migration").entered();
+                                finish_setup(&main, db, installer_setup_mode).map_err(|e| e.to_string())
+                            };
+                            startup.finish(&main, res);
+                        });
+                        if let Err(e) = queued {
+                            eprintln!("start-up: could not reach the UI thread after the migration: {e}");
+                        }
+                    })?;
+                }
             }
-            // Guide generations left by a crash or a teardown mid-import (listed when the
-            // database opened), deleted in chunks off the start-up path (P2-08).
-            {
-                let db_purge = Arc::clone(&db);
-                let player_purge = Arc::clone(&player);
-                tauri::async_runtime::spawn_blocking(move || {
-                    match db_purge.purge_orphan_epg_gens() {
-                        Ok(0) => {}
-                        Ok(n) => player_purge.push_log(&format!("Removed {n} guide rows left by an unfinished import")),
-                        Err(e) => player_purge.push_log(&format!("Could not remove an unfinished guide import: {e}")),
-                    }
-                    match db_purge.purge_orphan_vod_gens() {
-                        Ok(0) => {}
-                        Ok(n) => player_purge.push_log(&format!("Removed {n} VOD titles left by an unfinished import or cleanup")),
-                        Err(e) => player_purge.push_log(&format!("Could not remove an unfinished VOD import: {e}")),
-                    }
-                    match db_purge.purge_orphan_catalog_gens() {
-                        Ok(0) => {}
-                        Ok(n) => player_purge.push_log(&format!("Removed {n} catalogue rows left by an unfinished refresh or cleanup")),
-                        Err(e) => player_purge.push_log(&format!("Could not remove an unfinished catalogue refresh: {e}")),
-                    }
-                });
-            }
-
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            crate::startup::startup_status,
             commands::is_installer_setup_mode,
             commands::perf_launch_ready,
             commands::finish_installer_setup,

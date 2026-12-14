@@ -32,6 +32,18 @@ fn unified_search(c: &mut Criterion) {
     g.bench_function("30ch_4h", |bn| {
         bn.iter(|| b.db.query_epg_window_shifted(&ids, now, now + 4 * 3_600_000, 0).expect("window"))
     });
+    // The same screen as the guide views ask for it: each channel's tvg-id and name (P2-17).
+    let names = gen::channel_names(gen::L, gen::SEED);
+    let app_keys: Vec<String> = ids
+        .iter()
+        .flat_map(|id| {
+            let i: usize = id.trim_start_matches("ch").trim_end_matches(".fx").parse().expect("fixture id");
+            [id.clone(), names[i].clone()]
+        })
+        .collect();
+    g.bench_function("30ch_4h_app_keys", |bn| {
+        bn.iter(|| b.db.query_epg_window_shifted(&app_keys, now, now + 4 * 3_600_000, 0).expect("window"))
+    });
     g.finish();
 }
 

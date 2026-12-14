@@ -36,8 +36,11 @@ use crate::security::{
 };
 
 pub(crate) const VOD_CACHE_TTL_MS: i64 = 86_400_000;
-const VOD_DETAILS_CACHE_TTL_MS: i64 = 7 * 86_400_000;
-const EPG_FALLBACK_CACHE_TTL_MS: i64 = 15 * 60_000;
+pub(crate) const VOD_DETAILS_CACHE_TTL_MS: i64 = 7 * 86_400_000;
+/// Guide data fetched for channels the imported guide does not cover: kept 5 minutes, at most
+/// 2,000 entries (P2-18).
+pub(crate) const EPG_FALLBACK_CACHE_TTL_MS: i64 = 5 * 60_000;
+pub(crate) const EPG_FALLBACK_CACHE_ENTRIES: usize = 2_000;
 const MULTIVIEW_STATE_SETTINGS_KEY: &str = "multiview_state_v1";
 
 pub struct AppState {
@@ -46,7 +49,7 @@ pub struct AppState {
     pub player: Arc<PlayerManager>,
     pub live_share: Arc<LiveShare>,
     pub dvr: Arc<DvrManager>,
-    pub epg_fallback_cache: Arc<RwLock<HashMap<String, (i64, Vec<EpgProgram>)>>>,
+    pub epg_fallback_cache: Arc<parking_lot::Mutex<crate::epg_cache::EpgFallbackCache>>,
     pub installer_setup_mode: bool,
     pub playback_settings: Arc<RwLock<PlaybackSettings>>,
     pub creds_cache: Arc<RwLock<HashMap<String, ZeroizingSourceCredentials>>>,
@@ -723,7 +726,7 @@ async fn epg_sync_job(
     let allowed = match run_blocking({
         let db = Arc::clone(&db);
         let sid = source_id.clone();
-        move || db.loaded_tvg_ids_for_source(&sid)
+        move || db.epg_channel_keys_for_source(&sid)
     })
     .await
     {
@@ -741,7 +744,7 @@ async fn epg_sync_job(
         "EPG sync starting for '{}': {} (allowed_ids={})",
         source_name,
         xmltv_url.trim(),
-        allowed.len()
+        allowed.allowed.len()
     ));
 
     let mut req = http.get(xmltv_url.trim());
@@ -782,7 +785,7 @@ async fn epg_sync_job(
     // keeps it (P1-01, P2-08).
     let staged = run_blocking(move || {
         let gen = db_for_epg.begin_epg_stage(&sid)?;
-        let res = xmltv::parse_xmltv_stream(&sid, reader, &allowed, win_start, win_end, 5000, |batch| {
+        let res = xmltv::parse_xmltv_stream_keyed(&sid, reader, &allowed, win_start, win_end, 5000, |batch| {
             crate::jobs::check()?; // Cancel lands between batches
             db_for_epg.stage_epg_batch(gen, batch)
         });
@@ -895,11 +898,12 @@ pub fn m3u_catalog_inserts(
             order_index: idx as i32,
         })
         .collect();
+    let ids = m3u::stable_channel_ids(sid, parsed_channels);
     let channels: Vec<ChannelInsert> = parsed_channels
         .iter()
-        .enumerate()
-        .map(|(idx, ch)| ChannelInsert {
-            id: format!("{sid}:{}:{}", ch.stream_id, idx),
+        .zip(ids)
+        .map(|(ch, id)| ChannelInsert {
+            id,
             source_id: sid.to_string(),
             group_id: m3u::m3u_group_id(sid, &ch.group),
             group_title: ch.group.clone(),
@@ -1663,10 +1667,9 @@ pub async fn fetch_channel_epg_fallback(
     } else {
         format!("{channel_id}:short")
     };
-    if let Some((cached_at, items)) = state.epg_fallback_cache.read().get(&cache_key) {
-        if now_ms - *cached_at < EPG_FALLBACK_CACHE_TTL_MS {
-            return Ok(items.clone());
-        }
+    let cached = state.epg_fallback_cache.lock().get(&cache_key, now_ms);
+    if let Some(items) = cached {
+        return Ok(items);
     }
 
     let db = Arc::clone(&state.db);
@@ -1732,10 +1735,7 @@ pub async fn fetch_channel_epg_fallback(
         .await?
     };
 
-    state
-        .epg_fallback_cache
-        .write()
-        .insert(cache_key, (now_ms, programs.clone()));
+    state.epg_fallback_cache.lock().put(cache_key, now_ms, programs.clone());
     Ok(programs)
 }
 

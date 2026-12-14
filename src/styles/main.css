@@ -1843,3 +1843,79 @@ body.is-fullscreen.hud-hidden .modal-backdrop {
   background: linear-gradient(90deg, var(--accent-cyan), var(--accent-emerald));
   transition: width 0.25s linear;
 }
+
+/* P2-24: shown while the library database is updated after an upgrade; under the title bar. */
+body.starting-up .titlebar-source-badge {
+  visibility: hidden;
+}
+
+.startup-screen {
+  position: fixed;
+  inset: 36px 0 0 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--bg-obsidian);
+  z-index: 500;
+}
+
+.startup-card {
+  width: min(520px, calc(100% - 48px));
+  padding: 28px 32px;
+  border-radius: var(--radius-lg);
+  border: 1px solid var(--hairline);
+  background: var(--glass-bg-heavy);
+  box-shadow: var(--shadow-elevated);
+  color: var(--text-primary);
+}
+
+.startup-title {
+  margin: 0 0 10px;
+  font-size: calc(22px * var(--text-scale));
+  font-weight: 600;
+}
+
+.startup-detail {
+  margin: 0 0 16px;
+  color: var(--text-secondary);
+  font-size: calc(15px * var(--text-scale));
+}
+
+.startup-note {
+  margin: 16px 0 0;
+  color: var(--text-muted);
+  font-size: calc(13px * var(--text-scale));
+  line-height: 1.45;
+}
+
+.startup-bar {
+  position: relative;
+  height: 4px;
+  overflow: hidden;
+  border-radius: var(--radius-pill);
+  background: var(--glass-surface);
+}
+
+.startup-bar-fill {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 35%;
+  border-radius: var(--radius-pill);
+  background: var(--accent-cyan);
+  animation: startup-bar-sweep 1.6s ease-in-out infinite;
+}
+
+@keyframes startup-bar-sweep {
+  from { left: -35%; }
+  to { left: 100%; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .startup-bar-fill {
+    animation: none;
+    left: 0;
+    width: 100%;
+    opacity: 0.5;
+  }
+}

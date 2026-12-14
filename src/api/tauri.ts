@@ -10,6 +10,7 @@ import type {
   DisplaySettings,
   JobEvent,
   CatalogUpdated,
+  StartupStatus,
   EditSessionInfo,
   EpgProgram,
   MultiViewPersistedState,
@@ -41,6 +42,10 @@ import type {
 } from "../types";
 
 export const api = {
+  /** Answers while the database is still being updated, unlike every command below (P2-24). */
+  startupStatus: () => invoke<StartupStatus>("startup_status"),
+  onStartupProgress: (cb: (s: StartupStatus) => void): Promise<UnlistenFn> =>
+    listen<StartupStatus>("startup-progress", (ev) => cb(ev.payload)),
   isInstallerSetupMode: () => invoke<boolean>("is_installer_setup_mode"),
   perfLaunchReady: () => invoke<void>("perf_launch_ready"),
   finishInstallerSetup: () => invoke<void>("finish_installer_setup"),
@@ -98,8 +103,22 @@ export const api = {
       limitPerKind: limitPerKind ?? null,
     }),
 
-  queryEpgWindow: (tvgIds: string[], fromMs: number, toMs: number, marginMs?: number) =>
-    invoke<EpgProgram[]>("query_epg_window", { tvgIds, fromMs, toMs, marginMs: marginMs ?? null }),
+  // At most 100 channels' keys (4 each) per call, so one long request does not hold the IPC
+  // channel and its reply stays small (P2-17).
+  queryEpgWindow: async (tvgIds: string[], fromMs: number, toMs: number, marginMs?: number): Promise<EpgProgram[]> => {
+    const out: EpgProgram[] = [];
+    for (let i = 0; i === 0 || i < tvgIds.length; i += 400) {
+      out.push(
+        ...(await invoke<EpgProgram[]>("query_epg_window", {
+          tvgIds: tvgIds.slice(i, i + 400),
+          fromMs,
+          toMs,
+          marginMs: marginMs ?? null,
+        }))
+      );
+    }
+    return out;
+  },
   fetchChannelEpgFallback: (channelId: string, mode: "short" | "table", fromMs?: number, toMs?: number) =>
     invoke<EpgProgram[]>("fetch_channel_epg_fallback", {
       channelId,

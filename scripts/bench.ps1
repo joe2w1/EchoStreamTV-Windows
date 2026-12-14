@@ -3,7 +3,7 @@
   Runs the Criterion benchmarks (P2-01) and compares them with the stored baseline.
 
 .DESCRIPTION
-  Builds and runs the parse, db, search and tails benches (feature perf-fixtures: the database key is a
+  Builds and runs the parse, xtream, db, search and tails benches (feature perf-fixtures: the database key is a
   throwaway one, the Credential Manager is never used). Collects each benchmark's median and:
     - writes src-tauri\benches\bench-baseline.json if there is none (or with -UpdateBaseline);
     - otherwise compares, and exits 1 if any benchmark is more than -Threshold slower (15%) and
@@ -26,7 +26,7 @@ param(
     [switch]$UpdateBaseline,
     [double]$Threshold = 0.15,
     [double]$MinDeltaMs = 0.05,
-    [string[]]$Bench = @('parse', 'db', 'search', 'tails')
+    [string[]]$Bench = @('parse', 'xtream', 'db', 'search', 'tails')
 )
 
 $ErrorActionPreference = 'Stop'

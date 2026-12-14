@@ -9,6 +9,41 @@ use quick_xml::Reader;
 use crate::error::{AppError, AppResult};
 use crate::models::EpgProgram;
 
+/// The importing source's channels as the guide import matches them (P2-23).
+#[derive(Debug, Default, Clone)]
+pub struct ChannelKeys {
+    /// Every channel's tvg-id, tvg-name and provider name, as stored: a programme is kept when
+    /// its XMLTV channel id or one of that channel's display names matches one of them.
+    pub allowed: HashSet<String>,
+    /// For each of those keys in lower case, the lower-cased tvg-id of every channel holding it
+    /// ("" for a channel without one). A programme is stored again under a display name only
+    /// for a channel that would not find it under its own tvg-id. Empty when unknown: then
+    /// every matching display name gets its copy, as before P2-23.
+    pub ids_by_key: HashMap<String, Vec<String>>,
+}
+
+impl ChannelKeys {
+    pub fn add_channel(&mut self, tvg_id: &str, tvg_name: &str, provider_name: &str) {
+        let id_lower = tvg_id.trim().to_lowercase();
+        for key in [tvg_id, tvg_name, provider_name] {
+            let trimmed = key.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            self.allowed.insert(key.to_string());
+            let owners = self.ids_by_key.entry(trimmed.to_lowercase()).or_default();
+            if !owners.contains(&id_lower) {
+                owners.push(id_lower.clone());
+            }
+        }
+    }
+
+    /// Keys without their channels: every matching display name gets its copy.
+    pub fn from_allowed(allowed: HashSet<String>) -> Self {
+        Self { allowed, ids_by_key: HashMap::new() }
+    }
+}
+
 pub fn parse_xmltv_time(raw: &str) -> Option<i64> {
     let s = raw.trim();
     let dt_part = s.get(..14)?;
@@ -96,6 +131,35 @@ pub fn parse_xmltv_stream<R: Read, F: FnMut(&[EpgProgram]) -> AppResult<()>>(
     batch_size: usize,
     on_batch: F,
 ) -> AppResult<usize> {
+    parse_stream(source_id, reader, allowed_tvg_ids, &HashMap::new(), window_start_ms, window_end_ms, batch_size, on_batch)
+}
+
+/// The app's guide import: like `parse_xmltv_stream`, and a programme is stored under a
+/// display name only for channels that would not find it under their own tvg-id (P2-23).
+#[allow(clippy::too_many_arguments)]
+pub fn parse_xmltv_stream_keyed<R: Read, F: FnMut(&[EpgProgram]) -> AppResult<()>>(
+    source_id: &str,
+    reader: R,
+    keys: &ChannelKeys,
+    window_start_ms: i64,
+    window_end_ms: i64,
+    batch_size: usize,
+    on_batch: F,
+) -> AppResult<usize> {
+    parse_stream(source_id, reader, &keys.allowed, &keys.ids_by_key, window_start_ms, window_end_ms, batch_size, on_batch)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn parse_stream<R: Read, F: FnMut(&[EpgProgram]) -> AppResult<()>>(
+    source_id: &str,
+    reader: R,
+    allowed_tvg_ids: &HashSet<String>,
+    ids_by_key: &HashMap<String, Vec<String>>,
+    window_start_ms: i64,
+    window_end_ms: i64,
+    batch_size: usize,
+    on_batch: F,
+) -> AppResult<usize> {
     let mut buf_reader = BufReader::with_capacity(64 * 1024, reader);
     let is_gzip = {
         let peek = buf_reader.fill_buf()?;
@@ -109,6 +173,7 @@ pub fn parse_xmltv_stream<R: Read, F: FnMut(&[EpgProgram]) -> AppResult<()>>(
             source_id,
             dec_reader,
             allowed_tvg_ids,
+            ids_by_key,
             window_start_ms,
             window_end_ms,
             batch_size,
@@ -119,6 +184,7 @@ pub fn parse_xmltv_stream<R: Read, F: FnMut(&[EpgProgram]) -> AppResult<()>>(
             source_id,
             buf_reader,
             allowed_tvg_ids,
+            ids_by_key,
             window_start_ms,
             window_end_ms,
             batch_size,
@@ -127,10 +193,12 @@ pub fn parse_xmltv_stream<R: Read, F: FnMut(&[EpgProgram]) -> AppResult<()>>(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn parse_xmltv_inner<B: BufRead, F: FnMut(&[EpgProgram]) -> AppResult<()>>(
     source_id: &str,
     buf_reader: B,
     allowed_tvg_ids: &HashSet<String>,
+    ids_by_key: &HashMap<String, Vec<String>>,
     window_start_ms: i64,
     window_end_ms: i64,
     batch_size: usize,
@@ -155,6 +223,7 @@ fn parse_xmltv_inner<B: BufRead, F: FnMut(&[EpgProgram]) -> AppResult<()>>(
         category: String,
         episode: String,
         poster_url: String,
+        targets: std::rc::Rc<Vec<String>>,
     }
 
     let mut allowed_map: HashMap<String, String> = HashMap::new();
@@ -188,6 +257,11 @@ fn parse_xmltv_inner<B: BufRead, F: FnMut(&[EpgProgram]) -> AppResult<()>>(
     let mut cur: Option<ProgBuilder> = None;
     let mut cur_channel_id: Option<String> = None;
     let mut channel_display_names: HashMap<String, Vec<String>> = HashMap::new();
+    // Each programme's `channel` attribute resolved once: whether the source has that channel,
+    // and the ids its programmes are stored under. Programmes come grouped by channel, and
+    // resolving cost a few allocations each (P2-23 took `xmltv_parse/M` 15% past the baseline).
+    // Cleared whenever a channel's display names change.
+    let mut channel_cache: HashMap<String, Option<std::rc::Rc<Vec<String>>>> = HashMap::new();
     let mut cur_tag = String::new();
     let mut seq = 0usize;
     let mut consecutive_errors = 0usize;
@@ -223,24 +297,22 @@ fn parse_xmltv_inner<B: BufRead, F: FnMut(&[EpgProgram]) -> AppResult<()>>(
                     if pb.stop_ms == 0 && pb.start_ms > 0 {
                         pb.stop_ms = pb.start_ms + 3600_000;
                     }
-                    let ch_lower = pb.channel.to_lowercase();
-                    let ch_collapsed = collapse_ws_lower(&pb.channel);
-                    let ch_norm = crate::parsers::search::normalize(&pb.channel);
-                    let ch_bare = crate::parsers::search::bare(&pb.channel);
-                    let in_channels = allowed_map.is_empty()
-                        || allowed_map.contains_key(&ch_lower)
-                        || allowed_map.contains_key(&ch_collapsed)
-                        || (!ch_norm.is_empty() && allowed_map.contains_key(&ch_norm))
-                        || (!ch_bare.is_empty() && allowed_map.contains_key(&ch_bare))
-                        || channel_display_names
-                            .get(&ch_lower)
-                            .is_some_and(|dns| dns.iter().any(|dn| allowed_map.contains_key(dn)));
+                    let targets = match channel_cache.get(&pb.channel) {
+                        Some(t) => t.clone(),
+                        None => {
+                            let t = channel_targets(&pb.channel, &allowed_map, &channel_display_names, ids_by_key);
+                            channel_cache.insert(pb.channel.clone(), t.clone());
+                            t
+                        }
+                    };
                     let in_window = pb.stop_ms > window_start_ms && pb.start_ms < window_end_ms;
-                    if in_channels && in_window && !pb.channel.is_empty() {
-                        cur = Some(pb);
-                    } else {
-                        cur = None;
-                    }
+                    cur = match targets {
+                        Some(t) if in_window && !pb.channel.is_empty() => {
+                            pb.targets = t;
+                            Some(pb)
+                        }
+                        _ => None,
+                    };
                 } else if name == "icon" {
                     if let Some(ref mut pb) = cur {
                         for attr in e.attributes().flatten() {
@@ -275,6 +347,7 @@ fn parse_xmltv_inner<B: BufRead, F: FnMut(&[EpgProgram]) -> AppResult<()>>(
                     if cur_tag == "display-name" {
                         let entry = channel_display_names.entry(cid.clone()).or_default();
                         push_display_name_variants(entry, &txt);
+                        channel_cache.clear();
                     }
                 }
                 if let Some(ref mut pb) = cur {
@@ -294,6 +367,7 @@ fn parse_xmltv_inner<B: BufRead, F: FnMut(&[EpgProgram]) -> AppResult<()>>(
                     if cur_tag == "display-name" {
                         let entry = channel_display_names.entry(cid.clone()).or_default();
                         push_display_name_variants(entry, &txt);
+                        channel_cache.clear();
                     }
                 }
                 if let Some(ref mut pb) = cur {
@@ -314,17 +388,12 @@ fn parse_xmltv_inner<B: BufRead, F: FnMut(&[EpgProgram]) -> AppResult<()>>(
                 } else if name == "programme" {
                     if let Some(pb) = cur.take() {
                         if !pb.title.is_empty() {
-                            let target_ids = resolve_target_channel_ids(
-                                &pb.channel,
-                                &allowed_map,
-                                &channel_display_names,
-                            );
-                            for target_id in target_ids {
+                            for target_id in pb.targets.iter() {
                                 seq += 1;
                                 batch.push(EpgProgram {
                                     id: format!("{source_id}:{target_id}:{}:{seq}", pb.start_ms),
                                     source_id: source_id.to_string(),
-                                    channel_tvg_id: target_id,
+                                    channel_tvg_id: target_id.clone(),
                                     title: pb.title.clone(),
                                     description: pb.desc.clone(),
                                     start_utc_ms: pb.start_ms,
@@ -395,10 +464,36 @@ fn push_display_name_variants(out: &mut Vec<String>, raw: &str) {
     }
 }
 
+/// `None` if the source has no channel for a programme's `channel` attribute; otherwise the ids
+/// its programmes are stored under.
+fn channel_targets(
+    channel: &str,
+    allowed_map: &HashMap<String, String>,
+    channel_display_names: &HashMap<String, Vec<String>>,
+    ids_by_key: &HashMap<String, Vec<String>>,
+) -> Option<std::rc::Rc<Vec<String>>> {
+    let ch_lower = channel.to_lowercase();
+    let ch_collapsed = collapse_ws_lower(channel);
+    let ch_norm = crate::parsers::search::normalize(channel);
+    let ch_bare = crate::parsers::search::bare(channel);
+    let in_channels = allowed_map.is_empty()
+        || allowed_map.contains_key(&ch_lower)
+        || allowed_map.contains_key(&ch_collapsed)
+        || (!ch_norm.is_empty() && allowed_map.contains_key(&ch_norm))
+        || (!ch_bare.is_empty() && allowed_map.contains_key(&ch_bare))
+        || channel_display_names
+            .get(&ch_lower)
+            .is_some_and(|dns| dns.iter().any(|dn| allowed_map.contains_key(dn)));
+    in_channels.then(|| {
+        std::rc::Rc::new(resolve_target_channel_ids(channel, allowed_map, channel_display_names, ids_by_key))
+    })
+}
+
 fn resolve_target_channel_ids(
     channel_raw: &str,
     allowed_map: &HashMap<String, String>,
     channel_display_names: &HashMap<String, Vec<String>>,
+    ids_by_key: &HashMap<String, Vec<String>>,
 ) -> Vec<String> {
     let trimmed = channel_raw.trim();
     if trimmed.is_empty() {
@@ -428,9 +523,21 @@ fn resolve_target_channel_ids(
         }
     }
 
+    // The ids matched so far: a channel whose own tvg-id is one of them finds the programme
+    // there first (the guide views ask tvg-id, then tvg-name, provider name, display name).
+    let by_id: HashSet<String> = targets.iter().map(|t| t.trim().to_lowercase()).collect();
     if let Some(dns) = channel_display_names.get(&ch_lower) {
         for dn in dns {
             if let Some(canonical) = allowed_map.get(dn) {
+                let key = canonical.trim().to_lowercase();
+                // A copy under this name is read only by a channel holding the name whose
+                // tvg-id is not already a target (P2-23).
+                let served = ids_by_key
+                    .get(&key)
+                    .is_some_and(|owners| !owners.is_empty() && owners.iter().all(|o| !o.is_empty() && by_id.contains(o)));
+                if served {
+                    continue;
+                }
                 if seen_lower.insert(canonical.to_lowercase()) {
                     targets.push(canonical.clone());
                 }
@@ -656,5 +763,91 @@ mod tests {
         assert_eq!(progs[0].title, "News & Weather");
         assert_eq!(progs[0].description, "Live coverage & updates");
         assert_eq!(progs[1].title, "Evening Show");
+    }
+
+    fn keyed(xml: &str, keys: &ChannelKeys) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        parse_xmltv_stream_keyed("s1", xml.as_bytes(), keys, 0, i64::MAX, 100, |b| {
+            out.extend(b.iter().map(|p| (p.channel_tvg_id.clone(), p.title.clone())));
+            Ok(())
+        })
+        .unwrap();
+        out.sort();
+        out
+    }
+
+    const TWO_CHANNELS: &str = r#"<?xml version="1.0"?><tv>
+      <channel id="n1.tv"><display-name>News One</display-name></channel>
+      <channel id="f1.tv"><display-name>Film One</display-name></channel>
+      <programme start="20261203120000 +0000" stop="20261203130000 +0000" channel="n1.tv"><title>Headlines</title></programme>
+      <programme start="20261203120000 +0000" stop="20261203130000 +0000" channel="f1.tv"><title>Matinee</title></programme>
+    </tv>"#;
+
+    #[test]
+    fn a_channel_described_after_its_first_programmes_matches_from_then_on() {
+        // The per-channel cache must not keep "no such channel" once the display name arrives.
+        let xml = r#"<?xml version="1.0"?><tv>
+          <programme start="20261203120000 +0000" stop="20261203130000 +0000" channel="a.tv"><title>Early</title></programme>
+          <programme start="20261203130000 +0000" stop="20261203140000 +0000" channel="a.tv"><title>Early 2</title></programme>
+          <channel id="a.tv"><display-name><![CDATA[Alpha]]></display-name></channel>
+          <programme start="20261203140000 +0000" stop="20261203150000 +0000" channel="a.tv"><title>Late</title></programme>
+          <channel id="b.tv"><display-name>Bravo</display-name></channel>
+          <programme start="20261203150000 +0000" stop="20261203160000 +0000" channel="a.tv"><title>Later</title></programme>
+          <programme start="20261203150000 +0000" stop="20261203160000 +0000" channel="b.tv"><title>Bravo show</title></programme>
+        </tv>"#;
+        let mut keys = ChannelKeys::default();
+        keys.add_channel("", "Alpha", "");
+        keys.add_channel("", "Bravo", "");
+        assert_eq!(
+            keyed(xml, &keys),
+            vec![
+                ("Alpha".into(), "Late".into()),
+                ("Alpha".into(), "Later".into()),
+                ("Bravo".into(), "Bravo show".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_programme_is_stored_once_when_its_channel_matches_by_id_and_name() {
+        let mut keys = ChannelKeys::default();
+        keys.add_channel("n1.tv", "News One", "");
+        keys.add_channel("f1.tv", "Film One", "Film One");
+        assert_eq!(
+            keyed(TWO_CHANNELS, &keys),
+            vec![("f1.tv".into(), "Matinee".into()), ("n1.tv".into(), "Headlines".into())]
+        );
+        // Before P2-23 (keys without their channels) each also got a copy under its name.
+        let before = ChannelKeys::from_allowed(keys.allowed.clone());
+        assert_eq!(keyed(TWO_CHANNELS, &before).len(), 4);
+    }
+
+    #[test]
+    fn a_channel_matching_only_by_name_keeps_its_copy() {
+        let mut keys = ChannelKeys::default();
+        keys.add_channel("", "News One", "");
+        keys.add_channel("f9.tv", "Film One", "");
+        assert_eq!(
+            keyed(TWO_CHANNELS, &keys),
+            vec![("Film One".into(), "Matinee".into()), ("News One".into(), "Headlines".into())]
+        );
+    }
+
+    #[test]
+    fn a_name_shared_with_a_channel_whose_id_did_not_match_keeps_the_copy() {
+        let mut keys = ChannelKeys::default();
+        keys.add_channel("n1.tv", "News One", "");
+        keys.add_channel("n9.tv", "News One", "");
+        keys.add_channel("f1.tv", "Film One", "");
+        keys.add_channel("", "Film One", "");
+        assert_eq!(
+            keyed(TWO_CHANNELS, &keys),
+            vec![
+                ("Film One".into(), "Matinee".into()),
+                ("News One".into(), "Headlines".into()),
+                ("f1.tv".into(), "Matinee".into()),
+                ("n1.tv".into(), "Headlines".into()),
+            ]
+        );
     }
 }
