@@ -7,6 +7,8 @@ import { promptParentalPin } from "./PinModal";
 const getRowHeight = () => Math.max(84, Math.round(84 * Math.max(1, store.get().display.textScale || 1)));
 const EPG_CACHE_TTL_MS = 60_000;
 const FALLBACK_MAX_CONCURRENT = 4;
+/** Same order as `localeCompare` without arguments, without building a collator per call. */
+const nameCollator = new Intl.Collator();
 
 interface NowNextEntry {
   now: EpgProgram | null;
@@ -64,6 +66,45 @@ export function createQuickGuide(
 
   let filteredChannels: ChannelItem[] = [];
   let activeMenu: HTMLElement | null = null;
+
+  // Per-list index (P3-05): built once per channel list, so a category click filters nothing.
+  let indexedList: ChannelItem[] | null = null;
+  let shownChannels: ChannelItem[] = [];
+  let byGroup = new Map<string, ChannelItem[]>();
+  let favoriteCount = 0;
+  /** Ordered lists by `selection|sort`, for the indexed list. */
+  const orderedLists = new Map<string, ChannelItem[]>();
+  const indexChannels = (channels: ChannelItem[]) => {
+    if (indexedList === channels) return;
+    indexedList = channels;
+    shownChannels = [];
+    byGroup = new Map();
+    favoriteCount = 0;
+    orderedLists.clear();
+    for (const c of channels) {
+      if (c.isHidden) continue;
+      shownChannels.push(c);
+      if (c.isFavorite) favoriteCount++;
+      const list = byGroup.get(c.groupId);
+      if (list) list.push(c);
+      else byGroup.set(c.groupId, [c]);
+    }
+  };
+
+  // Viewport metrics kept here: reading them from the DOM after a change forces a layout.
+  let viewportTop = 0;
+  let viewportHeight = 0;
+  const setViewportTop = (top: number) => {
+    viewportTop = top;
+    chViewport.scrollTop = top;
+  };
+  new ResizeObserver(() => {
+    const h = chViewport.clientHeight;
+    if (h === viewportHeight) return;
+    viewportHeight = h;
+    // A taller pane (window resized) needs rows below the ones already drawn.
+    if (store.get().activeView === "quick-guide") renderVirtualRows();
+  }).observe(chViewport);
   let scrollEpgTimer: number | null = null;
 
   const nowNextCache = new Map<string, NowNextEntry>();
@@ -120,8 +161,8 @@ export function createQuickGuide(
   const getVisibleSlice = (): ChannelItem[] => {
     if (filteredChannels.length === 0) return [];
     const rowH = getRowHeight();
-    const scrollTop = chViewport.scrollTop;
-    const viewH = chViewport.clientHeight || 520;
+    const scrollTop = viewportTop;
+    const viewH = viewportHeight || 520;
     const startIdx = Math.max(0, Math.floor(scrollTop / rowH) - 3);
     const endIdx = Math.min(filteredChannels.length - 1, Math.ceil((scrollTop + viewH) / rowH) + 3);
     return filteredChannels.slice(startIdx, endIdx + 1);
@@ -274,42 +315,55 @@ export function createQuickGuide(
     }, 150);
   };
 
-  const computeChannels = () => {
+  const orderedList = (sel: string): ChannelItem[] => {
     const s = store.get();
-    const q = filterIn.value.trim().toLowerCase();
-    let list = s.channels.filter((c) => !c.isHidden);
-
-    if (s.selectedGroupId === "favorites") {
-      list = list.filter((c) => c.isFavorite);
-      if (sortMode === "custom") {
-        list.sort((a, b) => (a.favoriteOrder ?? 1e9) - (b.favoriteOrder ?? 1e9));
-      }
-    } else if (s.selectedGroupId === "recent") {
-      const idxMap = new Map(s.recentIds.map((id, i) => [id, i]));
-      list = list.filter((c) => idxMap.has(c.id));
-      if (sortMode === "custom") {
-        list.sort((a, b) => (idxMap.get(a.id) ?? 999) - (idxMap.get(b.id) ?? 999));
-      }
-    } else if (s.selectedGroupId !== "all") {
-      list = list.filter((c) => c.groupId === s.selectedGroupId);
-      if (sortMode === "custom") {
-        list.sort((a, b) => (a.groupOrder ?? 1e9) - (b.groupOrder ?? 1e9));
-      }
+    if (sel === "recent") {
+      // Recent order is the list's own; not cached, as it changes on every tune.
+      const list = s.recentIds
+        .map((id) => store.getChannelById(id))
+        .filter((c): c is ChannelItem => c !== undefined && !c.isHidden);
+      return sortMode === "custom" ? list : sortList(list);
     }
+    const key = `${sel}|${sortMode}`;
+    const cached = orderedLists.get(key);
+    if (cached) return cached;
+    let list: ChannelItem[];
+    if (sel === "favorites") {
+      list = shownChannels.filter((c) => c.isFavorite);
+      if (sortMode === "custom") list.sort((a, b) => (a.favoriteOrder ?? 1e9) - (b.favoriteOrder ?? 1e9));
+    } else if (sel === "all") {
+      list = sortMode === "custom" ? shownChannels : shownChannels.slice();
+    } else {
+      list = (byGroup.get(sel) ?? []).slice();
+      if (sortMode === "custom") list.sort((a, b) => (a.groupOrder ?? 1e9) - (b.groupOrder ?? 1e9));
+    }
+    if (sortMode !== "custom") sortList(list);
+    orderedLists.set(key, list);
+    return list;
+  };
 
+  /** Sorts in place by the chosen name or number order. */
+  const sortList = (list: ChannelItem[]): ChannelItem[] => {
     if (sortMode === "az") {
-      list.sort((a, b) => a.displayName.localeCompare(b.displayName));
+      list.sort((a, b) => nameCollator.compare(a.displayName, b.displayName));
     } else if (sortMode === "za") {
-      list.sort((a, b) => b.displayName.localeCompare(a.displayName));
+      list.sort((a, b) => nameCollator.compare(b.displayName, a.displayName));
     } else if (sortMode === "num") {
       list.sort((a, b) => {
         const na = a.channelNumber > 0 ? a.channelNumber : 1e9;
         const nb = b.channelNumber > 0 ? b.channelNumber : 1e9;
         if (na !== nb) return na - nb;
-        return a.displayName.localeCompare(b.displayName);
+        return nameCollator.compare(a.displayName, b.displayName);
       });
     }
+    return list;
+  };
 
+  const computeChannels = () => {
+    const s = store.get();
+    indexChannels(s.channels);
+    const q = filterIn.value.trim().toLowerCase();
+    let list = orderedList(s.selectedGroupId);
     if (q) {
       list = list.filter(
         (c) =>
@@ -320,42 +374,85 @@ export function createQuickGuide(
     filteredChannels = list;
   };
 
-  const renderGroups = () => {
-    const s = store.get();
-    clear(groupList);
+  // The category list keeps its buttons (P3-05): a toggle adds or removes one, a click moves
+  // the active mark between two, and counts and names are updated in place.
+  const groupButtons = new Map<string, HTMLElement>();
+  let groupsFor: unknown[] | null = null;
+  let activeGroupId: string | null = null;
 
-    const visibleGroups = s.groups.filter((g) => !g.isHidden);
-    const favCount = s.channels.filter((c) => !c.isHidden && c.isFavorite).length;
+  const markActiveGroup = (id: string) => {
+    if (activeGroupId === id) return;
+    if (activeGroupId !== null) groupButtons.get(activeGroupId)?.classList.remove("active");
+    groupButtons.get(id)?.classList.add("active");
+    activeGroupId = id;
+  };
 
-    const presets: [string, string, number][] = [
-      ["all", "All Channels", s.channels.filter((c) => !c.isHidden).length],
-      ["favorites", "★ Favorites", favCount],
-      ["recent", "↺ Recent", s.recentIds.length],
-    ];
+  const selectGroup = (id: string) => {
+    setViewportTop(0);
+    store.set({ selectedGroupId: id });
+  };
 
-    for (const [id, name, cnt] of presets) {
-      const btn = el("button", s.selectedGroupId === id ? "qg-group-btn active" : "qg-group-btn");
-      btn.append(el("span", undefined, name), el("span", "panel-subtitle", String(cnt)));
-      btn.onclick = () => {
-        store.set({ selectedGroupId: id });
-        chViewport.scrollTop = 0;
-      };
-      groupList.appendChild(btn);
-    }
-
-    for (const g of visibleGroups) {
-      const btn = el("button", s.selectedGroupId === g.id ? "qg-group-btn active" : "qg-group-btn");
-      const nameSpan = el("span", undefined, g.displayName || g.name);
+  const makeGroupButton = (id: string, name: string, count: string, ellipsis: boolean): HTMLElement => {
+    const btn = el("button", "qg-group-btn");
+    const nameSpan = el("span", undefined, name);
+    if (ellipsis) {
       nameSpan.style.overflow = "hidden";
       nameSpan.style.textOverflow = "ellipsis";
       nameSpan.style.whiteSpace = "nowrap";
-      btn.append(nameSpan, el("span", "panel-subtitle", String(g.channelCount)));
-      btn.onclick = () => {
-        store.set({ selectedGroupId: g.id });
-        chViewport.scrollTop = 0;
-      };
-      groupList.appendChild(btn);
     }
+    btn.append(nameSpan, el("span", "panel-subtitle", count));
+    btn.onclick = () => selectGroup(id);
+    return btn;
+  };
+
+  const renderGroups = () => {
+    const s = store.get();
+    indexChannels(s.channels);
+    const key: unknown[] = [s.groups, s.channels, s.recentIds, s.channelsPartial];
+    if (groupsFor && key.every((v, i) => v === groupsFor![i])) {
+      markActiveGroup(s.selectedGroupId);
+      return;
+    }
+    groupsFor = key;
+
+    // While only the first rows are loaded, the list's own counts are not known yet.
+    const pending = s.channelsPartial;
+    const wanted: [id: string, name: string, count: string, ellipsis: boolean][] = [
+      ["all", "All Channels", pending ? "…" : String(shownChannels.length), false],
+      ["favorites", "★ Favorites", pending ? "…" : String(favoriteCount), false],
+      ["recent", "↺ Recent", String(s.recentIds.length), false],
+    ];
+    for (const g of s.groups) {
+      if (!g.isHidden) wanted.push([g.id, g.displayName || g.name, String(g.channelCount), true]);
+    }
+
+    const wantedIds = new Set(wanted.map((w) => w[0]));
+    for (const [id, btn] of groupButtons) {
+      if (wantedIds.has(id)) continue;
+      btn.remove();
+      groupButtons.delete(id);
+      if (activeGroupId === id) activeGroupId = null;
+    }
+    let cursor = groupList.firstChild;
+    for (const [id, name, count, ellipsis] of wanted) {
+      let btn = groupButtons.get(id);
+      if (!btn) {
+        btn = makeGroupButton(id, name, count, ellipsis);
+        groupButtons.set(id, btn);
+      } else {
+        const [nameSpan, countSpan] = btn.children;
+        if (nameSpan.textContent !== name) nameSpan.textContent = name;
+        if (countSpan.textContent !== count) countSpan.textContent = count;
+      }
+      if (btn === cursor) cursor = cursor.nextSibling;
+      else groupList.insertBefore(btn, cursor);
+    }
+    while (cursor) {
+      const next = cursor.nextSibling;
+      groupList.removeChild(cursor);
+      cursor = next;
+    }
+    markActiveGroup(s.selectedGroupId);
   };
 
   const renderVirtualRows = () => {
@@ -372,8 +469,8 @@ export function createQuickGuide(
     }
 
     const nowMs = Date.now();
-    const scrollTop = chViewport.scrollTop;
-    const viewH = chViewport.clientHeight || 520;
+    const scrollTop = viewportTop;
+    const viewH = viewportHeight || 520;
     const startIdx = Math.max(0, Math.floor(scrollTop / rowH) - 3);
     const endIdx = Math.min(filteredChannels.length - 1, Math.ceil((scrollTop + viewH) / rowH) + 3);
 
@@ -645,7 +742,7 @@ export function createQuickGuide(
     sortMode = sortSelect.value as LiveSortMode;
     store.updateUiPrefs({ liveSortMode: sortMode });
     computeChannels();
-    chViewport.scrollTop = 0;
+    setViewportTop(0);
     renderVirtualRows();
     scheduleEpgRefresh();
   };
@@ -653,6 +750,7 @@ export function createQuickGuide(
   chViewport.addEventListener(
     "scroll",
     () => {
+      viewportTop = chViewport.scrollTop;
       renderVirtualRows();
       scheduleEpgRefresh();
     },
@@ -661,7 +759,7 @@ export function createQuickGuide(
 
   filterIn.addEventListener("input", () => {
     computeChannels();
-    chViewport.scrollTop = 0;
+    setViewportTop(0);
     renderVirtualRows();
     scheduleEpgRefresh();
   });
@@ -684,7 +782,7 @@ export function createQuickGuide(
     computeChannels();
     renderVirtualRows();
     scheduleEpgRefresh();
-  }, ["activeView", "sources", "groups", "channels", "recentIds", "selectedGroupId", "currentChannelId", "display", "uiPrefs"]);
+  }, ["activeView", "sources", "groups", "channels", "channelsPartial", "recentIds", "selectedGroupId", "currentChannelId", "display", "uiPrefs"]);
 
   return panel;
 }

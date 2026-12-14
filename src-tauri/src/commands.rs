@@ -206,9 +206,13 @@ pub fn finish_installer_setup(app: tauri::AppHandle) {
 }
 
 #[tauri::command]
-pub async fn list_sources(state: State<'_, AppState>) -> AppResult<Vec<SourceSummary>> {
-    // The Settings and account lists show live counts; playback and search use the stored ones.
+pub async fn list_sources(state: State<'_, AppState>, stored_counts: Option<bool>) -> AppResult<Vec<SourceSummary>> {
+    // The Settings and account lists show live counts; playback and search use the stored ones,
+    // as does the first paint at launch (P3-05), which then loads the live ones.
     let db = Arc::clone(&state.db);
+    if stored_counts == Some(true) {
+        return run_blocking(move || db.list_sources()).await;
+    }
     run_blocking(move || db.list_sources_with_counts()).await
 }
 
@@ -1594,6 +1598,29 @@ pub async fn list_channels(
 ) -> AppResult<Vec<ChannelItem>> {
     let db = Arc::clone(&state.db);
     run_blocking(move || db.list_channels(include_hidden_groups)).await
+}
+
+/// The first rows to show at launch while the full list loads (P3-05): one category's channels,
+/// or the first `limit` channels of the list.
+#[tauri::command]
+pub async fn list_channels_window(
+    state: State<'_, AppState>,
+    group_id: Option<String>,
+    limit: usize,
+) -> AppResult<Vec<ChannelItem>> {
+    let db = Arc::clone(&state.db);
+    run_blocking(move || match group_id {
+        Some(g) => db.list_group_channels(&g),
+        None => db.list_channels_head(limit.clamp(1, 2000)),
+    })
+    .await
+}
+
+/// One category's channels, keyed for merging into the full list (P3-05).
+#[tauri::command]
+pub async fn list_group_channels(state: State<'_, AppState>, group_id: String) -> AppResult<Vec<ChannelItem>> {
+    let db = Arc::clone(&state.db);
+    run_blocking(move || db.list_group_channels(&group_id)).await
 }
 
 #[tauri::command]

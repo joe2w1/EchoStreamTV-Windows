@@ -354,6 +354,8 @@ pub fn run() {
             commands::set_group_hidden,
             commands::apply_group_preset,
             commands::list_channels,
+            commands::list_group_channels,
+            commands::list_channels_window,
             commands::save_channel_edit,
             commands::list_recent_channel_ids,
             commands::query_epg_window,

@@ -1065,7 +1065,8 @@ impl Database {
             None
         };
 
-        let conn = self.read_conn();
+        // Short; at launch it must not wait behind the channel list (P3-05).
+        let conn = self.read_conn_interactive();
         let sql = if source_id.is_some() {
             r#"
             SELECT g.id, g.source_id, g.raw_id, g.name, g.order_index, g.is_hidden,
@@ -1144,45 +1145,81 @@ impl Database {
     }
 
     pub fn list_channels(&self, include_hidden_groups: bool) -> AppResult<Vec<ChannelItem>> {
-        self.list_channels_inner(include_hidden_groups, true)
+        self.list_channels_inner(include_hidden_groups, true, None, None)
+    }
+
+    /// One category's channels, ordered and keyed as in `list_channels` (P3-05): showing a hidden
+    /// category adds them to the list in place, without reloading every channel.
+    pub fn list_group_channels(&self, group_id: &str) -> AppResult<Vec<ChannelItem>> {
+        self.list_channels_inner(true, true, Some(group_id), None)
+    }
+
+    /// The first `limit` channels of `list_channels(false)`, for the first rows at launch while
+    /// the full list loads (P3-05). Custom orders apply within these rows only.
+    pub fn list_channels_head(&self, limit: usize) -> AppResult<Vec<ChannelItem>> {
+        self.list_channels_inner(false, true, None, Some(limit))
     }
 
     pub fn list_all_channels_for_snapshot(&self) -> AppResult<Vec<ChannelItem>> {
-        self.list_channels_inner(true, false)
+        self.list_channels_inner(true, false, None, None)
     }
 
     fn list_channels_inner(
         &self,
         include_hidden_groups: bool,
         active_only: bool,
+        group_id: Option<&str>,
+        limit: Option<usize>,
     ) -> AppResult<Vec<ChannelItem>> {
         let name_cleanup = self.get_setting::<NameCleanupConfig>("name_cleanup")?.unwrap_or_default();
-        let conn = self.read_conn();
-        let sql = if active_only {
-            r#"
-            SELECT c.id, c.source_id, c.group_id, c.group_title, c.provider_name, c.stream_id,
+        // A short list must not wait behind a full one (P3-05).
+        let conn = if group_id.is_some() || limit.is_some() { self.read_conn_interactive() } else { self.read_conn() };
+        // Sources in list order; the rank of each is the high part of `list_order` (P3-05).
+        #[allow(clippy::type_complexity)]
+        let sources: Vec<(String, i64, String, String, bool)> = conn
+            .prepare_cached(
+                "SELECT id, active_catalog_gen, source_type, display_host, is_active
+                 FROM sources ORDER BY is_primary DESC, slot ASC",
+            )?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get::<_, i32>(4)? != 0)))?
+            .collect::<Result<_, _>>()?;
+        let source_rank: HashMap<String, i64> =
+            sources.iter().enumerate().map(|(i, src)| (src.0.clone(), i as i64)).collect();
+        const COLS: &str = "c.id, c.source_id, c.group_id, c.group_title, c.provider_name, c.stream_id,
                    c.logo_url, c.tvg_id, c.tvg_name, c.channel_number, c.catchup_type,
-                   c.catchup_days, c.catchup_source, c.tvg_shift_minutes, c.hls_audio_fallback,
-                   s.source_type, s.display_host, g.is_hidden
-            FROM sources s
-            JOIN channel_rows c ON c.source_id = s.id AND c.gen = s.active_catalog_gen
-            LEFT JOIN group_rows g ON g.id = c.group_id AND g.gen = c.gen
-            WHERE s.is_active = 1
-            ORDER BY s.is_primary DESC, s.slot ASC, c.rowid ASC
-            "#
-        } else {
-            r#"
-            SELECT c.id, c.source_id, c.group_id, c.group_title, c.provider_name, c.stream_id,
-                   c.logo_url, c.tvg_id, c.tvg_name, c.channel_number, c.catchup_type,
-                   c.catchup_days, c.catchup_source, c.tvg_shift_minutes, c.hls_audio_fallback,
-                   s.source_type, s.display_host, g.is_hidden
-            FROM sources s
-            JOIN channel_rows c ON c.source_id = s.id AND c.gen = s.active_catalog_gen
-            LEFT JOIN group_rows g ON g.id = c.group_id AND g.gen = c.gen
-            ORDER BY s.is_primary DESC, s.slot ASC, c.rowid ASC
-            "#
-        };
-        let mut stmt = conn.prepare_cached(sql)?;
+                   c.catchup_days, c.catchup_source, c.tvg_shift_minutes, c.hls_audio_fallback";
+        // A category: its channels, in list order. Otherwise one statement per source, in list
+        // order: each reads its rows in index order, so the first rows come without a sort of
+        // the whole list (P3-05).
+        let mut statements: Vec<(String, Vec<Box<dyn rusqlite::ToSql>>)> = Vec::new();
+        match group_id {
+            Some(g) => statements.push((
+                format!(
+                    "SELECT {COLS}, s.source_type, s.display_host, g.is_hidden, c.rowid
+                     FROM channel_rows c INDEXED BY idx_channel_rows_group
+                     CROSS JOIN sources s ON s.id = c.source_id AND s.active_catalog_gen = c.gen
+                     LEFT JOIN group_rows g ON g.id = c.group_id AND g.gen = c.gen
+                     WHERE c.group_id = ?1 AND (s.is_active = 1 OR ?2 = 0)
+                     ORDER BY s.is_primary DESC, s.slot ASC, c.rowid ASC"
+                ),
+                vec![Box::new(g.to_string()), Box::new(active_only)],
+            )),
+            None => {
+                let sql = format!(
+                    "SELECT {COLS}, ?3, ?4, g.is_hidden, c.rowid
+                     FROM channel_rows c INDEXED BY idx_channel_rows_source
+                     LEFT JOIN group_rows g ON g.id = c.group_id AND g.gen = c.gen
+                     WHERE c.source_id = ?1 AND c.gen = ?2
+                     ORDER BY c.rowid ASC"
+                );
+                for (id, gen, source_type, host, _) in sources.iter().filter(|src| src.4 || !active_only) {
+                    statements.push((
+                        sql.clone(),
+                        vec![Box::new(id.clone()), Box::new(*gen), Box::new(source_type.clone()), Box::new(host.clone())],
+                    ));
+                }
+            }
+        }
 
         let mut edits_stmt = conn.prepare_cached(
             "SELECT channel_ref, is_favorite, favorite_order, is_hidden, custom_name, group_order, is_locked FROM channel_edits",
@@ -1207,7 +1244,7 @@ impl Database {
         }
 
         let mut out = Vec::new();
-        let rows = stmt.query_map([], |r| {
+        let map_row = |r: &rusqlite::Row<'_>| {
             let id: String = r.get(0)?;
             let source_id: String = r.get(1)?;
             let group_id: String = r.get(2)?;
@@ -1226,7 +1263,9 @@ impl Database {
             let source_type_str: String = r.get(15)?;
             let display_host: String = r.get(16)?;
             let group_hidden: bool = r.get::<_, Option<i32>>(17)?.unwrap_or(0) != 0;
-            Ok((
+            let rowid: i64 = r.get(18)?;
+            Ok::<_, rusqlite::Error>((
+                rowid,
                 id,
                 source_id,
                 group_id,
@@ -1246,83 +1285,97 @@ impl Database {
                 display_host,
                 group_hidden,
             ))
-        })?;
+        };
 
-        for row in rows {
-            let (
-                id,
-                source_id,
-                group_id,
-                group_title,
-                provider_name,
-                stream_id,
-                logo_url,
-                tvg_id,
-                tvg_name,
-                channel_number,
-                catchup_type,
-                catchup_days,
-                catchup_source,
-                tvg_shift_minutes,
-                hls_audio_fallback,
-                source_type_str,
-                display_host,
-                group_hidden,
-            ) = row?;
+        'statements: for (sql, params) in &statements {
+            let mut stmt = conn.prepare_cached(sql)?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(params.iter()), map_row)?;
+            for row in rows {
+                if limit.is_some_and(|n| out.len() >= n) {
+                    break 'statements;
+                }
+                let (
+                    rowid,
+                    id,
+                    source_id,
+                    group_id,
+                    group_title,
+                    provider_name,
+                    stream_id,
+                    logo_url,
+                    tvg_id,
+                    tvg_name,
+                    channel_number,
+                    catchup_type,
+                    catchup_days,
+                    catchup_source,
+                    tvg_shift_minutes,
+                    hls_audio_fallback,
+                    source_type_str,
+                    display_host,
+                    group_hidden,
+                ) = row?;
 
-            let channel_ref = make_channel_ref(
-                &SourceType::from_str_lossy(&source_type_str),
-                &display_host,
-                &stream_id,
-                &tvg_id,
-                &provider_name,
-            );
+                let channel_ref = make_channel_ref(
+                    &SourceType::from_str_lossy(&source_type_str),
+                    &display_host,
+                    &stream_id,
+                    &tvg_id,
+                    &provider_name,
+                );
 
-            let (is_fav, fav_ord, is_hid, custom_name, grp_ord, is_locked) = edits_map
-                .get(&channel_ref)
-                .cloned()
-                .unwrap_or((false, None, false, None, None, false));
+                let (is_fav, fav_ord, is_hid, custom_name, grp_ord, is_locked) = edits_map
+                    .get(&channel_ref)
+                    .cloned()
+                    .unwrap_or((false, None, false, None, None, false));
 
-            if !include_hidden_groups && group_hidden && !is_fav {
-                continue;
-            }
+                if !include_hidden_groups && group_hidden && !is_fav {
+                    continue;
+                }
 
-            let display_name = if let Some(ref cn) = custom_name {
-                if !cn.trim().is_empty() {
-                    cn.trim().to_string()
+                let display_name = if let Some(ref cn) = custom_name {
+                    if !cn.trim().is_empty() {
+                        cn.trim().to_string()
+                    } else {
+                        cleanup::clean_name(&provider_name, name_cleanup.country_prefixes, &name_cleanup.prefixes)
+                    }
                 } else {
                     cleanup::clean_name(&provider_name, name_cleanup.country_prefixes, &name_cleanup.prefixes)
-                }
-            } else {
-                cleanup::clean_name(&provider_name, name_cleanup.country_prefixes, &name_cleanup.prefixes)
-            };
+                };
 
-            out.push(ChannelItem {
-                id,
-                source_id,
-                group_id,
-                group_title,
-                provider_name,
-                display_name,
-                stream_id,
-                logo_url,
-                tvg_id,
-                tvg_name,
-                channel_number,
-                catchup_type,
-                catchup_days,
-                catchup_source,
-                tvg_shift_minutes,
-                hls_audio_fallback,
-                is_favorite: is_fav,
-                favorite_order: fav_ord,
-                is_hidden: is_hid,
-                custom_name,
-                group_order: grp_ord,
-                is_locked,
-                channel_ref,
-            });
+                let list_order = (source_rank.get(&source_id).copied().unwrap_or(0) << 40) | rowid;
+                out.push(ChannelItem {
+                    id,
+                    source_id,
+                    group_id,
+                    group_title,
+                    provider_name,
+                    display_name,
+                    stream_id,
+                    logo_url,
+                    tvg_id,
+                    tvg_name,
+                    channel_number,
+                    catchup_type,
+                    catchup_days,
+                    catchup_source,
+                    tvg_shift_minutes,
+                    hls_audio_fallback,
+                    is_favorite: is_fav,
+                    favorite_order: fav_ord,
+                    is_hidden: is_hid,
+                    custom_name,
+                    group_order: grp_ord,
+                    is_locked,
+                    channel_ref,
+                    list_order,
+                });
+            }
         }
+
+        // Each position keeps its row's key: a channel moved within its category takes the key of
+        // the position it moves to (P3-05).
+        let position_keys: Vec<i64> = out.iter().map(|c| c.list_order).collect();
 
         // Preserve source/group order while ordering channels within the same group_id by
         // (group_order.is_none(), group_order.unwrap_or(i32::MAX), original_idx).
@@ -1354,6 +1407,9 @@ impl Database {
             for (pos, (_, ch)) in positions.into_iter().zip(entries.into_iter()) {
                 out[pos] = ch;
             }
+        }
+        for (ch, key) in out.iter_mut().zip(position_keys) {
+            ch.list_order = key;
         }
 
         Ok(out)
@@ -1480,6 +1536,7 @@ impl Database {
             group_order: grp_ord,
             is_locked,
             channel_ref,
+            list_order: 0,
         }))
     }
 
@@ -3749,6 +3806,7 @@ impl Database {
                         group_order: grp_ord,
                         is_locked,
                         channel_ref,
+                        list_order: 0,
                     };
                     ch_hits.push((
                         rank,
@@ -4446,7 +4504,8 @@ impl Database {
     }
 
     pub fn list_reminders(&self) -> AppResult<Vec<ReminderItem>> {
-        let conn = self.read_conn();
+        // Short; at launch it must not wait behind the channel list (P3-05).
+        let conn = self.read_conn_interactive();
         let mut stmt = conn.prepare_cached(
             "SELECT id, channel_id, channel_ref, channel_name, title, start_utc_ms, stop_utc_ms, fired FROM reminders ORDER BY start_utc_ms ASC",
         )?;
@@ -4672,7 +4731,8 @@ impl Database {
     }
 
     pub fn list_recordings(&self) -> AppResult<Vec<crate::recording::RecordingItem>> {
-        let conn = self.read_conn();
+        // Short; at launch it must not wait behind the channel list (P3-05).
+        let conn = self.read_conn_interactive();
         let mut stmt = conn.prepare_cached(
             "SELECT id, channel_id, source_id, channel_name, title, start_utc_ms, stop_utc_ms,
                     status, file_path, bytes_written, note, position_ms, stream_url, user_agent, referrer,
@@ -8540,6 +8600,74 @@ mod tests {
             catchup_days: 0,
             catchup_source: String::new(),
             tvg_shift_minutes: 0,
+        }
+    }
+
+    #[test]
+    fn a_category_list_carries_the_keys_of_the_full_list() {
+        // P3-05: showing a hidden category merges its own list into the full list by list_order.
+        let db = Database::open_in_memory().unwrap();
+        db.upsert_source(&make_test_source("s1")).unwrap();
+        db.upsert_source(&make_test_source("s2")).unwrap();
+        let groups = [cat_group("s1", "a", "A", 0), cat_group("s1", "b", "B", 1)];
+        // the two categories interleave in the playlist
+        let chans: Vec<_> = (1..=8).map(|i| cat_channel("s1", &i.to_string(), if i % 2 == 0 { "a" } else { "b" }, &format!("Ch {i}"))).collect();
+        db.replace_catalog("s1", &groups, &chans, 1).unwrap();
+        db.replace_catalog("s2", &[cat_group("s2", "a", "A", 0)], &[cat_channel("s2", "1", "a", "Other")], 1).unwrap();
+        // a custom order inside category A: channel 6 first, then 2
+        let full = db.list_channels(false).unwrap();
+        let ref_of = |id: &str| full.iter().find(|c| c.id == id).unwrap().channel_ref.clone();
+        for (id, ord) in [("s1:6", 0), ("s1:2", 1)] {
+            db.upsert_channel_edit(&ChannelEditInput {
+                channel_ref: ref_of(id),
+                is_favorite: None,
+                favorite_order: None,
+                is_hidden: None,
+                custom_name: None,
+                group_order: Some(ord),
+                is_locked: None,
+            })
+            .unwrap();
+        }
+        let full = db.list_channels(false).unwrap();
+        let keys: Vec<i64> = full.iter().map(|c| c.list_order).collect();
+        assert!(keys.windows(2).all(|w| w[0] < w[1]), "the full list is in key order: {keys:?}");
+        let a_ids: Vec<&str> = full.iter().filter(|c| c.group_id == "s1|a").map(|c| c.id.as_str()).collect();
+        assert_eq!(a_ids, ["s1:6", "s1:2", "s1:4", "s1:8"], "custom order inside A");
+        let a_list = db.list_group_channels("s1|a").unwrap();
+        assert_eq!(a_list.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), a_ids);
+        for c in &a_list {
+            let in_full = full.iter().find(|f| f.id == c.id).unwrap();
+            assert_eq!(c.list_order, in_full.list_order, "{}", c.id);
+        }
+        // each source has its own rank in the high bits
+        let rank = |id: &str| full.iter().find(|c| c.id == id).unwrap().list_order >> 40;
+        assert_ne!(rank("s2:1"), rank("s1:1"));
+        // a hidden category leaves the list; its own list still answers
+        db.set_group_hidden("s1|b", true).unwrap();
+        assert_eq!(db.list_channels(false).unwrap().len(), 5);
+        assert_eq!(db.list_group_channels("s1|b").unwrap().len(), 4);
+    }
+
+    #[test]
+    fn the_launch_head_is_the_start_of_the_full_list() {
+        // P3-05: the first rows at launch are the first rows of `list_channels(false)`, keys
+        // included, read per source in index order (no sort of the whole list).
+        let db = Database::open_in_memory().unwrap();
+        db.upsert_source(&make_test_source("s1")).unwrap();
+        db.upsert_source(&make_test_source("s2")).unwrap();
+        let groups = [cat_group("s1", "a", "A", 0), cat_group("s1", "b", "B", 1)];
+        let chans: Vec<_> = (1..=6).map(|i| cat_channel("s1", &i.to_string(), if i <= 3 { "a" } else { "b" }, &format!("Ch {i}"))).collect();
+        db.replace_catalog("s1", &groups, &chans, 1).unwrap();
+        db.replace_catalog("s2", &[cat_group("s2", "a", "A", 0)], &[cat_channel("s2", "1", "a", "Other")], 1).unwrap();
+        db.set_group_hidden("s1|a", true).unwrap(); // hidden rows are skipped before the limit
+        let full = db.list_channels(false).unwrap();
+        assert_eq!(full.len(), 4);
+        for n in [1, 3, 4, 10] {
+            let head = db.list_channels_head(n).unwrap();
+            let want: Vec<(String, i64)> = full.iter().take(n).map(|c| (c.id.clone(), c.list_order)).collect();
+            let got: Vec<(String, i64)> = head.iter().map(|c| (c.id.clone(), c.list_order)).collect();
+            assert_eq!(got, want, "head {n}");
         }
     }
 
