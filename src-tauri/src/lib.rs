@@ -230,8 +230,9 @@ pub fn run() {
             if !installer_setup_mode {
                 crate::scheduler::spawn(app.handle().clone());
             }
-            // Search rows a migration left to refill (P2-21), after the first screen so the
-            // channel list does not wait for them: a Search index job with progress and Cancel.
+            // Search rows a migration left to refill (P2-21; every search table since P2-13),
+            // after the first screen so the channel list does not wait for them: a Search index
+            // job with progress and Cancel.
             if !installer_setup_mode && db.index_pending() {
                 let db_ix = Arc::clone(&db);
                 let jobs_ix = Arc::clone(&jobs);
@@ -239,7 +240,7 @@ pub fn run() {
                 let _ = std::thread::Builder::new().name("search-index".into()).spawn(move || {
                     crate::perf::wait_launch_ready(Duration::from_secs(15));
                     let t0 = std::time::Instant::now();
-                    let guard = jobs_ix.start("index", "", "TV guide", "Indexing");
+                    let guard = jobs_ix.start("index", "", "Channels, VOD and TV guide", "Indexing");
                     let res = {
                         let _job = crate::jobs::enter(guard.job().clone());
                         let _perf = tracing::info_span!("perf.index_backfill").entered();
@@ -247,7 +248,7 @@ pub fn run() {
                     };
                     match guard.finish(res) {
                         Ok(n) => player_ix.push_log(&format!(
-                            "Search index rebuilt after the update: {n} TV guide rows in {:.1} s",
+                            "Search index rebuilt after the update: {n} rows in {:.1} s",
                             t0.elapsed().as_secs_f64()
                         )),
                         Err(e) => player_ix.push_log(&format!(

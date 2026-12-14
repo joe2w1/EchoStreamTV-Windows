@@ -271,36 +271,28 @@ impl Database {
             .collect::<Result<_, _>>()?;
         let mut indexed = 0u64;
         for (name, next, end) in pending {
-            match name.as_str() {
-                "epg_fts" => indexed += self.refill_epg_fts(next, end)?,
-                _ => {
-                    self.write_bulk()?.execute("DELETE FROM pending_index WHERE name = ?1", params![name])?;
-                }
+            if SEARCH_TABLES.iter().any(|(t, _)| *t == name) {
+                indexed += self.refill_search_table(&name, next, end)?;
+            } else {
+                self.write_bulk()?.execute("DELETE FROM pending_index WHERE name = ?1", params![name])?;
             }
         }
         self.index_pending.store(false, Ordering::SeqCst);
         Ok(indexed)
     }
 
-    fn refill_epg_fts(&self, mut next: i64, end: i64) -> AppResult<u64> {
+    fn refill_search_table(&self, name: &str, mut next: i64, end: i64) -> AppResult<u64> {
         let mut indexed = 0u64;
         loop {
             crate::jobs::checkpoint("Indexing", next.max(0) as u64, end.max(0) as u64)?;
-            let hi = (next + INDEX_CHUNK).min(end);
+            let hi = next.saturating_add(INDEX_CHUNK).min(end);
             let mut conn = self.write_bulk()?;
             let tx = conn.transaction()?;
-            indexed += tx.execute(
-                "INSERT INTO epg_fts (rowid, program_id, source_id, channel_tvg_id, title, description)
-                 SELECT p.rowid, p.id, p.source_id, p.channel_tvg_id, p.title, p.description
-                 FROM epg_programs p
-                 WHERE p.rowid > ?1 AND p.rowid <= ?2
-                   AND NOT EXISTS (SELECT 1 FROM epg_fts f WHERE f.rowid = p.rowid)",
-                params![next, hi],
-            )? as u64;
+            indexed += fill_search_chunk_tx(&tx, name, next, hi, hi >= end)? as u64;
             if hi >= end {
-                tx.execute("DELETE FROM pending_index WHERE name = 'epg_fts'", [])?;
+                tx.execute("DELETE FROM pending_index WHERE name = ?1", params![name])?;
             } else {
-                tx.execute("UPDATE pending_index SET next_rowid = ?1 WHERE name = 'epg_fts'", params![hi])?;
+                tx.execute("UPDATE pending_index SET next_rowid = ?2 WHERE name = ?1", params![name, hi])?;
             }
             tx.commit()?;
             if hi >= end {
@@ -525,13 +517,13 @@ impl Database {
     pub fn delete_source(&self, source_id: &str) -> AppResult<()> {
         let mut conn = self.write_bulk()?;
         let tx = conn.transaction()?;
-        tx.execute("DELETE FROM channels_fts WHERE source_id = ?1", params![source_id])?;
-        tx.execute("DELETE FROM vod_fts WHERE source_id = ?1", params![source_id])?;
-        tx.execute(
-            "DELETE FROM xtream_vod_fts WHERE rowid IN (SELECT rowid FROM xtream_vod_titles WHERE source_id = ?1)",
-            params![source_id],
-        )?;
-        tx.execute("DELETE FROM epg_fts WHERE source_id = ?1", params![source_id])?;
+        // Search rows by their catalogue rows' rowids (no scan of a search table, P2-13); the
+        // guide's with its programmes' old text, before they go.
+        for (fts, table) in DELETE_SOURCE_SEARCH_ROWS {
+            tx.execute(&delete_source_search_rows_sql(fts, table), params![source_id])?;
+        }
+        unindex_epg_source_tx(&tx, source_id)?;
+        tx.execute("DELETE FROM epg_programs WHERE source_id = ?1", params![source_id])?;
         tx.execute("DELETE FROM sources WHERE id = ?1", params![source_id])?;
         tx.commit()?;
         Ok(())
@@ -798,7 +790,7 @@ impl Database {
                         rowid,
                         ch.id,
                         ch.source_id,
-                        display_name,
+                        fts_display_name(display_name, &ch.provider_name),
                         ch.provider_name,
                         ch.group_title,
                     ])?;
@@ -2152,10 +2144,7 @@ impl Database {
         let tx = conn.transaction()?;
         let gen: i64 =
             tx.query_row("SELECT active_epg_gen FROM sources WHERE id = ?1", params![source_id], |r| r.get(0))?;
-        tx.execute(
-            "DELETE FROM epg_fts WHERE rowid IN (SELECT rowid FROM epg_programs WHERE source_id = ?1)",
-            params![source_id],
-        )?;
+        unindex_epg_source_tx(&tx, source_id)?;
         tx.execute("DELETE FROM epg_programs WHERE source_id = ?1", params![source_id])?;
         insert_epg_programs_tx(&tx, gen, programs)?;
         tx.commit()?;
@@ -2258,23 +2247,30 @@ impl Database {
         loop {
             let mut conn = self.write_bulk()?;
             let tx = conn.transaction()?;
-            let rowids: Vec<i64> = tx
-                .prepare_cached("SELECT rowid FROM epg_programs WHERE source_id = ?1 AND gen = ?2 LIMIT ?3")?
-                .query_map(params![source_id, gen, EPG_DELETE_CHUNK as i64], |r| r.get(0))?
+            let pending = epg_index_pending_range(&tx)?;
+            let rows: Vec<(i64, String, String)> = tx
+                .prepare_cached(
+                    "SELECT rowid, title, category FROM epg_programs WHERE source_id = ?1 AND gen = ?2 LIMIT ?3",
+                )?
+                .query_map(params![source_id, gen, EPG_DELETE_CHUNK as i64], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
                 .collect::<Result<_, _>>()?;
-            if rowids.is_empty() {
+            if rows.is_empty() {
                 return Ok(total);
             }
             {
-                let mut del_fts = tx.prepare_cached("DELETE FROM epg_fts WHERE rowid = ?1")?;
+                let mut fts_del = tx.prepare_cached(
+                    "INSERT INTO epg_fts (epg_fts, rowid, title, category) VALUES ('delete', ?1, ?2, ?3)",
+                )?;
                 let mut del = tx.prepare_cached("DELETE FROM epg_programs WHERE rowid = ?1")?;
-                for id in &rowids {
-                    del_fts.execute(params![id])?;
+                for (id, title, category) in &rows {
+                    if epg_row_indexed(pending, *id) {
+                        fts_del.execute(params![id, title, category])?;
+                    }
                     del.execute(params![id])?;
                 }
             }
             tx.commit()?;
-            total += rowids.len();
+            total += rows.len();
         }
     }
 
@@ -3505,7 +3501,13 @@ impl Database {
             });
         }
 
-        let fts_query = search::build_fts5_query(query);
+        // The search tables are skipped, leaving the LIKE scans, while the kill switch
+        // `search_fts_enabled` is false (P2-13). Titles match on any three characters when
+        // migration 14 made them trigram tables; the guide matches word prefixes.
+        let use_index = self.get_setting::<bool>("search_fts_enabled").ok().flatten().unwrap_or(true);
+        let trigram = self.get_setting::<String>("search_title_tokenizer").ok().flatten().as_deref() == Some("trigram");
+        let fts_query = if use_index { search::build_fts5_query(query) } else { None };
+        let title_query = if use_index { search::build_fts5_title_query(query, trigram) } else { None };
         let like_terms: Vec<&str> = q_norm.split_whitespace().collect();
         let like_pat = if like_terms.is_empty() {
             format!("%{}%", query.trim())
@@ -3695,7 +3697,7 @@ impl Database {
             }
         };
 
-        if let Some(ref fq) = fts_query {
+        if let Some(ref fq) = title_query {
             let mut stmt = conn.prepare_cached(
                 "SELECT c.id, c.source_id, c.group_id, c.group_title, c.provider_name, c.stream_id,
                         c.logo_url, c.tvg_id, c.tvg_name, c.channel_number, c.catchup_type,
@@ -3909,7 +3911,7 @@ impl Database {
                     ));
                 };
 
-            if let Some(ref fq) = fts_query {
+            if let Some(ref fq) = title_query {
                 // Xtream titles: search rows keyed by the title's rowid, active generation only (P2-09).
                 let mut xstmt = conn.prepare_cached(
                     "SELECT t.source_id, t.id, t.category_id, t.name, f.category_name
@@ -5243,6 +5245,49 @@ fn migrate_conn(conn: &mut Connection) -> AppResult<()> {
         tx.execute_batch("PRAGMA user_version = 13;")?;
         tx.commit()?;
     }
+    if user_version < 14 {
+        let _perf = tracing::info_span!("perf.migration", version = 14u64).entered();
+        // P2-13: the guide's search table indexes `epg_programs`' own title and category (no
+        // copy of the text, no descriptions, no scan of the search table to delete a source's
+        // rows); the title tables match on any three characters when this
+        // SQLite build has trigram. Every search table is refilled: inside this step when its
+        // catalogue table has up to `INLINE_INDEX_ROWS` rows, otherwise after launch.
+        let trigram = probe_trigram(conn);
+        let tokenizer = if trigram { TITLE_TOKENIZER_TRIGRAM } else { TITLE_TOKENIZER_WORDS };
+        let tx = conn.transaction()?;
+        tx.execute_batch(
+            "DROP TABLE IF EXISTS epg_fts;
+             DROP TABLE IF EXISTS channels_fts;
+             DROP TABLE IF EXISTS vod_fts;
+             DROP TABLE IF EXISTS xtream_vod_fts;
+             DELETE FROM pending_index;",
+        )?;
+        tx.execute_batch(&title_fts_ddl(tokenizer))?;
+        tx.execute_batch(EPG_FTS_V14_DDL)?;
+        tx.execute(
+            "INSERT INTO app_settings (key, value_json) VALUES ('search_title_tokenizer', ?1)
+             ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json",
+            params![serde_json::to_string(if trigram { "trigram" } else { "unicode61" })?],
+        )?;
+        for (name, table) in SEARCH_TABLES {
+            let (rows, lo, hi): (i64, Option<i64>, Option<i64>) = tx.query_row(
+                &format!("SELECT COUNT(*), MIN(rowid) - 1, MAX(rowid) FROM {table}"),
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?;
+            let (Some(lo), Some(hi)) = (lo, hi) else { continue };
+            if rows <= INLINE_INDEX_ROWS {
+                fill_search_chunk_tx(&tx, name, lo, hi, true)?;
+            } else {
+                tx.execute(
+                    "INSERT INTO pending_index (name, next_rowid, end_rowid) VALUES (?1, ?2, ?3)",
+                    params![name, lo, hi],
+                )?;
+            }
+        }
+        tx.execute_batch("PRAGMA user_version = 14;")?;
+        tx.commit()?;
+    }
     // Needs the vault key, so it is not part of a versioned step: a key that cannot be read
     // leaves the plain text in place until the next start instead of failing the open.
     let _ = encrypt_plaintext_recording_urls(conn);
@@ -5865,14 +5910,22 @@ fn channel_display_name(
 /// Rebuilds every channel search row, for every generation, each sharing its row's rowid (P2-22).
 fn rebuild_channels_fts_tx(tx: &rusqlite::Transaction<'_>) -> AppResult<()> {
     tx.execute("DELETE FROM channels_fts", [])?;
+    fill_channels_fts_tx(tx, i64::MIN, i64::MAX)?;
+    Ok(())
+}
+
+/// Search rows for the channel rows with rowid in (`lo`, `hi`] that have none (P2-13).
+fn fill_channels_fts_tx(tx: &rusqlite::Transaction<'_>, lo: i64, hi: i64) -> AppResult<usize> {
     let (name_cleanup, custom_names) = load_channel_name_rules(tx)?;
     let mut cstmt = tx.prepare_cached(
         "SELECT c.rowid, c.id, c.source_id, c.group_title, c.provider_name, c.stream_id, c.tvg_id,
                 s.source_type, s.display_host
          FROM channel_rows c
-         JOIN sources s ON s.id = c.source_id",
+         JOIN sources s ON s.id = c.source_id
+         WHERE c.rowid > ?1 AND c.rowid <= ?2
+           AND NOT EXISTS (SELECT 1 FROM channels_fts f WHERE f.rowid = c.rowid)",
     )?;
-    let crows = cstmt.query_map([], |r| {
+    let crows = cstmt.query_map(params![lo, hi], |r| {
         Ok((
             r.get::<_, i64>(0)?,
             r.get::<_, String>(1)?,
@@ -5889,6 +5942,7 @@ fn rebuild_channels_fts_tx(tx: &rusqlite::Transaction<'_>) -> AppResult<()> {
         "INSERT INTO channels_fts (rowid, channel_id, source_id, display_name, provider_name, group_title)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
     )?;
+    let mut n = 0;
     for r in crows {
         let (rowid, id, source_id, group_title, provider_name, stream_id, tvg_id, st_str, host) = r?;
         let display_name = channel_display_name(
@@ -5900,9 +5954,97 @@ fn rebuild_channels_fts_tx(tx: &rusqlite::Transaction<'_>) -> AppResult<()> {
             &name_cleanup,
             &custom_names,
         );
-        fts_stmt.execute(params![rowid, id, source_id, display_name, provider_name, group_title])?;
+        let display_name = fts_display_name(display_name, &provider_name);
+        n += fts_stmt.execute(params![rowid, id, source_id, display_name, provider_name, group_title])?;
     }
-    Ok(())
+    Ok(n)
+}
+
+/// The shown name a channel's search row stores: empty when the provider's name, which the row
+/// also holds, contains it (cleanup only drops a prefix or a tag), so a match on the shown name
+/// is a match on the provider's; most channels' names are then indexed once (P2-13).
+fn fts_display_name(display: String, provider: &str) -> String {
+    if !display.is_empty() && provider.to_lowercase().contains(&display.to_lowercase()) {
+        String::new()
+    } else {
+        display
+    }
+}
+
+/// Search rows for M3U VOD movie rows with rowid in (`lo`, `hi`] that have none; with `last`,
+/// also each series without one (one row per series, under its first episode's rowid).
+fn fill_vod_fts_tx(tx: &rusqlite::Transaction<'_>, lo: i64, hi: i64, last: bool) -> AppResult<usize> {
+    let mut n = tx.execute(
+        "INSERT INTO vod_fts (rowid, item_id, source_id, kind, category_id, origin, title, category_name)
+         SELECT v.rowid, v.id, v.source_id, 'movie', v.category_id, 'm3u', v.title, v.category_name
+         FROM vod_item_rows v
+         WHERE v.rowid > ?1 AND v.rowid <= ?2 AND v.kind = 'movie'
+           AND NOT EXISTS (SELECT 1 FROM vod_fts f WHERE f.rowid = v.rowid)",
+        params![lo, hi],
+    )?;
+    if last {
+        n += tx.execute(
+            "INSERT INTO vod_fts (rowid, item_id, source_id, kind, category_id, origin, title, category_name)
+             SELECT r, series_name, source_id, 'series', category_id, 'm3u', series_name, category_name
+             FROM (SELECT MIN(rowid) AS r, series_name, source_id, category_id, category_name
+                   FROM vod_item_rows WHERE kind = 'series' AND series_name != ''
+                   GROUP BY source_id, gen, series_name)
+             WHERE NOT EXISTS (SELECT 1 FROM vod_fts f WHERE f.rowid = r)",
+            [],
+        )?;
+    }
+    Ok(n)
+}
+
+/// Search rows for the Xtream titles with rowid in (`lo`, `hi`] that have none.
+fn fill_xtream_vod_fts_tx(tx: &rusqlite::Transaction<'_>, lo: i64, hi: i64) -> AppResult<usize> {
+    Ok(tx.execute(
+        "INSERT INTO xtream_vod_fts (rowid, title, category_name)
+         SELECT t.rowid, t.name, COALESCE(c.name, '')
+         FROM xtream_vod_titles t
+         LEFT JOIN xtream_vod_categories c
+             ON c.source_id = t.source_id AND c.is_series = t.is_series AND c.id = t.category_id
+         WHERE t.rowid > ?1 AND t.rowid <= ?2
+           AND NOT EXISTS (SELECT 1 FROM xtream_vod_fts f WHERE f.rowid = t.rowid)",
+        params![lo, hi],
+    )?)
+}
+
+/// Guide search rows for the programmes with rowid in (`lo`, `hi`]. Writers skip exactly the
+/// rows `pending_index` still lists, so none of these has one yet.
+fn fill_epg_fts_tx(tx: &rusqlite::Transaction<'_>, lo: i64, hi: i64) -> AppResult<usize> {
+    Ok(tx.execute(
+        "INSERT INTO epg_fts (rowid, title, category)
+         SELECT rowid, title, category FROM epg_programs WHERE rowid > ?1 AND rowid <= ?2",
+        params![lo, hi],
+    )?)
+}
+
+/// The title search tables `delete_source` clears, and the catalogue table whose rowids key them.
+const DELETE_SOURCE_SEARCH_ROWS: [(&str, &str); 3] =
+    [("channels_fts", "channel_rows"), ("vod_fts", "vod_item_rows"), ("xtream_vod_fts", "xtream_vod_titles")];
+
+fn delete_source_search_rows_sql(fts: &str, table: &str) -> String {
+    format!("DELETE FROM {fts} WHERE rowid IN (SELECT rowid FROM {table} WHERE source_id = ?1)")
+}
+
+/// The search tables migration 14 fills and the table each one indexes.
+const SEARCH_TABLES: [(&str, &str); 4] = [
+    ("epg_fts", "epg_programs"),
+    ("channels_fts", "channel_rows"),
+    ("vod_fts", "vod_item_rows"),
+    ("xtream_vod_fts", "xtream_vod_titles"),
+];
+
+/// One chunk of a search table's refill: rows with rowid in (`lo`, `hi`]; `last` on the final one.
+fn fill_search_chunk_tx(tx: &rusqlite::Transaction<'_>, name: &str, lo: i64, hi: i64, last: bool) -> AppResult<usize> {
+    match name {
+        "epg_fts" => fill_epg_fts_tx(tx, lo, hi),
+        "channels_fts" => fill_channels_fts_tx(tx, lo, hi),
+        "vod_fts" => fill_vod_fts_tx(tx, lo, hi, last),
+        "xtream_vod_fts" => fill_xtream_vod_fts_tx(tx, lo, hi),
+        _ => Ok(0),
+    }
 }
 
 /// `groups`, `channels` and `vod_items` as plain tables, before migration 10 (P2-22).
@@ -5935,6 +6077,94 @@ const EPG_FTS_DDL: &str = "CREATE VIRTUAL TABLE IF NOT EXISTS epg_fts USING fts5
     description,
     tokenize = 'unicode61 remove_diacritics 2'
 );";
+/// The guide's search table from migration 14 (P2-13): an index over `epg_programs`' own
+/// `title` and `category` (external content, keyed by the programme's rowid), so a programme's
+/// text is stored once and descriptions are not indexed. The code that writes `epg_programs`
+/// writes it too, in the same transaction, and every programme it indexed must be unindexed
+/// with its old title and category before it changes or goes (`unindex_epg_source_tx`,
+/// `delete_epg_gen`, `insert_epg_programs_tx`): a delete that reaches the index for a row it
+/// never held, or with other text, corrupts it. Programmes still waiting for the background
+/// refill (`epg_index_pending_range`) are left alone. Triggers would do this by themselves, but
+/// each trigger write to an FTS5 table flushes its pending index at the statement's savepoint:
+/// a 500k-programme import took 77% longer than before instead of less.
+const EPG_FTS_V14_DDL: &str = "
+    CREATE VIRTUAL TABLE IF NOT EXISTS epg_fts USING fts5(
+        title,
+        category,
+        content = 'epg_programs',
+        content_rowid = 'rowid',
+        tokenize = 'unicode61 remove_diacritics 2'
+    );
+";
+
+/// The guide rows still waiting for the background refill: rowid in (next, end] (P2-21,
+/// P2-13). Writers leave their search rows alone; the refill indexes them as they then are.
+fn epg_index_pending_range(conn: &Connection) -> AppResult<(i64, i64)> {
+    Ok(conn
+        .query_row("SELECT next_rowid, end_rowid FROM pending_index WHERE name = 'epg_fts'", [], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .optional()?
+        .unwrap_or((0, 0)))
+}
+
+fn epg_row_indexed((next, end): (i64, i64), rowid: i64) -> bool {
+    !(rowid > next && rowid <= end)
+}
+
+/// Removes the search rows of a source's programmes, before the programmes are deleted.
+fn unindex_epg_source_tx(tx: &rusqlite::Transaction<'_>, source_id: &str) -> AppResult<usize> {
+    let (next, end) = epg_index_pending_range(tx)?;
+    Ok(tx.execute(UNINDEX_EPG_SOURCE_SQL, params![source_id, next, end])?)
+}
+
+const UNINDEX_EPG_SOURCE_SQL: &str = "INSERT INTO epg_fts (epg_fts, rowid, title, category)
+     SELECT 'delete', rowid, title, category FROM epg_programs
+     WHERE source_id = ?1 AND NOT (rowid > ?2 AND rowid <= ?3)";
+
+/// The title search tables from migration 14 (P2-13), with `tokenizer`: the columns are the
+/// ones before, and each keeps its own copy of the text (a channel's shown name and a title's
+/// category name come from other tables, which change on their own schedule).
+fn title_fts_ddl(tokenizer: &str) -> String {
+    format!(
+        "CREATE VIRTUAL TABLE channels_fts USING fts5(
+            channel_id UNINDEXED, source_id UNINDEXED, display_name, provider_name, group_title,
+            tokenize = '{tokenizer}'
+         );
+         CREATE VIRTUAL TABLE vod_fts USING fts5(
+            item_id UNINDEXED, source_id UNINDEXED, kind UNINDEXED, category_id UNINDEXED, origin UNINDEXED,
+            title, category_name,
+            tokenize = '{tokenizer}'
+         );
+         CREATE VIRTUAL TABLE xtream_vod_fts USING fts5(
+            title, category_name,
+            tokenize = '{tokenizer}'
+         );"
+    )
+}
+
+/// The title tokenizer when the SQLite build has trigram with diacritics folding (3.45+; the
+/// bundled one does): titles match on any three characters, so "max" finds "Cinemax" (P2-13).
+const TITLE_TOKENIZER_TRIGRAM: &str = "trigram remove_diacritics 1";
+const TITLE_TOKENIZER_WORDS: &str = "unicode61 remove_diacritics 2";
+
+/// Whether this SQLite build can make a trigram table that folds diacritics.
+fn probe_trigram(conn: &Connection) -> bool {
+    let made = conn
+        .execute_batch(&format!(
+            "CREATE VIRTUAL TABLE temp.fts_trigram_probe USING fts5(x, tokenize = '{TITLE_TOKENIZER_TRIGRAM}');"
+        ))
+        .is_ok();
+    if made {
+        let _ = conn.execute_batch("DROP TABLE temp.fts_trigram_probe;");
+    }
+    made
+}
+
+/// Search tables bigger than this are refilled after launch instead of inside migration 14
+/// (smaller in tests, so a test database can be big enough to be refilled after launch).
+const INLINE_INDEX_ROWS: i64 = if cfg!(test) { 1_000 } else { 50_000 };
+
 /// Search tables a migration left to refill after launch (P2-21): rows with rowid in
 /// (`next_rowid`, `end_rowid`] still need their search rows. `run_pending_index` fills them.
 const PENDING_INDEX_DDL: &str = "CREATE TABLE IF NOT EXISTS pending_index (
@@ -6440,6 +6670,7 @@ fn upsert_channel_edit_tx(
             _ => cleanup::clean_name(&provider_name, name_cleanup.country_prefixes, &name_cleanup.prefixes),
         };
         del.execute(params![rowid])?;
+        let display_name = fts_display_name(display_name, &provider_name);
         ins.execute(params![rowid, id, source_id, display_name, provider_name, group_title])?;
     }
     Ok(())
@@ -6651,8 +6882,7 @@ fn guide_key(raw: &str) -> String {
 /// statement per size instead of compiling one per request (P2-17).
 const GUIDE_KEY_BUCKETS: [usize; 4] = [50, 100, 200, 400];
 
-/// Inserts programmes under generation `gen`. Each search row shares its programme's rowid,
-/// so one generation can be deleted chunk by chunk and search joins by rowid (P2-08). The same
+/// Inserts programmes under generation `gen`, with their search rows (P2-13). The same
 /// programme twice in one import keeps the last copy, as `INSERT OR REPLACE` did.
 fn insert_epg_programs_tx(tx: &rusqlite::Transaction<'_>, gen: i64, programs: &[EpgProgram]) -> AppResult<()> {
     let mut ins = tx.prepare_cached(
@@ -6660,17 +6890,15 @@ fn insert_epg_programs_tx(tx: &rusqlite::Transaction<'_>, gen: i64, programs: &[
          (id, gen, source_id, channel_tvg_id, title, description, start_utc_ms, stop_utc_ms, category, episode, poster_url, channel_key)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
     )?;
-    let mut fts_ins = tx.prepare_cached(
-        "INSERT INTO epg_fts (rowid, program_id, source_id, channel_tvg_id, title, description)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-    )?;
-    let mut find = tx.prepare_cached("SELECT rowid FROM epg_programs WHERE id = ?1 AND gen = ?2")?;
+    let pending = epg_index_pending_range(tx)?;
+    let mut fts_ins = tx.prepare_cached("INSERT INTO epg_fts (rowid, title, category) VALUES (?1, ?2, ?3)")?;
+    let mut fts_del =
+        tx.prepare_cached("INSERT INTO epg_fts (epg_fts, rowid, title, category) VALUES ('delete', ?1, ?2, ?3)")?;
+    let mut find = tx.prepare_cached("SELECT rowid, title, category FROM epg_programs WHERE id = ?1 AND gen = ?2")?;
     let mut upd = tx.prepare_cached(
         "UPDATE epg_programs SET channel_tvg_id = ?2, title = ?3, description = ?4, start_utc_ms = ?5,
          stop_utc_ms = ?6, category = ?7, episode = ?8, poster_url = ?9, channel_key = ?10 WHERE rowid = ?1",
     )?;
-    let mut fts_upd =
-        tx.prepare_cached("UPDATE epg_fts SET channel_tvg_id = ?2, title = ?3, description = ?4 WHERE rowid = ?1")?;
     for p in programs {
         let key = guide_key(&p.channel_tvg_id);
         let inserted = ins.execute(params![
@@ -6679,14 +6907,20 @@ fn insert_epg_programs_tx(tx: &rusqlite::Transaction<'_>, gen: i64, programs: &[
         ])?;
         if inserted == 1 {
             let rowid = tx.last_insert_rowid();
-            fts_ins.execute(params![rowid, p.id, p.source_id, p.channel_tvg_id, p.title, p.description])?;
+            if epg_row_indexed(pending, rowid) {
+                fts_ins.execute(params![rowid, p.title, p.category])?;
+            }
         } else {
-            let rowid: i64 = find.query_row(params![p.id, gen], |r| r.get(0))?;
+            let (rowid, old_title, old_category): (i64, String, String) =
+                find.query_row(params![p.id, gen], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
             upd.execute(params![
                 rowid, p.channel_tvg_id, p.title, p.description, p.start_utc_ms, p.stop_utc_ms,
                 p.category, p.episode, p.poster_url, key,
             ])?;
-            fts_upd.execute(params![rowid, p.channel_tvg_id, p.title, p.description])?;
+            if epg_row_indexed(pending, rowid) && (old_title != p.title || old_category != p.category) {
+                fts_del.execute(params![rowid, old_title, old_category])?;
+                fts_ins.execute(params![rowid, p.title, p.category])?;
+            }
         }
     }
     Ok(())
@@ -6747,6 +6981,19 @@ mod tests {
     }
 
     /// Titles a search finds through the FTS table, active generation only.
+    /// Programmes the guide's search table holds (external content: its own rows are in `_docsize`).
+    fn epg_indexed(db: &Database) -> i64 {
+        count(db, "SELECT COUNT(*) FROM epg_fts_docsize")
+    }
+
+    /// FTS5's check that the guide's search table holds exactly the programmes' current text.
+    fn assert_epg_index_matches(db: &Database) {
+        db.writer
+            .lock()
+            .execute("INSERT INTO epg_fts (epg_fts, rank) VALUES ('integrity-check', 1)", [])
+            .expect("the guide's search table matches epg_programs");
+    }
+
     fn fts_titles(db: &Database, q: &str) -> Vec<String> {
         let conn = db.writer.lock();
         let mut st = conn
@@ -6795,7 +7042,7 @@ mod tests {
             .unwrap();
             migrate_conn(&mut w).unwrap();
             let v: i64 = w.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-            assert_eq!(v, 13);
+            assert_eq!(v, 14);
         }
         let titles = |k: &str| db.query_epg_window(&[k.to_string()], 0, 10_000).unwrap().into_iter().map(|p| p.title).collect::<Vec<_>>();
         assert_eq!(titles("ПЕРВЫЙ КАНАЛ"), ["first"]);
@@ -6841,11 +7088,8 @@ mod tests {
         assert!(fts_titles(&db, "old").is_empty());
         // the old generation and its search rows are gone; every search row has its programme
         assert_eq!(count(&db, "SELECT COUNT(*) FROM epg_programs"), 3);
-        assert_eq!(count(&db, "SELECT COUNT(*) FROM epg_fts"), 3);
-        assert_eq!(
-            count(&db, "SELECT COUNT(*) FROM epg_fts f JOIN epg_programs p ON p.rowid = f.rowid AND p.id = f.program_id"),
-            3
-        );
+        assert_eq!(epg_indexed(&db), 3);
+        assert_epg_index_matches(&db);
 
         // an import with no programmes, or a discarded one, leaves the guide as it was
         let g3 = db.begin_epg_stage("s1").unwrap();
@@ -6854,7 +7098,8 @@ mod tests {
         db.stage_epg_batch(g4, &[prog("z", "zulu")]).unwrap();
         db.discard_epg_stage("s1", g4).unwrap();
         assert_eq!(window_titles(&db), ["alpha two", "bravo two", "charlie"]);
-        assert_eq!((count(&db, "SELECT COUNT(*) FROM epg_programs"), count(&db, "SELECT COUNT(*) FROM epg_fts")), (3, 3));
+        assert_eq!((count(&db, "SELECT COUNT(*) FROM epg_programs"), epg_indexed(&db)), (3, 3));
+        assert_epg_index_matches(&db);
     }
 
     #[test]
@@ -6881,47 +7126,40 @@ mod tests {
         assert_eq!(db.purge_orphan_epg_gens().unwrap(), 2);
         assert_eq!(db.commit_epg_stage("s1", g).unwrap(), 1);
         assert_eq!(window_titles(&db), ["echo"]);
-        assert_eq!((count(&db, "SELECT COUNT(*) FROM epg_programs"), count(&db, "SELECT COUNT(*) FROM epg_fts")), (1, 1));
+        assert_eq!((count(&db, "SELECT COUNT(*) FROM epg_programs"), epg_indexed(&db)), (1, 1));
+        assert_epg_index_matches(&db);
         drop(db);
         assert!(Database::open(&path).unwrap().orphan_epg_gens.lock().is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[test]
-    fn a_pending_guide_index_is_refilled_in_chunks_resumes_and_skips_indexed_rows() {
-        // P2-21: migration 8 leaves the guide's search rows to a job after launch.
-        assert!(!Database::open_in_memory().unwrap().index_pending(), "a new database has nothing to refill");
+    /// A version 13 database whose guide (`n` programmes, gen 0) migration 14 leaves to the
+    /// background refill, opened, with the refill stopped after its first 1,000 rows.
+    fn guide_half_indexed(n: usize) -> (std::path::PathBuf, Database) {
         let dir = std::env::temp_dir().join(format!("echostream_epg_ix_{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("ix.db");
         {
             let db = Database::open(&path).unwrap();
             db.upsert_source(&make_test_source("s1")).unwrap();
-            let conn = db.writer.lock();
-            conn.execute_batch(
-                "DROP TABLE epg_programs;
-                 CREATE TABLE epg_programs (
-                    id TEXT PRIMARY KEY,
-                    source_id TEXT NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
-                    channel_tvg_id TEXT NOT NULL, title TEXT NOT NULL, description TEXT NOT NULL DEFAULT '',
-                    start_utc_ms INTEGER NOT NULL, stop_utc_ms INTEGER NOT NULL, category TEXT NOT NULL DEFAULT '',
-                    episode TEXT NOT NULL DEFAULT '', poster_url TEXT NOT NULL DEFAULT '');
-                 WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 2500)
-                 INSERT INTO epg_programs (id, source_id, channel_tvg_id, title, start_utc_ms, stop_utc_ms)
-                 SELECT 'p' || i, 's1', 'ch', 'show' || i, 1000, 2000 FROM n;
-                 DELETE FROM epg_fts;
-                 PRAGMA user_version = 7;",
-            )
-            .unwrap();
+            db.writer
+                .lock()
+                .execute_batch(&format!(
+                    "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {n})
+                     INSERT INTO epg_programs (id, gen, source_id, channel_tvg_id, title, start_utc_ms, stop_utc_ms)
+                     SELECT 'p' || i, 0, 's1', 'ch', 'show' || i, 1000, 2000 FROM n;
+                     PRAGMA user_version = 13;"
+                ))
+                .unwrap();
         }
         let db = Database::open(&path).unwrap();
         assert!(db.index_pending());
-        assert_eq!(count(&db, "SELECT COUNT(*) FROM epg_fts"), 0);
-        assert_eq!(count(&db, "SELECT end_rowid FROM pending_index WHERE name = 'epg_fts'"), 2500);
+        assert_eq!(epg_indexed(&db), 0);
+        assert_eq!(count(&db, "SELECT end_rowid FROM pending_index WHERE name = 'epg_fts'"), n as i64);
 
-        // Cancel stops it at the first checkpoint; the marker stays for the next start
+        // Cancel stops the refill at its first checkpoint; the marker stays for the next start
         let mgr = crate::jobs::JobManager::new();
-        let g = mgr.start("index", "", "TV guide", "Indexing");
+        let g = mgr.start("index", "", "Search", "Indexing");
         assert!(mgr.cancel(g.job().id()));
         {
             let _e = crate::jobs::enter(g.job().clone());
@@ -6930,29 +7168,74 @@ mod tests {
         let _ = g.finish::<()>(Ok(()));
         assert!(db.index_pending());
         assert_eq!(count(&db, "SELECT next_rowid FROM pending_index"), 0);
+        // as if a run stopped after its first chunk
+        {
+            let mut w = db.writer.lock();
+            let tx = w.transaction().unwrap();
+            assert_eq!(fill_epg_fts_tx(&tx, 0, 1000).unwrap(), 1000);
+            tx.execute("UPDATE pending_index SET next_rowid = 1000", []).unwrap();
+            tx.commit().unwrap();
+        }
+        assert_eq!(epg_indexed(&db), 1000);
+        (dir, db)
+    }
 
-        // as if a run stopped after its first chunk, and two rows already have search rows (an
-        // import that reused their rowids): the next run does the rest without a conflict
-        db.writer
-            .lock()
-            .execute_batch(
-                "INSERT INTO epg_fts (rowid, program_id, source_id, channel_tvg_id, title, description)
-                 SELECT rowid, id, source_id, channel_tvg_id, title, description FROM epg_programs
-                 WHERE rowid <= 1000 OR rowid IN (1500, 2500);
-                 UPDATE pending_index SET next_rowid = 1000;",
-            )
-            .unwrap();
-        assert_eq!(db.run_pending_index().unwrap(), 1498);
+    #[test]
+    fn guide_writes_keep_the_search_index_exact_while_the_refill_is_half_done() {
+        // P2-21, P2-13: writers index and unindex only rows the refill has passed; the refill
+        // indexes the rest as they then are.
+
+        // an import replaces the guide: its rows land past the refill's range and are indexed at
+        // once (a programme listed twice is re-indexed with its last title); the old guide's
+        // indexed rows are unindexed and its waiting ones skipped
+        let (dir, db) = guide_half_indexed(2500);
+        let g = db.begin_epg_stage("s1").unwrap();
+        db.stage_epg_batch(g, &[prog("a", "alpha"), prog("b", "bravo old"), prog("b", "bravo new")]).unwrap();
+        db.commit_epg_stage("s1", g).unwrap();
+        assert_eq!((count(&db, "SELECT COUNT(*) FROM epg_programs"), epg_indexed(&db)), (2, 2));
+        assert_epg_index_matches(&db);
+        assert_eq!(db.run_pending_index().unwrap(), 0, "the waiting rows went with the old guide");
         assert!(!db.index_pending());
-        assert_eq!(count(&db, "SELECT COUNT(*) FROM pending_index"), 0);
-        assert_eq!(
-            count(&db, "SELECT COUNT(*) FROM epg_fts f JOIN epg_programs p ON p.rowid = f.rowid AND p.id = f.program_id"),
-            2500
-        );
-        assert_eq!(fts_titles(&db, "show2500"), ["show2500"]);
+        assert_eq!(fts_titles(&db, "bravo"), ["bravo new"]);
+        assert_epg_index_matches(&db);
         drop(db);
-        assert!(!Database::open(&path).unwrap().index_pending());
         let _ = std::fs::remove_dir_all(&dir);
+
+        // a whole-source replace deletes every row, so the new ones reuse rowids from 1: those
+        // the refill has passed are indexed at once, the rest wait for it, a re-listed one too
+        let (dir, db) = guide_half_indexed(2500);
+        let mut progs: Vec<EpgProgram> = (1..=1200).map(|i| prog(&format!("n{i}"), &format!("new{i}"))).collect();
+        progs.push(prog("n5", "renamed early"));
+        progs.push(prog("n1100", "renamed late"));
+        db.replace_epg_for_source("s1", &progs).unwrap();
+        assert_eq!(count(&db, "SELECT MAX(rowid) FROM epg_programs"), 1200);
+        assert_eq!(epg_indexed(&db), 1000);
+        assert_epg_index_matches_rows(&db, 1, 1000);
+        assert_eq!(db.run_pending_index().unwrap(), 200);
+        assert!(!db.index_pending());
+        assert_eq!(epg_indexed(&db), 1200);
+        assert_epg_index_matches(&db);
+        assert_eq!(fts_titles(&db, "renamed"), ["renamed early", "renamed late"]);
+        assert!(fts_titles(&db, "show5").is_empty() && fts_titles(&db, "new5").is_empty());
+        drop(db);
+        assert!(!Database::open(&dir.join("ix.db")).unwrap().index_pending());
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // deleting the source while the refill waits
+        let (dir, db) = guide_half_indexed(2500);
+        db.delete_source("s1").unwrap();
+        assert_eq!((count(&db, "SELECT COUNT(*) FROM epg_programs"), epg_indexed(&db)), (0, 0));
+        assert_eq!(db.run_pending_index().unwrap(), 0);
+        assert_epg_index_matches(&db);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The guide index holds exactly the programmes with rowid in [lo, hi], with their text.
+    fn assert_epg_index_matches_rows(db: &Database, lo: i64, hi: i64) {
+        assert_eq!(count(db, "SELECT MIN(id) FROM epg_fts_docsize"), lo);
+        assert_eq!(count(db, "SELECT MAX(id) FROM epg_fts_docsize"), hi);
+        assert_eq!(count(db, "SELECT COUNT(*) FROM epg_fts_docsize"), hi - lo + 1);
     }
 
     #[test]
@@ -6976,7 +7259,9 @@ mod tests {
                  CREATE INDEX idx_epg_source ON epg_programs(source_id);
                  INSERT INTO epg_programs (id, source_id, channel_tvg_id, title, start_utc_ms, stop_utc_ms)
                     VALUES ('x', 's1', 'ch', 'xray', 1000, 2000), ('y', 's1', 'ch', 'yankee', 1000, 2000);
-                 DELETE FROM epg_fts;
+                 DROP TABLE epg_fts;
+                 CREATE VIRTUAL TABLE epg_fts USING fts5(program_id UNINDEXED, source_id UNINDEXED,
+                    channel_tvg_id UNINDEXED, title, description, tokenize = 'unicode61 remove_diacritics 2');
                  INSERT INTO epg_fts (program_id, source_id, channel_tvg_id, title, description)
                     VALUES ('y', 's1', 'ch', 'yankee', ''), ('x', 's1', 'ch', 'xray', '');
                  PRAGMA user_version = 7;",
@@ -6985,16 +7270,11 @@ mod tests {
         }
         let db = Database::open(&path).unwrap();
         assert_eq!(window_titles(&db), ["xray", "yankee"]);
-        // the search rows are refilled after launch, not by the migration (P2-21)
-        assert!(db.index_pending());
-        assert!(fts_titles(&db, "yankee").is_empty());
-        assert_eq!(db.run_pending_index().unwrap(), 2);
+        // migration 14 rebuilds the search rows; a guide this small inside the migration (P2-13)
         assert!(!db.index_pending());
         assert_eq!(fts_titles(&db, "yankee"), ["yankee"]);
-        assert_eq!(
-            count(&db, "SELECT COUNT(*) FROM epg_fts f JOIN epg_programs p ON p.rowid = f.rowid AND p.id = f.program_id"),
-            2
-        );
+        assert_eq!(epg_indexed(&db), 2);
+        assert_epg_index_matches(&db);
         // and the next import replaces it
         let g = db.begin_epg_stage("s1").unwrap();
         db.stage_epg_batch(g, &[prog("x", "xray two")]).unwrap();
@@ -7363,7 +7643,7 @@ mod tests {
         {
             let conn = db.read_conn();
             let uv: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-            assert_eq!(uv, 13);
+            assert_eq!(uv, 14);
             let mut tbl_stmt = conn
                 .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
                 .unwrap();
@@ -7565,6 +7845,150 @@ mod tests {
             assert_eq!(detail.unwrap().name, "Legacy Movie");
         }
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn plan(db: &Database, sql: &str) -> Vec<String> {
+        let c = db.writer.lock();
+        let mut st = c.prepare(&format!("EXPLAIN QUERY PLAN {}", sql.replace("?1", "'s1'"))).unwrap();
+        st.query_map([], |r| r.get::<_, String>(3)).unwrap().map(Result::unwrap).collect()
+    }
+
+    /// Rows a search table holds (`_docsize` has one per indexed row).
+    fn fts_rows(db: &Database, fts: &str) -> i64 {
+        count(db, &format!("SELECT COUNT(*) FROM {fts}_docsize"))
+    }
+
+    #[test]
+    fn title_search_matches_any_three_characters_and_has_a_kill_switch() {
+        // P2-13: "max" finds "Cinemax" through the trigram title tables.
+        let db = Database::open_in_memory().unwrap();
+        assert_eq!(db.get_setting::<String>("search_title_tokenizer").unwrap().as_deref(), Some("trigram"));
+        db.upsert_source(&make_test_source("s1")).unwrap();
+        let chans = [
+            cat_channel("s1", "10", "1", "Cinemax HD"),
+            cat_channel("s1", "11", "1", "Café Noir"),
+            cat_channel("s1", "12", "1", "News 24"),
+        ];
+        db.replace_catalog("s1", &[cat_group("s1", "1", "Movies", 0)], &chans, 1).unwrap();
+        let cats = vec![VodCategory { id: "c1".into(), name: "Cat".into() }];
+        let names = vod_category_names(&cats);
+        let v = db.begin_xtream_vod_stage("s1", false).unwrap();
+        db.stage_xtream_vod_title_batch("s1", false, v, &[named("1", "Mad Maximum"), named("2", "Other")], 0, &names)
+            .unwrap();
+        db.commit_xtream_vod_stage("s1", false, v, &cats, 1).unwrap();
+        let matched = |fts: &str, q: &str| -> i64 {
+            let q = search::build_fts5_title_query(q, true).unwrap();
+            db.writer.lock().query_row(&format!("SELECT COUNT(*) FROM {fts} WHERE {fts} MATCH ?1"), [q], |r| r.get(0)).unwrap()
+        };
+        // the index itself finds the mid-word match, not only the LIKE scan after it
+        assert_eq!(matched("channels_fts", "max"), 1);
+        assert_eq!(matched("xtream_vod_fts", "max"), 1);
+        assert_eq!(channel_hits(&db, "max"), ["s1:10"]);
+        assert_eq!(vod_hits(&db, "max"), ["1"]);
+        assert_eq!(channel_hits(&db, "cafe"), ["s1:11"], "the index folds diacritics");
+        assert_eq!(channel_hits(&db, "24"), ["s1:12"], "words under three characters: the LIKE scan");
+        // the kill switch leaves the LIKE scans, which do not fold é
+        db.set_setting("search_fts_enabled", &false).unwrap();
+        assert_eq!(channel_hits(&db, "max"), ["s1:10"]);
+        assert!(channel_hits(&db, "cafe").is_empty());
+        db.set_setting("search_fts_enabled", &true).unwrap();
+        assert_eq!(channel_hits(&db, "cafe"), ["s1:11"]);
+    }
+
+    #[test]
+    fn deleting_a_source_never_scans_a_search_table() {
+        // P2-13: a source's title search rows go by their catalogue rows' rowids, and its
+        // guide rows with its programmes' old text, read through the source's guide index.
+        let db = Database::open_in_memory().unwrap();
+        for (fts, table) in DELETE_SOURCE_SEARCH_ROWS {
+            let p = plan(&db, &delete_source_search_rows_sql(fts, table));
+            let line = p.iter().find(|l| l.contains(fts)).unwrap_or_else(|| panic!("{fts}: {p:?}"));
+            assert!(!line.ends_with("INDEX 0:"), "{fts} is scanned: {p:?}");
+        }
+        let p = plan(&db, &UNINDEX_EPG_SOURCE_SQL.replace("?2", "0").replace("?3", "0"));
+        assert!(!p.iter().any(|l| l.contains("epg_fts")), "{p:?}");
+        assert!(p.iter().any(|l| l.starts_with("SEARCH epg_programs USING INDEX")), "{p:?}");
+        let before = plan(&db, "DELETE FROM channels_fts WHERE source_id = 's1'");
+        assert!(before.iter().any(|l| l.contains("channels_fts") && l.ends_with("INDEX 0:")), "{before:?}");
+
+        for sid in ["s1", "s2"] {
+            db.upsert_source(&make_test_source(sid)).unwrap();
+            let chans = [cat_channel(sid, "10", "1", "Alpha"), cat_channel(sid, "11", "1", "Bravo")];
+            db.replace_catalog(sid, &[cat_group(sid, "1", "News", 0)], &chans, 1).unwrap();
+            let g = db.begin_epg_stage(sid).unwrap();
+            let progs: Vec<EpgProgram> =
+                (0..3).map(|i| EpgProgram { source_id: sid.into(), ..prog(&format!("{sid}p{i}"), "show") }).collect();
+            db.stage_epg_batch(g, &progs).unwrap();
+            db.commit_epg_stage(sid, g).unwrap();
+        }
+        assert_eq!((fts_rows(&db, "channels_fts"), epg_indexed(&db)), (4, 6));
+        db.delete_source("s1").unwrap();
+        assert_eq!((fts_rows(&db, "channels_fts"), epg_indexed(&db)), (2, 3));
+        assert_eq!(count(&db, "SELECT COUNT(*) FROM epg_programs"), 3);
+        assert_epg_index_matches(&db);
+    }
+
+    fn search_snapshot(db: &Database) -> Vec<String> {
+        let c = db.writer.lock();
+        let mut out: Vec<String> = c
+            .prepare("SELECT type || ' ' || name || ' ' || COALESCE(sql, '') FROM sqlite_master ORDER BY type, name")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        for (fts, _) in SEARCH_TABLES {
+            out.push(format!("{fts}: {}", c.query_row(&format!("SELECT COUNT(*) FROM {fts}_docsize"), [], |r| r.get::<_, i64>(0)).unwrap()));
+        }
+        out.push(format!("pending: {}", c.query_row("SELECT COUNT(*) FROM pending_index", [], |r| r.get::<_, i64>(0)).unwrap()));
+        out
+    }
+
+    #[test]
+    fn migration_14_rebuilds_every_search_table_once() {
+        let dir = std::env::temp_dir().join(format!("echostream_mig14_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("mig14.db");
+        {
+            let db = Database::open(&path).unwrap();
+            db.upsert_source(&make_test_source("s1")).unwrap();
+            // more channels than a test migration indexes inline: they wait for the refill
+            let chans: Vec<ChannelInsert> =
+                (0..1200).map(|i| cat_channel("s1", &i.to_string(), "1", &format!("Cinemax {i}"))).collect();
+            db.replace_catalog("s1", &[cat_group("s1", "1", "Movies", 0)], &chans, 1).unwrap();
+            let g = db.begin_epg_stage("s1").unwrap();
+            db.stage_epg_batch(g, &[prog("a", "alpha"), prog("b", "bravo")]).unwrap();
+            db.commit_epg_stage("s1", g).unwrap();
+            db.writer.lock().execute_batch("PRAGMA user_version = 13;").unwrap();
+        }
+        let db = Database::open(&path).unwrap();
+        // the guide (two programmes) is indexed inside the step; 1,200 channels wait for the refill
+        assert!(db.index_pending());
+        assert_eq!(count(&db, "SELECT COUNT(*) FROM pending_index WHERE name = 'channels_fts'"), 1);
+        assert_eq!(count(&db, "SELECT COUNT(*) FROM pending_index"), 1);
+        assert_eq!((epg_indexed(&db), fts_rows(&db, "channels_fts")), (2, 0));
+        assert_eq!(db.run_pending_index().unwrap(), 1200);
+        assert_eq!(fts_rows(&db, "channels_fts"), 1200);
+        assert_eq!(channel_hits(&db, "nemax 1199"), ["s1:1199"]);
+        assert_epg_index_matches(&db);
+        let once = search_snapshot(&db);
+        // the step does not run again ...
+        {
+            let mut w = db.writer.lock();
+            migrate_conn(&mut w).unwrap();
+        }
+        assert_eq!(search_snapshot(&db), once);
+        // ... and run again from the start it builds the same tables
+        {
+            let mut w = db.writer.lock();
+            w.execute_batch("PRAGMA user_version = 13;").unwrap();
+            migrate_conn(&mut w).unwrap();
+        }
+        assert_eq!(db.run_pending_index().unwrap(), 1200);
+        assert_eq!(search_snapshot(&db), once);
+        assert_epg_index_matches(&db);
+        drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -7985,9 +8409,12 @@ mod tests {
         db.writer.lock().execute("UPDATE channels_fts SET display_name = 'marker' WHERE channel_id = 's1:1'", []).unwrap();
         db.upsert_channel_edit(&ChannelEditInput { is_favorite: Some(true), ..edit(&r1) }).unwrap();
         assert_eq!(fts_name(&db, "s1:1"), "marker");
-        // Clearing the custom name goes back to the provider name.
+        // Clearing the custom name goes back to the provider name, which the row holds as its
+        // provider name, so its shown name is left empty (P2-13).
         db.upsert_channel_edit(&ChannelEditInput { custom_name: Some(" ".into()), ..edit(&r1) }).unwrap();
-        assert_eq!(fts_name(&db, "s1:1"), "Alpha One");
+        assert_eq!(fts_name(&db, "s1:1"), "");
+        assert_eq!(channel_hits(&db, "alpha one"), ["s1:1"]);
+        assert!(channel_hits(&db, "renamed").iter().all(|id| id != "s1:1"));
 
         // Several edits in one call, one transaction.
         db.upsert_channel_edits(&[
