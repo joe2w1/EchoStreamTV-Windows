@@ -446,9 +446,10 @@ pub fn import_backup_v2(
         db.bulk_set_groups_hidden(&updates)?;
     }
 
-    // 3. Favourites and channel edits
+    // 3. Favourites and channel edits, in one transaction (P2-15)
+    let mut edits = Vec::with_capacity(backup.favourites.len() + backup.channel_edits.len());
     for fav in &backup.favourites {
-        db.upsert_channel_edit(&ChannelEditInput {
+        edits.push(ChannelEditInput {
             channel_ref: fav.clone(),
             is_favorite: Some(true),
             favorite_order: None,
@@ -456,7 +457,7 @@ pub fn import_backup_v2(
             custom_name: None,
             group_order: None,
             is_locked: None,
-        })?;
+        });
         restored_items += 1;
     }
 
@@ -466,7 +467,7 @@ pub fn import_backup_v2(
             .as_ref()
             .filter(|n| !looks_like_login(n))
             .cloned();
-        db.upsert_channel_edit(&ChannelEditInput {
+        edits.push(ChannelEditInput {
             channel_ref: ce.channel.clone(),
             is_favorite: None,
             favorite_order: ce.favorite_order,
@@ -474,9 +475,10 @@ pub fn import_backup_v2(
             custom_name: clean_custom_name,
             group_order: ce.group_order,
             is_locked: None,
-        })?;
+        });
         restored_items += 1;
     }
+    db.upsert_channel_edits(&edits)?;
 
     // 4. Name cleanup
     let mut name_cleanup = backup.name_cleanup.clone();
