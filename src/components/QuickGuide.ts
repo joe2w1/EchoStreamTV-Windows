@@ -264,7 +264,10 @@ export function createQuickGuide(
     }
 
     if (anyUpdated && store.get().activeView === "quick-guide") {
-      renderVirtualRows();
+      // Now/next data arrives while the list may still be scrolling: redraw with the next
+      // frame's draw instead of now, so a frame never draws the rows twice (P3-06).
+      rowsStale = true;
+      queueRowsDraw();
     }
     wantFallbacks("quick-guide", fallbackWanted);
   };
@@ -787,7 +790,8 @@ export function createQuickGuide(
   // 30s tick for progress bars & stale Now/Next refresh
   window.setInterval(() => {
     if (store.get().activeView !== "quick-guide") return;
-    renderVirtualRows();
+    rowsStale = true;
+    queueRowsDraw();
     void refreshVisibleEpg();
   }, 30_000);
 
