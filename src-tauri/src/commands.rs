@@ -2057,6 +2057,155 @@ pub async fn play_channel(state: State<'_, AppState>, channel_id: String) -> App
     res
 }
 
+// --- Catch-up archive URL forms (P4-02) ---
+
+const CATCHUP_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+/// How long a programme no form answered for is played without probing again.
+const CATCHUP_MISS_HOLD: std::time::Duration = std::time::Duration::from_secs(300);
+const CATCHUP_MISS_HOLDS_MAX: usize = 64;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ArchiveProbe {
+    /// 200 or 206 from the source's own host.
+    Answers,
+    /// A redirect to another host: not followed, as the URL carries the credentials.
+    RedirectsAway,
+    Fails,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct RememberedCatchupVariant {
+    origin: String,
+    variant: String,
+}
+
+fn url_origin(u: &Url) -> String {
+    format!(
+        "{}://{}:{}",
+        u.scheme(),
+        u.host_str().unwrap_or_default().to_ascii_lowercase(),
+        u.port_or_known_default().unwrap_or(0)
+    )
+}
+
+/// An HTTP client for archive probes that follows redirects only within `origin`.
+fn catchup_probe_client(origin: String, user_agent: &str, allow_insecure_tls: bool) -> AppResult<Client> {
+    let policy = reqwest::redirect::Policy::custom(move |attempt| {
+        if attempt.previous().len() >= 5 {
+            attempt.error("too many redirects")
+        } else if url_origin(attempt.url()) == origin {
+            attempt.follow()
+        } else {
+            attempt.stop()
+        }
+    });
+    let ua = if user_agent.trim().is_empty() { "EchoStreamTV/1.7.0" } else { user_agent.trim() };
+    Ok(Client::builder()
+        .redirect(policy)
+        .connect_timeout(CATCHUP_PROBE_TIMEOUT)
+        .timeout(CATCHUP_PROBE_TIMEOUT)
+        .danger_accept_invalid_certs(allow_insecure_tls)
+        .user_agent(ua)
+        .build()?)
+}
+
+/// A 4 KiB ranged GET, the way playback would ask; the body is never read.
+async fn probe_catchup_url(client: &Client, url: &str, referrer: &str) -> ArchiveProbe {
+    let mut req = client.get(url).header(reqwest::header::RANGE, "bytes=0-4095");
+    if !referrer.trim().is_empty() {
+        req = req.header(reqwest::header::REFERER, referrer.trim());
+    }
+    match req.send().await {
+        Ok(resp) => match resp.status().as_u16() {
+            200 | 206 => ArchiveProbe::Answers,
+            300..=399 if resp.headers().contains_key(reqwest::header::LOCATION) => ArchiveProbe::RedirectsAway,
+            _ => ArchiveProbe::Fails,
+        },
+        Err(_) => ArchiveProbe::Fails,
+    }
+}
+
+fn catchup_miss_holds() -> &'static parking_lot::Mutex<HashMap<String, std::time::Instant>> {
+    static HOLDS: std::sync::OnceLock<parking_lot::Mutex<HashMap<String, std::time::Instant>>> =
+        std::sync::OnceLock::new();
+    HOLDS.get_or_init(Default::default)
+}
+
+/// The archive URL form for an Xtream source (P4-02): the one remembered for this source and
+/// server; else the first in `XtreamCatchupVariant::PROBE_ORDER` that answers a ranged GET within
+/// 2 s. Only a form that answered is remembered. A redirect to another host is used for this play
+/// without being followed or remembered. When nothing answers, the REST MPEG-TS form is used (as
+/// before P4-02) and this programme is not probed again for 5 minutes. Returns the form and how
+/// it was chosen, for the log.
+#[allow(clippy::too_many_arguments)]
+fn resolve_xtream_catchup_variant(
+    db: &Database,
+    source_id: &str,
+    server: &str,
+    hold_key: &str,
+    build: &dyn Fn(catchup::XtreamCatchupVariant) -> String,
+    user_agent: &str,
+    referrer: &str,
+    allow_insecure_tls: bool,
+) -> (catchup::XtreamCatchupVariant, &'static str) {
+    use catchup::XtreamCatchupVariant as V;
+    let Ok(server_url) = Url::parse(server.trim()) else {
+        return (V::RestTs, "default");
+    };
+    let origin = url_origin(&server_url);
+    let key = catchup::catchup_variant_setting_key(source_id);
+    if let Ok(Some(r)) = db.get_setting::<RememberedCatchupVariant>(&key) {
+        if r.origin == origin {
+            if let Some(v) = V::parse(&r.variant) {
+                return (v, "remembered");
+            }
+        }
+    }
+    {
+        let now = std::time::Instant::now();
+        let mut holds = catchup_miss_holds().lock();
+        holds.retain(|_, until| *until > now);
+        if holds.contains_key(hold_key) {
+            return (V::RestTs, "no answer earlier");
+        }
+    }
+    let Ok(client) = catchup_probe_client(origin.clone(), user_agent, allow_insecure_tls) else {
+        return (V::RestTs, "default");
+    };
+    let candidates: Vec<(V, String)> = V::PROBE_ORDER
+        .into_iter()
+        .map(|v| (v, build(v)))
+        // Every form is built from the source's server; never probe anything else.
+        .filter(|(_, u)| Url::parse(u).map(|u| url_origin(&u) == origin).unwrap_or(false))
+        .collect();
+    let found = tauri::async_runtime::block_on(async {
+        for (v, url) in &candidates {
+            let r = probe_catchup_url(&client, url, referrer).await;
+            if r != ArchiveProbe::Fails {
+                return Some((*v, r));
+            }
+        }
+        None
+    });
+    match found {
+        Some((v, ArchiveProbe::Answers)) => {
+            let _ = db.set_setting(&key, &RememberedCatchupVariant { origin, variant: v.as_str().into() });
+            (v, "probed")
+        }
+        Some((v, _)) => (v, "redirected, not remembered"),
+        None => {
+            let mut holds = catchup_miss_holds().lock();
+            if holds.len() >= CATCHUP_MISS_HOLDS_MAX {
+                if let Some(oldest) = holds.iter().min_by_key(|(_, t)| **t).map(|(k, _)| k.clone()) {
+                    holds.remove(&oldest);
+                }
+            }
+            holds.insert(hold_key.to_string(), std::time::Instant::now() + CATCHUP_MISS_HOLD);
+            (V::RestTs, "no answer")
+        }
+    }
+}
+
 #[tauri::command]
 pub async fn play_catchup(
     state: State<'_, AppState>,
@@ -2099,16 +2248,35 @@ pub async fn play_catchup(
         let (url, cu_ctx) = match creds {
             SourceCredentials::Xtream(xc) => {
                 let live = xtream::build_live_stream_url(&xc, &ch.stream_id, "ts");
-                let built = catchup::build_xtream_catchup_url(
+                // The archive URL form this panel serves (P4-02), probed with the headers
+                // playback sends.
+                let (ch_ua, ch_ref) = db.get_channel_headers(&ch.id).unwrap_or_default();
+                let (probe_ua, probe_ref) =
+                    merge_headers("", "", &ch_ua, &ch_ref, &src.user_agent, &src.referrer);
+                let build = |v| {
+                    catchup::build_xtream_catchup_url_variant(
+                        &xc.server,
+                        &xc.username,
+                        &xc.password,
+                        &ch.stream_id,
+                        start_sec,
+                        stop_sec,
+                        src.server_offset_sec,
+                        v,
+                    )
+                };
+                let (variant, how) = resolve_xtream_catchup_variant(
+                    &db,
+                    &ch.source_id,
                     &xc.server,
-                    &xc.username,
-                    &xc.password,
-                    &live,
-                    &ch.stream_id,
-                    start_sec,
-                    stop_sec,
-                    src.server_offset_sec,
+                    &format!("{}:{}:{start_sec}", ch.source_id, ch.stream_id),
+                    &build,
+                    &probe_ua,
+                    &probe_ref,
+                    src.allow_insecure_tls,
                 );
+                player.push_log(&format!("Catch-up archive form: {} ({how})", variant.as_str()));
+                let built = build(variant);
                 let ctx = CatchupContext {
                     channel_id: ch.id.clone(),
                     catchup_type: "xc".into(),
@@ -2122,6 +2290,7 @@ pub async fn play_catchup(
                     prog_start_sec: start_sec,
                     prog_stop_sec: stop_sec,
                     current_base_sec: start_sec,
+                    xtream_variant: variant,
                 };
                 (built, ctx)
             }
@@ -2160,6 +2329,7 @@ pub async fn play_catchup(
                     prog_start_sec: start_sec,
                     prog_stop_sec: stop_sec,
                     current_base_sec: start_sec,
+                    xtream_variant: catchup::XtreamCatchupVariant::RestTs,
                 };
                 (built, ctx)
             }
@@ -4097,5 +4267,99 @@ mod credentials_cache_tests {
 
         assert_eq!(playlist_url(&replaced.unwrap()), "http://127.0.0.1/a.m3u");
         assert_eq!(playlist_url(&cached_credentials(&cache, "src_a").unwrap()), "http://127.0.0.1/b.m3u");
+    }
+}
+
+#[cfg(test)]
+mod catchup_variant_tests {
+    use super::*;
+    use catchup::XtreamCatchupVariant as V;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    /// A panel on 127.0.0.1 whose answer depends on `mode`; it records each request's path and
+    /// whether it was the 4 KiB ranged probe.
+    fn panel(mode: Arc<parking_lot::Mutex<&'static str>>, away_port: u16) -> (u16, Arc<parking_lot::Mutex<Vec<(String, bool)>>>) {
+        let srv = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = srv.local_addr().unwrap().port();
+        let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let log = Arc::clone(&seen);
+        std::thread::spawn(move || {
+            for s in srv.incoming() {
+                let Ok(mut s) = s else { continue };
+                let mut buf = [0u8; 4096];
+                let n = s.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let path = req.split(' ').nth(1).unwrap_or("").to_string();
+                log.lock().push((path.clone(), req.to_ascii_lowercase().contains("range: bytes=0-4095")));
+                let resp = match *mode.lock() {
+                    "m3u8" if path.contains(".m3u8") => "HTTP/1.1 206 Partial Content\r\nContent-Length: 0\r\n\r\n".to_string(),
+                    "legacy" if path.starts_with("/streaming/timeshift.php") && !path.contains("extension=") => {
+                        "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".to_string()
+                    }
+                    "away" => format!("HTTP/1.1 302 Found\r\nLocation: http://localhost:{away_port}{path}\r\nContent-Length: 0\r\n\r\n"),
+                    _ => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_string(),
+                };
+                let _ = s.write_all(resp.as_bytes());
+            }
+        });
+        (port, seen)
+    }
+
+    #[test]
+    fn probes_in_order_remembers_only_what_answered_and_never_follows_credentials_away() {
+        // Any connection here would be a probe carrying the credentials to another host.
+        let away = TcpListener::bind("127.0.0.1:0").unwrap();
+        away.set_nonblocking(true).unwrap();
+        let mode = Arc::new(parking_lot::Mutex::new("m3u8"));
+        let (port, seen) = panel(Arc::clone(&mode), away.local_addr().unwrap().port());
+        let server = format!("http://127.0.0.1:{port}");
+        let build = |v| catchup::build_xtream_catchup_url_variant(&server, "alice", "s3cr3t", "7", 1_800_000_000, 1_800_003_600, 0, v);
+        let db = Database::open_in_memory().unwrap();
+        let remembered = |src: &str| db.get_setting::<RememberedCatchupVariant>(&catchup::catchup_variant_setting_key(src)).unwrap().map(|r| r.variant);
+        let resolve = |src: &str, hold: &str| resolve_xtream_catchup_variant(&db, src, &server, hold, &build, "", "", false);
+
+        // Only the m3u8 archive answers: REST TS is tried first, then REST m3u8 is used and kept.
+        assert_eq!(resolve("p402a", "p402a:7:1"), (V::RestM3u8, "probed"));
+        let paths: Vec<_> = seen.lock().drain(..).collect();
+        assert_eq!(paths.len(), 2, "{paths:?}");
+        assert!(paths[0].0.ends_with("/7.ts") && paths[1].0.ends_with("/7.m3u8") && paths.iter().all(|p| p.1), "{paths:?}");
+        assert_eq!(remembered("p402a").as_deref(), Some("rest:m3u8"));
+        // The second time: no probe at all, even for another programme.
+        assert_eq!(resolve("p402a", "p402a:7:2"), (V::RestM3u8, "remembered"));
+        assert!(seen.lock().is_empty());
+
+        // A legacy-only panel: all four other forms are tried first.
+        *mode.lock() = "legacy";
+        assert_eq!(resolve("p402b", "p402b:7:1"), (V::Legacy, "probed"));
+        assert_eq!(seen.lock().drain(..).count(), 5);
+
+        // Nothing answers: the old REST TS form, nothing remembered, and this programme is held.
+        *mode.lock() = "none";
+        assert_eq!(resolve("p402c", "p402c:7:1"), (V::RestTs, "no answer"));
+        assert_eq!(seen.lock().drain(..).count(), 5);
+        assert_eq!(remembered("p402c"), None);
+        assert_eq!(resolve("p402c", "p402c:7:1"), (V::RestTs, "no answer earlier"));
+        assert!(seen.lock().is_empty());
+        // Another programme of the same channel is probed again.
+        assert_eq!(resolve("p402c", "p402c:7:2"), (V::RestTs, "no answer"));
+        seen.lock().clear();
+
+        // A redirect to another host is used for this play only, and never followed.
+        *mode.lock() = "away";
+        assert_eq!(resolve("p402d", "p402d:7:1"), (V::RestTs, "redirected, not remembered"));
+        assert_eq!(seen.lock().drain(..).count(), 1);
+        assert_eq!(remembered("p402d"), None);
+        assert!(away.accept().is_err(), "a probe followed the redirect to another host");
+
+        // A remembered form is not trusted for another server.
+        db.set_setting(
+            &catchup::catchup_variant_setting_key("p402e"),
+            &RememberedCatchupVariant { origin: "http://elsewhere.example:80".into(), variant: "legacy".into() },
+        )
+        .unwrap();
+        *mode.lock() = "m3u8";
+        assert_eq!(resolve("p402e", "p402e:7:1"), (V::RestM3u8, "probed"));
+        assert_eq!(remembered("p402e").as_deref(), Some("rest:m3u8"));
     }
 }

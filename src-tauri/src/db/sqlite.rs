@@ -635,6 +635,10 @@ impl Database {
         }
         unindex_epg_source_tx(&tx, source_id)?;
         tx.execute("DELETE FROM epg_programs WHERE source_id = ?1", params![source_id])?;
+        tx.execute(
+            "DELETE FROM app_settings WHERE key = ?1",
+            params![crate::parsers::catchup::catchup_variant_setting_key(source_id)],
+        )?;
         tx.execute("DELETE FROM sources WHERE id = ?1", params![source_id])?;
         tx.commit()?;
         Ok(())
