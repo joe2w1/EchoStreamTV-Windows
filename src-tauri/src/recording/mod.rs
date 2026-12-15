@@ -3,7 +3,7 @@ pub mod live_share;
 pub mod recorder;
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use parking_lot::Mutex;
 use std::sync::Arc;
@@ -205,9 +205,14 @@ impl DvrManager {
             return;
         }
 
-        if item.file_path.trim().is_empty() {
-            let fname = safe_recording_filename(&item.title, &item.channel_name, item.start_utc_ms);
-            item.file_path = self.recordings_dir.join(fname).to_string_lossy().into_owned();
+        // A new recording gets a file of its own: a name with seconds and an id suffix, and
+        // never one that exists (P4-04).
+        if item.file_path.trim().is_empty()
+            || (item.bytes_written == 0 && Path::new(&item.file_path).exists())
+        {
+            item.file_path = unused_recording_path(&self.recordings_dir, &item.title, &item.channel_name, item.start_utc_ms, &item.id)
+                .to_string_lossy()
+                .into_owned();
         }
         item.state = "recording".to_string();
         let _ = self.db.upsert_recording(&item);
@@ -429,11 +434,38 @@ fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
-pub fn safe_recording_filename(title: &str, channel_name: &str, start_utc_ms: i64) -> String {
+/// Six letters and digits derived from a recording's id, so two recordings of the same title in
+/// the same second still get different files (P4-04).
+fn recording_id_suffix(id: &str) -> String {
+    // FNV-1a: stable across runs and builds, unlike `DefaultHasher`.
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in id.bytes() {
+        h = (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    const ALPHABET: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";
+    (0..6).map(|i| ALPHABET[((h >> (i * 10)) % 36) as usize] as char).collect()
+}
+
+/// A path in `dir` for a new recording that no file has yet: `safe_recording_filename`, then
+/// with `-2`, `-3`, ... before the extension.
+pub fn unused_recording_path(dir: &Path, title: &str, channel_name: &str, start_utc_ms: i64, id: &str) -> PathBuf {
+    let name = safe_recording_filename(title, channel_name, start_utc_ms, id);
+    let first = dir.join(&name);
+    if !first.exists() {
+        return first;
+    }
+    let stem = name.trim_end_matches(".ts");
+    (2..)
+        .map(|n| dir.join(format!("{stem}-{n}.ts")))
+        .find(|p| !p.exists())
+        .unwrap_or(first)
+}
+
+pub fn safe_recording_filename(title: &str, channel_name: &str, start_utc_ms: i64, id: &str) -> String {
     let dt = DateTime::<Local>::from(
         UNIX_EPOCH + Duration::from_millis(start_utc_ms.max(0) as u64),
     );
-    let stamp = dt.format("%Y-%m-%d %H%M").to_string();
+    let stamp = dt.format("%Y-%m-%d %H%M%S").to_string();
     let raw = format!("{stamp} {} - {}", title.trim(), channel_name.trim());
     let mut safe: String = raw
         .chars()
@@ -451,7 +483,7 @@ pub fn safe_recording_filename(title: &str, channel_name: &str, start_utc_ms: i6
         safe = safe.chars().take(120).collect();
     }
     let trimmed = safe.trim_end_matches(['.', ' ']);
-    format!("{trimmed}.ts")
+    format!("{trimmed} [{}].ts", recording_id_suffix(id))
 }
 
 
@@ -534,5 +566,33 @@ mod reconcile_tests {
         assert_eq!(split_part_suffix("rec-partx"), ("rec-partx", 1));
         assert_eq!(strip_part_title("News (part 2)"), "News");
         assert_eq!(strip_part_title("News (part two)"), "News (part two)");
+    }
+
+    #[test]
+    fn recording_names_have_seconds_and_an_id_suffix_and_never_reuse_a_file() {
+        let start = 1_795_636_845_000; // 45 s past a minute
+        let a = safe_recording_filename("News", "BBC One", start, "rec_a");
+        let b = safe_recording_filename("News", "BBC One", start, "rec_b");
+        assert_ne!(a, b, "same title, channel and second, different recordings");
+        assert_eq!(a, safe_recording_filename("News", "BBC One", start, "rec_a"), "stable for one id");
+        let stamp = DateTime::<Local>::from(UNIX_EPOCH + Duration::from_millis(start as u64)).format("%Y-%m-%d %H%M%S").to_string();
+        assert!(a.starts_with(&format!("{stamp} News - BBC One [")) && a.ends_with("].ts"), "{a}");
+        let suffix = &a[a.len() - 10..a.len() - 4];
+        assert!(suffix.len() == 6 && suffix.chars().all(|c| c.is_ascii_alphanumeric()), "{a}");
+        assert!(!safe_recording_filename("a/b:c*?", "x|y", start, "rec_c").contains(['/', ':', '*', '?', '|']));
+
+        let dir = std::env::temp_dir().join(format!("echo-p404-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let first = unused_recording_path(&dir, "News", "BBC One", start, "rec_a");
+        assert_eq!(first, dir.join(&a));
+        std::fs::write(&first, b"earlier").unwrap();
+        let second = unused_recording_path(&dir, "News", "BBC One", start, "rec_a");
+        assert_eq!(second, dir.join(a.replace("].ts", "]-2.ts")));
+        // A new recording never opens an existing file: the writer refuses rather than appends.
+        let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        let err = rt.block_on(disk_writer::RecordingWriter::open(first.clone(), 0, 0, |_| {}));
+        assert_eq!(err.err().map(|e| e.kind()), Some(std::io::ErrorKind::AlreadyExists));
+        assert_eq!(std::fs::read(&first).unwrap(), b"earlier");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

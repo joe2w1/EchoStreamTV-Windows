@@ -273,6 +273,8 @@ where
     let mut note = String::new();
     let mut low_space_stop = false;
     let mut write_failed = false;
+    // The HLS playlist said #EXT-X-ENDLIST and every segment was fetched (P4-03).
+    let mut stream_ended = false;
 
     while !stop_flag.load(Ordering::Relaxed) && now_ms() < stop_ms {
         if writer.low_space() {
@@ -321,8 +323,14 @@ where
                                 }
                                 let seg_count = list.segments.len() as u64;
                                 if seg_count > 0 {
+                                    // A live list starts at its newest segment; a finished one
+                                    // (#EXT-X-ENDLIST) from its first, as it is all there (P4-03).
                                     let seq = next_seq.unwrap_or_else(|| {
-                                        list.media_sequence + seg_count.saturating_sub(1)
+                                        if list.ended {
+                                            list.media_sequence
+                                        } else {
+                                            list.media_sequence + seg_count.saturating_sub(1)
+                                        }
                                     });
                                     let mut cur = seq.max(list.media_sequence);
                                     let last = list.media_sequence + seg_count - 1;
@@ -370,6 +378,11 @@ where
                                     }
                                     next_seq = Some(cur);
                                 }
+                                let fetched_all = seg_count == 0
+                                    || next_seq.is_some_and(|n| n >= list.media_sequence + seg_count);
+                                if list.ended && fetched_all && !low_space_stop && !write_failed && list.unsupported.is_none() {
+                                    stream_ended = true;
+                                }
                                 if list.ended || low_space_stop || write_failed || list.unsupported.is_some() {
                                     break;
                                 }
@@ -386,7 +399,8 @@ where
                                     _ => break,
                                 }
                             }
-                            if list.unsupported.is_some() || low_space_stop || write_failed {
+                            // A finished list is done: requesting it again would record it again.
+                            if list.unsupported.is_some() || low_space_stop || write_failed || stream_ended {
                                 break;
                             }
                         }
@@ -449,7 +463,8 @@ where
     let bytes = writer.finish().await;
     live_share.close(&rec_id);
 
-    let end = now_ms().min(stop_ms);
+    // After the stream ended, the rest of the slot is not missing picture (P4-03).
+    let end = if stream_ended { last_data_at } else { now_ms().min(stop_ms) };
     if end - last_data_at > GAP_MS {
         gap_ms += end - last_data_at;
     }
@@ -486,6 +501,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
 
     #[test]
     fn hls_playlist_detection_and_parsing() {
@@ -551,6 +567,73 @@ mod tests {
         let tmp = std::env::temp_dir();
         let avail = free_space_bytes(&tmp);
         assert!(avail > 0);
+    }
+
+    /// A panel serving a finished HLS list (#EXT-X-ENDLIST) of three segments; counts requests.
+    fn endlist_panel() -> (u16, Arc<parking_lot::Mutex<HashMap<String, usize>>>, u64) {
+        use std::io::{Read, Write};
+        let srv = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = srv.local_addr().unwrap().port();
+        let hits = Arc::new(parking_lot::Mutex::new(HashMap::new()));
+        let seen = Arc::clone(&hits);
+        let sizes = [1_000usize, 2_000, 3_000];
+        std::thread::spawn(move || {
+            for s in srv.incoming() {
+                let Ok(mut s) = s else { continue };
+                let mut buf = [0u8; 4096];
+                let n = s.read(&mut buf).unwrap_or(0);
+                let path = String::from_utf8_lossy(&buf[..n]).split(' ').nth(1).unwrap_or("").to_string();
+                *seen.lock().entry(path.clone()).or_insert(0) += 1;
+                let (ct, body): (&str, Vec<u8>) = if path == "/vod/list.m3u8" {
+                    let list = "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:4\n#EXT-X-MEDIA-SEQUENCE:5\n\
+                                #EXTINF:4.0,\nseg5.ts\n#EXTINF:4.0,\nseg6.ts\n#EXTINF:4.0,\nseg7.ts\n#EXT-X-ENDLIST\n";
+                    ("application/vnd.apple.mpegurl", list.as_bytes().to_vec())
+                } else if let Some(i) = ["/vod/seg5.ts", "/vod/seg6.ts", "/vod/seg7.ts"].iter().position(|p| *p == path) {
+                    ("video/mp2t", vec![0x47u8; sizes[i]])
+                } else {
+                    let _ = s.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
+                    continue;
+                };
+                let head = format!("HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                let _ = s.write_all(head.as_bytes());
+                let _ = s.write_all(&body);
+            }
+        });
+        (port, hits, sizes.iter().sum::<usize>() as u64)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_finished_hls_list_is_recorded_whole_and_once() {
+        let (port, hits, total) = endlist_panel();
+        let dir = std::env::temp_dir().join(format!("echostream_p403_{}", uuid::Uuid::new_v4().simple()));
+        let file = dir.join("rec.ts");
+        let t0 = std::time::Instant::now();
+        let res = record_stream_to_file(
+            "p403".into(),
+            format!("http://127.0.0.1:{port}/vod/list.m3u8"),
+            String::new(),
+            String::new(),
+            Vec::new(),
+            &file,
+            now_ms() + 60_000,
+            0,
+            Arc::new(AtomicBool::new(false)),
+            LiveShare::new(),
+            |_| {},
+        )
+        .await;
+        let took = t0.elapsed();
+        let len = std::fs::metadata(&file).map(|m| m.len()).unwrap_or(0);
+        let _ = std::fs::remove_dir_all(&dir);
+        // Every segment from the first, once; the job ends when the list does, not at the
+        // scheduled stop a minute later, and the rest of the slot is not reported missing.
+        assert_eq!((res.bytes, len), (total, total));
+        assert!(took < Duration::from_secs(10), "took {took:?}");
+        assert!(!res.stopped_early && res.gap_ms == 0 && res.note.is_empty(), "{res:?}");
+        let hits = hits.lock();
+        for p in ["/vod/list.m3u8", "/vod/seg5.ts", "/vod/seg6.ts", "/vod/seg7.ts"] {
+            assert_eq!(hits.get(p), Some(&1), "{p}: {hits:?}");
+        }
     }
 
     #[test]

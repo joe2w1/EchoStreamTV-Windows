@@ -106,7 +106,13 @@ fn run<P: FnMut(u64)>(
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    let file = match OpenOptions::new().create(true).append(true).open(&path) {
+    // A new recording never adds to an existing file (P4-04); only a resumed one appends.
+    let opened = if already_written == 0 {
+        OpenOptions::new().write(true).create_new(true).open(&path)
+    } else {
+        OpenOptions::new().append(true).open(&path)
+    };
+    let file = match opened {
         Ok(f) => f,
         Err(e) => {
             let _ = open_tx.send(Err(e));
