@@ -117,15 +117,18 @@ mod win_impl {
     use windows::Win32::Foundation::{
         COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
     };
+    use windows::Win32::Graphics::Dwm::{DwmGetCompositionTimingInfo, DWM_TIMING_INFO};
     use windows::Win32::Graphics::Gdi::{
         ClientToScreen, CreateSolidBrush, GetMonitorInfoW, MonitorFromWindow, MONITORINFO,
         MONITOR_DEFAULTTONEAREST,
     };
+    use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
     use windows::Win32::Networking::WinInet::{InternetGetConnectedState, INTERNET_CONNECTION};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::HiDpi::GetDpiForWindow;
     use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
     use windows::Win32::UI::WindowsAndMessaging::{
+        BeginDeferWindowPos, DeferWindowPos, EndDeferWindowPos,
         CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetWindowLongPtrW,
         GetWindowRect, IsIconic, IsWindowVisible, PostMessageW, RegisterClassW,
         SendMessageTimeoutW, SetWindowLongPtrW, SetWindowPos, ShowWindow, GWLP_USERDATA,
@@ -261,15 +264,8 @@ mod win_impl {
         }
     }
 
-    unsafe fn position_underlay_behind_main(
-        u_hwnd: HWND,
-        main: HWND,
-        main_topmost: bool,
-        x: i32,
-        y: i32,
-        w: i32,
-        h: i32,
-    ) {
+    /// Puts an underlay in the main window's topmost band (rare: only when that changes).
+    unsafe fn match_topmost_band(u_hwnd: HWND, main_topmost: bool) {
         let u_topmost = (GetWindowLongPtrW(u_hwnd, GWL_EXSTYLE) & (WS_EX_TOPMOST.0 as isize)) != 0;
         if u_topmost != main_topmost {
             let band = if main_topmost {
@@ -287,15 +283,162 @@ mod win_impl {
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
             );
         }
-        let _ = SetWindowPos(
-            u_hwnd,
-            main,
-            x,
-            y,
-            w.max(1),
-            h.max(1),
-            SWP_NOACTIVATE | SWP_SHOWWINDOW,
-        );
+    }
+
+    /// Places every visible underlay just behind the main window. Batched (P4-17), the moves go
+    /// through one BeginDeferWindowPos/EndDeferWindowPos, which applies them together; otherwise
+    /// one SetWindowPos each. Returns the number of placement calls made.
+    unsafe fn place_underlays(main: HWND, main_topmost: bool, places: &[(HWND, i32, i32, i32, i32)]) -> u32 {
+        for &(u, ..) in places {
+            match_topmost_band(u, main_topmost);
+        }
+        if places.is_empty() {
+            return 0;
+        }
+        if underlay_sync_batched() {
+            if let Ok(mut hdwp) = BeginDeferWindowPos(places.len() as i32) {
+                let mut ok = true;
+                for &(u, x, y, w, h) in places {
+                    match DeferWindowPos(hdwp, u, main, x, y, w.max(1), h.max(1), SWP_NOACTIVATE | SWP_SHOWWINDOW) {
+                        Ok(next) => hdwp = next,
+                        Err(_) => {
+                            // The batch is gone (DeferWindowPos frees it on failure): place the
+                            // windows one by one instead.
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if ok && EndDeferWindowPos(hdwp).is_ok() {
+                    return 1;
+                }
+            }
+        }
+        for &(u, x, y, w, h) in places {
+            let _ = SetWindowPos(u, main, x, y, w.max(1), h.max(1), SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        }
+        places.len() as u32
+    }
+
+    // ---- P4-17: underlay placement mode and the sync probe (debug builds) ----------------------
+
+    /// How the underlays follow a move of the main window (P4-17). 0: one SetWindowPos each,
+    /// after the main window's own handling of each message (as before); 1: one batch, same
+    /// timing; 2: one batch, once per move, as soon as WM_WINDOWPOSCHANGED arrives (the move is
+    /// final then), with no second pass for the WM_MOVE that it generates. WM_SIZE still syncs
+    /// again after the window's own handling: a resize also moves the page's cutouts.
+    static UNDERLAY_SYNC_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
+    const MODE_SEQUENTIAL: u8 = 0;
+    const MODE_EARLY: u8 = 2;
+
+    fn underlay_sync_batched() -> bool {
+        UNDERLAY_SYNC_MODE.load(Ordering::Relaxed) != MODE_SEQUENTIAL
+    }
+
+    fn underlay_sync_early() -> bool {
+        UNDERLAY_SYNC_MODE.load(Ordering::Relaxed) == MODE_EARLY
+    }
+
+    fn underlay_sync_mode_name() -> &'static str {
+        match UNDERLAY_SYNC_MODE.load(Ordering::Relaxed) {
+            MODE_SEQUENTIAL => "sequential",
+            MODE_EARLY => "early",
+            _ => "batched",
+        }
+    }
+
+    #[derive(Default)]
+    struct SyncProbe {
+        active: bool,
+        /// QPC when the main window's WM_WINDOWPOSCHANGED arrived, until a sync consumes it.
+        pending_entry: Option<i64>,
+        gaps_us: Vec<f64>,
+        calls: Vec<u32>,
+        straddles: u32,
+        refresh_hz: f64,
+    }
+
+    static SYNC_PROBE: Mutex<Option<SyncProbe>> = Mutex::new(None);
+
+    fn qpc() -> i64 {
+        let mut t = 0i64;
+        unsafe {
+            let _ = QueryPerformanceCounter(&mut t);
+        }
+        t
+    }
+
+    fn probe_note_move() {
+        if !cfg!(debug_assertions) {
+            return;
+        }
+        if let Some(p) = SYNC_PROBE.lock().as_mut() {
+            if p.active && p.pending_entry.is_none() {
+                p.pending_entry = Some(qpc());
+            }
+        }
+    }
+
+    /// After a sync that placed underlays: how long they trailed the main window, and whether a
+    /// DWM vblank fell in that gap (a composed frame could show the main window moved and the
+    /// video not yet).
+    fn probe_note_synced(calls: u32) {
+        if !cfg!(debug_assertions) || calls == 0 {
+            return;
+        }
+        let end = qpc();
+        let mut guard = SYNC_PROBE.lock();
+        let Some(p) = guard.as_mut() else { return };
+        let Some(entry) = p.pending_entry.take() else { return };
+        let mut freq = 0i64;
+        unsafe {
+            let _ = QueryPerformanceFrequency(&mut freq);
+        }
+        let mut ti = DWM_TIMING_INFO { cbSize: std::mem::size_of::<DWM_TIMING_INFO>() as u32, ..Default::default() };
+        if unsafe { DwmGetCompositionTimingInfo(HWND::default(), &mut ti) }.is_ok() && ti.qpcRefreshPeriod > 0 {
+            let period = ti.qpcRefreshPeriod as i64;
+            let vblank = ti.qpcVBlank as i64;
+            // The last vblank at or before `end`.
+            let last = vblank + (end - vblank).div_euclid(period) * period;
+            if last > entry {
+                p.straddles += 1;
+            }
+            p.refresh_hz = freq as f64 / period as f64;
+        }
+        p.gaps_us.push((end - entry) as f64 * 1e6 / freq.max(1) as f64);
+        p.calls.push(calls);
+    }
+
+    /// Debug builds: starts (`start`), or stops and reports (`stop`), the sync probe; `early`,
+    /// `batched` or `sequential` picks the placement mode for the next syncs.
+    pub fn debug_underlay_sync(action: &str) -> Result<serde_json::Value, String> {
+        if !cfg!(debug_assertions) {
+            return Err("debug builds only".into());
+        }
+        match action {
+            "sequential" => UNDERLAY_SYNC_MODE.store(MODE_SEQUENTIAL, Ordering::Relaxed),
+            "batched" => UNDERLAY_SYNC_MODE.store(1, Ordering::Relaxed),
+            "early" => UNDERLAY_SYNC_MODE.store(MODE_EARLY, Ordering::Relaxed),
+            "start" => *SYNC_PROBE.lock() = Some(SyncProbe { active: true, ..Default::default() }),
+            "stop" => {
+                let p = SYNC_PROBE.lock().take().unwrap_or_default();
+                let mut g = p.gaps_us.clone();
+                g.sort_by(|a, b| a.total_cmp(b));
+                let pct = |q: f64| if g.is_empty() { 0.0 } else { g[((q * g.len() as f64).ceil() as usize).clamp(1, g.len()) - 1] };
+                let n = g.len();
+                return Ok(serde_json::json!({
+                    "mode": underlay_sync_mode_name(),
+                    "samples": n,
+                    "gapUsP50": pct(0.5), "gapUsP95": pct(0.95), "gapUsMax": g.last().copied().unwrap_or(0.0),
+                    "straddles": p.straddles,
+                    "straddlePct": if n > 0 { p.straddles as f64 * 100.0 / n as f64 } else { 0.0 },
+                    "callsPerSync": if n > 0 { p.calls.iter().sum::<u32>() as f64 / n as f64 } else { 0.0 },
+                    "refreshHz": p.refresh_hz,
+                }));
+            }
+            _ => return Err(format!("unknown action {action}")),
+        }
+        Ok(serde_json::json!({ "mode": underlay_sync_mode_name() }))
     }
 
     /// Where the primary video window belongs: the client area below the 36 px title bar, or
@@ -357,12 +500,13 @@ mod win_impl {
 
             let main_topmost =
                 (GetWindowLongPtrW(main, GWL_EXSTYLE) & (WS_EX_TOPMOST.0 as isize)) != 0;
+            let mut places: Vec<(HWND, i32, i32, i32, i32)> = Vec::with_capacity(1 + MAX_MULTIVIEW_TILES);
 
             if let Some(p) = primary_opt {
                 let p_hwnd = HWND(p as *mut _);
                 if state.primary_visible.load(Ordering::SeqCst) {
                     let (px, py, pw, ph) = primary_target_rect(main, state).unwrap_or((pt.x, pt.y, w, h));
-                    position_underlay_behind_main(p_hwnd, main, main_topmost, px, py, pw, ph);
+                    places.push((p_hwnd, px, py, pw, ph));
                 } else {
                     let _ = ShowWindow(p_hwnd, SW_HIDE);
                 }
@@ -377,20 +521,14 @@ mod win_impl {
                     let t_hwnd = HWND(t as *mut _);
                     if state.tile_visible[i].load(Ordering::SeqCst) {
                         let (rx, ry, rw, rh) = rects[i].to_physical(tile_scale);
-                        position_underlay_behind_main(
-                            t_hwnd,
-                            main,
-                            main_topmost,
-                            pt.x + rx,
-                            pt.y + ry,
-                            rw,
-                            rh,
-                        );
+                        places.push((t_hwnd, pt.x + rx, pt.y + ry, rw, rh));
                     } else {
                         let _ = ShowWindow(t_hwnd, SW_HIDE);
                     }
                 }
             }
+            let calls = place_underlays(main, main_topmost, &places);
+            probe_note_synced(calls);
         }
     }
 
@@ -435,10 +573,24 @@ mod win_impl {
             return DefSubclassProc(hwnd, msg, wparam, lparam);
         }
 
+        let early = underlay_sync_early();
+        if msg == WM_WINDOWPOSCHANGED {
+            if let Some(state) = state_opt.as_ref() {
+                probe_note_move();
+                // The main window's move is final when WM_WINDOWPOSCHANGED arrives: place the
+                // video windows now, before the window's own handling (WebView2 and the WM_MOVE
+                // and WM_SIZE it sends), so they trail it by as little as possible (P4-17).
+                if early {
+                    sync_all_on_ui_thread(state);
+                }
+            }
+        }
         let res = DefSubclassProc(hwnd, msg, wparam, lparam);
 
         if let Some(state) = state_opt {
             match msg {
+                // Already placed above, for the move these come from.
+                WM_WINDOWPOSCHANGED | WM_MOVE if early => {}
                 WM_WINDOWPOSCHANGED
                 | WM_MOVE
                 | WM_SIZE
@@ -779,4 +931,4 @@ mod win_impl {
     }
 }
 
-pub use win_impl::{is_network_connected, VideoHostPool};
+pub use win_impl::{debug_underlay_sync, is_network_connected, VideoHostPool};
