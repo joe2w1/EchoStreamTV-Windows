@@ -3,8 +3,8 @@ pub mod live_share;
 pub mod recorder;
 
 use std::collections::HashMap;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use parking_lot::Mutex;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -16,6 +16,7 @@ use crate::db::sqlite::Database;
 use crate::error::AppResult;
 use crate::recording::live_share::LiveShare;
 use crate::recording::recorder::{
+    RecordingControl,
     free_space_bytes, record_stream_to_file, GAP_TOLERANCE_MS, MIN_START_FREE_BYTES,
 };
 
@@ -43,11 +44,84 @@ pub struct RecordingItem {
     pub has_stream: bool,
     pub user_agent: String,
     pub referrer: String,
+    /// The padding already applied to `start_utc_ms` / `stop_utc_ms`, kept so it can be changed
+    /// later (P4-06).
+    #[serde(default = "default_pre_pad")]
+    pub pre_pad_sec: i64,
+    #[serde(default = "default_post_pad")]
+    pub post_pad_sec: i64,
+    /// `once`, `daily` or `weekly`: when a repeating recording starts (or its window is
+    /// missed), the next one is scheduled (P4-06).
+    #[serde(default = "default_repeat")]
+    pub repeat_rule: String,
+}
+
+pub const DEFAULT_PRE_PAD_SEC: i64 = 60;
+pub const DEFAULT_POST_PAD_SEC: i64 = 120;
+/// The most padding allowed on either side.
+pub const MAX_PAD_SEC: i64 = 3_600;
+pub const REPEAT_RULES: [&str; 3] = ["once", "daily", "weekly"];
+
+fn default_pre_pad() -> i64 {
+    DEFAULT_PRE_PAD_SEC
+}
+fn default_post_pad() -> i64 {
+    DEFAULT_POST_PAD_SEC
+}
+fn default_repeat() -> String {
+    "once".into()
+}
+
+/// How long until a repeating recording comes round again, or `None` for `once`.
+pub fn repeat_period_ms(rule: &str) -> Option<i64> {
+    match rule {
+        "daily" => Some(86_400_000),
+        "weekly" => Some(7 * 86_400_000),
+        _ => None,
+    }
+}
+
+/// The next occurrence of a repeating recording: the same channel, title, padding and rule, a
+/// whole number of periods later and still ahead of `now`. Its id is the series id (the part
+/// before any `@`) and its start, so making it twice gives the same row (P4-06).
+pub fn next_occurrence(item: &RecordingItem, now: i64) -> Option<RecordingItem> {
+    let period = repeat_period_ms(&item.repeat_rule)?;
+    let mut start = item.start_utc_ms + period;
+    let mut stop = item.stop_utc_ms + period;
+    while stop <= now {
+        start += period;
+        stop += period;
+    }
+    let series = item.id.split('@').next().unwrap_or(&item.id);
+    Some(RecordingItem {
+        id: format!("{series}@{start}"),
+        start_utc_ms: start,
+        stop_utc_ms: stop,
+        state: "scheduled".into(),
+        file_path: String::new(),
+        bytes_written: 0,
+        note: String::new(),
+        position_ms: 0,
+        ..item.clone()
+    })
+}
+
+/// What a running recording has done so far, sent once a second as `recording-progress`.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecordingProgress {
+    pub id: String,
+    pub bytes_written: u64,
+    pub elapsed_ms: i64,
+    pub started_at_ms: i64,
 }
 
 struct ActiveJob {
     channel_id: String,
     stop_flag: Arc<AtomicBool>,
+    /// Bytes received so far (P4-06).
+    bytes: Arc<AtomicU64>,
+    started_at_ms: i64,
     /// Turns true once the job has flushed its file and written its final state (P1-20).
     done: tokio::sync::watch::Receiver<bool>,
 }
@@ -61,6 +135,9 @@ pub struct DvrShutdownReport {
     pub elapsed_ms: u64,
 }
 
+/// The scheduler looks at least this often (missed windows, a clock change).
+const SCHEDULER_MAX_SLEEP_MS: i64 = 10_000;
+
 pub struct DvrManager {
     db: Arc<Database>,
     recordings_dir: PathBuf,
@@ -68,6 +145,8 @@ pub struct DvrManager {
     active: Arc<Mutex<HashMap<String, ActiveJob>>>,
     /// Set by `shutdown`: no job starts after it (P1-20).
     shutting_down: AtomicBool,
+    /// Wakes the scheduler when a schedule is added or changed (P4-06).
+    wake: tokio::sync::Notify,
 }
 
 impl DvrManager {
@@ -79,7 +158,59 @@ impl DvrManager {
             live_share,
             active: Arc::new(Mutex::new(HashMap::new())),
             shutting_down: AtomicBool::new(false),
+            wake: tokio::sync::Notify::new(),
         })
+    }
+
+    /// A schedule was added or changed: the scheduler looks again now (P4-06).
+    pub fn schedule_changed(&self) {
+        self.wake.notify_one();
+    }
+
+    /// Bytes received and time recorded so far for each running recording (P4-06).
+    pub fn active_progress(&self) -> Vec<RecordingProgress> {
+        let now = now_ms();
+        self.active
+            .lock()
+            .iter()
+            .map(|(id, job)| RecordingProgress {
+                id: id.clone(),
+                bytes_written: job.bytes.load(Ordering::Relaxed),
+                elapsed_ms: (now - job.started_at_ms).max(0),
+                started_at_ms: job.started_at_ms,
+            })
+            .collect()
+    }
+
+    /// Sends `recording-progress` once a second while any recording runs, and once with an empty
+    /// list when the last one ends (P4-06).
+    pub fn spawn_progress_events(self: &Arc<Self>, app: tauri::AppHandle) {
+        use tauri::Emitter;
+        let mgr = Arc::clone(self);
+        tauri::async_runtime::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(1));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let mut had_any = false;
+            loop {
+                ticker.tick().await;
+                if mgr.shutting_down.load(Ordering::SeqCst) {
+                    break;
+                }
+                let progress = mgr.active_progress();
+                let any = !progress.is_empty();
+                if any || had_any {
+                    let _ = app.emit("recording-progress", progress);
+                }
+                had_any = any;
+            }
+        });
+    }
+
+    /// Schedules the next occurrence of a repeating recording, once (P4-06).
+    fn schedule_next_occurrence(&self, item: &RecordingItem) {
+        if let Some(next) = next_occurrence(item, now_ms()) {
+            let _ = self.db.insert_recording_if_absent(&next);
+        }
     }
 
     pub fn recordings_dir(&self) -> &PathBuf {
@@ -147,6 +278,8 @@ impl DvrManager {
             next.bytes_written = 0;
             next.position_ms = 0;
             next.note = format!("continues an interrupted recording ({})", item.id);
+            // The interrupted part already scheduled the next occurrence (P4-06).
+            next.repeat_rule = "once".into();
             if self.db.upsert_recording(&next).is_ok() {
                 taken.insert(next.id);
                 continued += 1;
@@ -158,22 +291,29 @@ impl DvrManager {
     pub fn spawn_scheduler(self: &Arc<Self>) -> tauri::async_runtime::JoinHandle<()> {
         let mgr = Arc::clone(self);
         tauri::async_runtime::spawn(async move {
-            let mut ticker = tokio::time::interval(Duration::from_secs(10));
             loop {
-                ticker.tick().await;
-                mgr.tick_scheduler().await;
+                // Wakes at the next start, so a recording starts on time (P4-06), and at least
+                // every 10 s for windows that were missed.
+                let next = mgr.tick_scheduler().await;
+                let wait_ms = next.map(|t| (t - now_ms()).clamp(0, SCHEDULER_MAX_SLEEP_MS)).unwrap_or(SCHEDULER_MAX_SLEEP_MS);
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_millis(wait_ms as u64)) => {}
+                    _ = mgr.wake.notified() => {}
+                }
             }
         })
     }
 
-    async fn tick_scheduler(self: &Arc<Self>) {
+    /// Starts what is due and settles missed windows; returns the next start still ahead.
+    async fn tick_scheduler(self: &Arc<Self>) -> Option<i64> {
         if self.shutting_down.load(Ordering::SeqCst) {
-            return;
+            return None;
         }
         let Ok(items) = self.db.list_recordings() else {
-            return;
+            return None;
         };
         let now = now_ms();
+        let mut next_start: Option<i64> = None;
 
         for mut item in items {
             if item.state != "scheduled" {
@@ -183,6 +323,7 @@ impl DvrManager {
                 item.state = "failed".to_string();
                 item.note = "missed scheduled window".to_string();
                 let _ = self.db.upsert_recording(&item);
+                self.schedule_next_occurrence(&item);
                 continue;
             }
             if item.start_utc_ms <= now && now < item.stop_utc_ms {
@@ -190,8 +331,11 @@ impl DvrManager {
                 if !already_active {
                     self.start_recording_job(item);
                 }
+            } else {
+                next_start = Some(next_start.map_or(item.start_utc_ms, |n| n.min(item.start_utc_ms)));
             }
         }
+        next_start
     }
 
     pub fn start_recording_job(self: &Arc<Self>, mut item: RecordingItem) {
@@ -202,17 +346,26 @@ impl DvrManager {
             item.state = "failed".to_string();
             item.note = "not enough free disk space (need at least 400 MB)".to_string();
             let _ = self.db.upsert_recording(&item);
+            self.schedule_next_occurrence(&item);
             return;
         }
 
-        if item.file_path.trim().is_empty() {
-            let fname = safe_recording_filename(&item.title, &item.channel_name, item.start_utc_ms);
-            item.file_path = self.recordings_dir.join(fname).to_string_lossy().into_owned();
+        // A new recording gets a file of its own: a name with seconds and an id suffix, and
+        // never one that exists (P4-04).
+        if item.file_path.trim().is_empty()
+            || (item.bytes_written == 0 && Path::new(&item.file_path).exists())
+        {
+            item.file_path = unused_recording_path(&self.recordings_dir, &item.title, &item.channel_name, item.start_utc_ms, &item.id)
+                .to_string_lossy()
+                .into_owned();
         }
         item.state = "recording".to_string();
         let _ = self.db.upsert_recording(&item);
+        self.schedule_next_occurrence(&item);
 
-        let stop_flag = Arc::new(AtomicBool::new(false));
+        let ctl = RecordingControl::default();
+        ctl.bytes.store(item.bytes_written, Ordering::Relaxed);
+        let stop_flag = Arc::clone(&ctl.stop);
         let (done_tx, done_rx) = tokio::sync::watch::channel(false);
         {
             let mut g = self.active.lock();
@@ -224,6 +377,8 @@ impl DvrManager {
                 ActiveJob {
                     channel_id: item.channel_id.clone(),
                     stop_flag: Arc::clone(&stop_flag),
+                    bytes: Arc::clone(&ctl.bytes),
+                    started_at_ms: now_ms(),
                     done: done_rx,
                 },
             );
@@ -247,7 +402,7 @@ impl DvrManager {
                 &file_path,
                 item.stop_utc_ms,
                 item.bytes_written,
-                stop_flag,
+                ctl,
                 Arc::clone(&mgr.live_share),
                 // On the recording's writer thread, every 5 s after a flush (P2-19).
                 move |total_bytes| {
@@ -429,11 +584,38 @@ fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
-pub fn safe_recording_filename(title: &str, channel_name: &str, start_utc_ms: i64) -> String {
+/// Six letters and digits derived from a recording's id, so two recordings of the same title in
+/// the same second still get different files (P4-04).
+fn recording_id_suffix(id: &str) -> String {
+    // FNV-1a: stable across runs and builds, unlike `DefaultHasher`.
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in id.bytes() {
+        h = (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    const ALPHABET: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";
+    (0..6).map(|i| ALPHABET[((h >> (i * 10)) % 36) as usize] as char).collect()
+}
+
+/// A path in `dir` for a new recording that no file has yet: `safe_recording_filename`, then
+/// with `-2`, `-3`, ... before the extension.
+pub fn unused_recording_path(dir: &Path, title: &str, channel_name: &str, start_utc_ms: i64, id: &str) -> PathBuf {
+    let name = safe_recording_filename(title, channel_name, start_utc_ms, id);
+    let first = dir.join(&name);
+    if !first.exists() {
+        return first;
+    }
+    let stem = name.trim_end_matches(".ts");
+    (2..)
+        .map(|n| dir.join(format!("{stem}-{n}.ts")))
+        .find(|p| !p.exists())
+        .unwrap_or(first)
+}
+
+pub fn safe_recording_filename(title: &str, channel_name: &str, start_utc_ms: i64, id: &str) -> String {
     let dt = DateTime::<Local>::from(
         UNIX_EPOCH + Duration::from_millis(start_utc_ms.max(0) as u64),
     );
-    let stamp = dt.format("%Y-%m-%d %H%M").to_string();
+    let stamp = dt.format("%Y-%m-%d %H%M%S").to_string();
     let raw = format!("{stamp} {} - {}", title.trim(), channel_name.trim());
     let mut safe: String = raw
         .chars()
@@ -451,13 +633,34 @@ pub fn safe_recording_filename(title: &str, channel_name: &str, start_utc_ms: i6
         safe = safe.chars().take(120).collect();
     }
     let trimmed = safe.trim_end_matches(['.', ' ']);
-    format!("{trimmed}.ts")
+    format!("{trimmed} [{}].ts", recording_id_suffix(id))
 }
 
 
 #[cfg(test)]
 mod reconcile_tests {
     use super::*;
+
+    /// P4-06: the next occurrence keeps the series, padding and rule, lands a whole number of
+    /// periods on and ahead of now, and has the same id however often it is made.
+    #[test]
+    fn a_repeating_recording_comes_round_again_ahead_of_now() {
+        let day = 86_400_000i64;
+        let mut item = rec("rec_ab12", "Late News", "recording", "C:/r/a.ts", 1_000 * day, 1_000 * day + 1_800_000);
+        item.repeat_rule = "daily".into();
+        item.pre_pad_sec = 90;
+        let next = next_occurrence(&item, 1_000 * day + 60_000).unwrap();
+        assert_eq!((next.id.clone(), next.start_utc_ms, next.stop_utc_ms), (format!("rec_ab12@{}", 1_001 * day), 1_001 * day, 1_001 * day + 1_800_000));
+        assert_eq!((next.state.as_str(), next.file_path.as_str(), next.bytes_written, next.pre_pad_sec, next.repeat_rule.as_str()), ("scheduled", "", 0, 90, "daily"));
+        assert_eq!(next_occurrence(&item, 1_000 * day + 60_000).unwrap().id, next.id, "the same id each time");
+        // Its own next keeps the series id; missed days are skipped.
+        let later = next_occurrence(&next, 1_005 * day).unwrap();
+        assert_eq!((later.id.clone(), later.start_utc_ms), (format!("rec_ab12@{}", 1_005 * day), 1_005 * day));
+        item.repeat_rule = "weekly".into();
+        assert_eq!(next_occurrence(&item, 0).unwrap().start_utc_ms, 1_007 * day);
+        item.repeat_rule = "once".into();
+        assert!(next_occurrence(&item, 0).is_none());
+    }
 
     fn rec(id: &str, title: &str, state: &str, file: &str, start: i64, stop: i64) -> RecordingItem {
         RecordingItem {
@@ -477,6 +680,9 @@ mod reconcile_tests {
             has_stream: true,
             user_agent: String::new(),
             referrer: String::new(),
+            pre_pad_sec: DEFAULT_PRE_PAD_SEC,
+            post_pad_sec: DEFAULT_POST_PAD_SEC,
+            repeat_rule: "once".into(),
         }
     }
 
@@ -534,5 +740,33 @@ mod reconcile_tests {
         assert_eq!(split_part_suffix("rec-partx"), ("rec-partx", 1));
         assert_eq!(strip_part_title("News (part 2)"), "News");
         assert_eq!(strip_part_title("News (part two)"), "News (part two)");
+    }
+
+    #[test]
+    fn recording_names_have_seconds_and_an_id_suffix_and_never_reuse_a_file() {
+        let start = 1_795_636_845_000; // 45 s past a minute
+        let a = safe_recording_filename("News", "BBC One", start, "rec_a");
+        let b = safe_recording_filename("News", "BBC One", start, "rec_b");
+        assert_ne!(a, b, "same title, channel and second, different recordings");
+        assert_eq!(a, safe_recording_filename("News", "BBC One", start, "rec_a"), "stable for one id");
+        let stamp = DateTime::<Local>::from(UNIX_EPOCH + Duration::from_millis(start as u64)).format("%Y-%m-%d %H%M%S").to_string();
+        assert!(a.starts_with(&format!("{stamp} News - BBC One [")) && a.ends_with("].ts"), "{a}");
+        let suffix = &a[a.len() - 10..a.len() - 4];
+        assert!(suffix.len() == 6 && suffix.chars().all(|c| c.is_ascii_alphanumeric()), "{a}");
+        assert!(!safe_recording_filename("a/b:c*?", "x|y", start, "rec_c").contains(['/', ':', '*', '?', '|']));
+
+        let dir = std::env::temp_dir().join(format!("echo-p404-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let first = unused_recording_path(&dir, "News", "BBC One", start, "rec_a");
+        assert_eq!(first, dir.join(&a));
+        std::fs::write(&first, b"earlier").unwrap();
+        let second = unused_recording_path(&dir, "News", "BBC One", start, "rec_a");
+        assert_eq!(second, dir.join(a.replace("].ts", "]-2.ts")));
+        // A new recording never opens an existing file: the writer refuses rather than appends.
+        let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        let err = rt.block_on(disk_writer::RecordingWriter::open(first.clone(), 0, 0, |_| {}));
+        assert_eq!(err.err().map(|e| e.kind()), Some(std::io::ErrorKind::AlreadyExists));
+        assert_eq!(std::fs::read(&first).unwrap(), b"earlier");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

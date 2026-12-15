@@ -1,5 +1,5 @@
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -45,6 +45,8 @@ pub struct HlsPlaylist {
     pub media_sequence: u64,
     pub target_duration_s: u64,
     pub segments: Vec<String>,
+    /// Per segment: an #EXT-X-DISCONTINUITY comes before it.
+    pub discontinuity: Vec<bool>,
     pub ended: bool,
     pub unsupported: Option<String>,
 }
@@ -76,6 +78,8 @@ impl HlsPlaylist {
 
         let mut variants = Vec::new();
         let mut segments = Vec::new();
+        let mut discontinuity = Vec::new();
+        let mut discontinuity_next = false;
         let mut media_sequence = 0u64;
         let mut target_duration_s = 6u64;
         let mut ended = false;
@@ -108,6 +112,8 @@ impl HlsPlaylist {
                         .map(|v| (v as u64).max(1))
                         .unwrap_or(6);
                 }
+            } else if upper == "#EXT-X-DISCONTINUITY" {
+                discontinuity_next = true;
             } else if upper.starts_with("#EXT-X-ENDLIST") {
                 ended = true;
             } else if upper.starts_with("#EXT-X-MAP") {
@@ -122,6 +128,7 @@ impl HlsPlaylist {
                 variants.push((bw, Self::resolve(base_url, line)));
             } else {
                 segments.push(Self::resolve(base_url, line));
+                discontinuity.push(std::mem::take(&mut discontinuity_next));
             }
         }
 
@@ -130,6 +137,7 @@ impl HlsPlaylist {
             media_sequence,
             target_duration_s,
             segments,
+            discontinuity,
             ended,
             unsupported,
         }
@@ -229,6 +237,14 @@ fn build_headers(
     headers
 }
 
+/// Shared with a running recording: `stop` ends it; `bytes` is what it has received so far,
+/// updated with every chunk, for the 1 Hz progress event (P4-06).
+#[derive(Clone, Default)]
+pub struct RecordingControl {
+    pub stop: Arc<AtomicBool>,
+    pub bytes: Arc<AtomicU64>,
+}
+
 pub async fn record_stream_to_file<P>(
     rec_id: String,
     url: String,
@@ -238,7 +254,7 @@ pub async fn record_stream_to_file<P>(
     file_path: &Path,
     stop_ms: i64,
     already_written: u64,
-    stop_flag: Arc<AtomicBool>,
+    ctl: RecordingControl,
     live_share: Arc<LiveShare>,
     on_progress: P,
 ) -> RecordResult
@@ -266,6 +282,9 @@ where
 
     live_share.open(&rec_id);
 
+    let stop_flag = ctl.stop;
+    let live_bytes = ctl.bytes;
+    live_bytes.store(already_written, Ordering::Relaxed);
     let mut bytes = already_written;
     let mut gap_ms = 0i64;
     let mut last_data_at = now_ms();
@@ -273,6 +292,8 @@ where
     let mut note = String::new();
     let mut low_space_stop = false;
     let mut write_failed = false;
+    // The HLS playlist said #EXT-X-ENDLIST and every segment was fetched (P4-03).
+    let mut stream_ended = false;
 
     while !stop_flag.load(Ordering::Relaxed) && now_ms() < stop_ms {
         if writer.low_space() {
@@ -321,8 +342,14 @@ where
                                 }
                                 let seg_count = list.segments.len() as u64;
                                 if seg_count > 0 {
+                                    // A live list starts at its newest segment; a finished one
+                                    // (#EXT-X-ENDLIST) from its first, as it is all there (P4-03).
                                     let seq = next_seq.unwrap_or_else(|| {
-                                        list.media_sequence + seg_count.saturating_sub(1)
+                                        if list.ended {
+                                            list.media_sequence
+                                        } else {
+                                            list.media_sequence + seg_count.saturating_sub(1)
+                                        }
                                     });
                                     let mut cur = seq.max(list.media_sequence);
                                     let last = list.media_sequence + seg_count - 1;
@@ -362,6 +389,7 @@ where
                                                         }
                                                         last_data_at = t;
                                                         bytes += len;
+                                                        live_bytes.store(bytes, Ordering::Relaxed);
                                                     }
                                                 }
                                             }
@@ -369,6 +397,11 @@ where
                                         cur += 1;
                                     }
                                     next_seq = Some(cur);
+                                }
+                                let fetched_all = seg_count == 0
+                                    || next_seq.is_some_and(|n| n >= list.media_sequence + seg_count);
+                                if list.ended && fetched_all && !low_space_stop && !write_failed && list.unsupported.is_none() {
+                                    stream_ended = true;
                                 }
                                 if list.ended || low_space_stop || write_failed || list.unsupported.is_some() {
                                     break;
@@ -386,7 +419,8 @@ where
                                     _ => break,
                                 }
                             }
-                            if list.unsupported.is_some() || low_space_stop || write_failed {
+                            // A finished list is done: requesting it again would record it again.
+                            if list.unsupported.is_some() || low_space_stop || write_failed || stream_ended {
                                 break;
                             }
                         }
@@ -415,6 +449,7 @@ where
                                     }
                                     last_data_at = t;
                                     bytes += len;
+                                    live_bytes.store(bytes, Ordering::Relaxed);
                                 }
                                 Some(Ok(Some(_))) => {}
                                 _ => break,
@@ -449,7 +484,8 @@ where
     let bytes = writer.finish().await;
     live_share.close(&rec_id);
 
-    let end = now_ms().min(stop_ms);
+    // After the stream ended, the rest of the slot is not missing picture (P4-03).
+    let end = if stream_ended { last_data_at } else { now_ms().min(stop_ms) };
     if end - last_data_at > GAP_MS {
         gap_ms += end - last_data_at;
     }
@@ -486,6 +522,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
 
     #[test]
     fn hls_playlist_detection_and_parsing() {
@@ -547,10 +584,87 @@ mod tests {
     }
 
     #[test]
+    fn hls_playlist_notes_discontinuities() {
+        let list = HlsPlaylist::parse(
+            "#EXTM3U\n#EXT-X-DISCONTINUITY-SEQUENCE:3\n#EXTINF:2,\na.ts\n#EXT-X-DISCONTINUITY\n#EXTINF:2,\nb.ts\n#EXTINF:2,\nc.ts\n",
+            "http://h/x/list.m3u8",
+        );
+        assert_eq!(list.segments.len(), 3);
+        assert_eq!(list.discontinuity, vec![false, true, false]);
+    }
+
+    #[test]
     fn free_space_bytes_returns_nonzero_for_temp_dir() {
         let tmp = std::env::temp_dir();
         let avail = free_space_bytes(&tmp);
         assert!(avail > 0);
+    }
+
+    /// A panel serving a finished HLS list (#EXT-X-ENDLIST) of three segments; counts requests.
+    fn endlist_panel() -> (u16, Arc<parking_lot::Mutex<HashMap<String, usize>>>, u64) {
+        use std::io::{Read, Write};
+        let srv = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = srv.local_addr().unwrap().port();
+        let hits = Arc::new(parking_lot::Mutex::new(HashMap::new()));
+        let seen = Arc::clone(&hits);
+        let sizes = [1_000usize, 2_000, 3_000];
+        std::thread::spawn(move || {
+            for s in srv.incoming() {
+                let Ok(mut s) = s else { continue };
+                let mut buf = [0u8; 4096];
+                let n = s.read(&mut buf).unwrap_or(0);
+                let path = String::from_utf8_lossy(&buf[..n]).split(' ').nth(1).unwrap_or("").to_string();
+                *seen.lock().entry(path.clone()).or_insert(0) += 1;
+                let (ct, body): (&str, Vec<u8>) = if path == "/vod/list.m3u8" {
+                    let list = "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:4\n#EXT-X-MEDIA-SEQUENCE:5\n\
+                                #EXTINF:4.0,\nseg5.ts\n#EXTINF:4.0,\nseg6.ts\n#EXTINF:4.0,\nseg7.ts\n#EXT-X-ENDLIST\n";
+                    ("application/vnd.apple.mpegurl", list.as_bytes().to_vec())
+                } else if let Some(i) = ["/vod/seg5.ts", "/vod/seg6.ts", "/vod/seg7.ts"].iter().position(|p| *p == path) {
+                    ("video/mp2t", vec![0x47u8; sizes[i]])
+                } else {
+                    let _ = s.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
+                    continue;
+                };
+                let head = format!("HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                let _ = s.write_all(head.as_bytes());
+                let _ = s.write_all(&body);
+            }
+        });
+        (port, hits, sizes.iter().sum::<usize>() as u64)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_finished_hls_list_is_recorded_whole_and_once() {
+        let (port, hits, total) = endlist_panel();
+        let dir = std::env::temp_dir().join(format!("echostream_p403_{}", uuid::Uuid::new_v4().simple()));
+        let file = dir.join("rec.ts");
+        let t0 = std::time::Instant::now();
+        let res = record_stream_to_file(
+            "p403".into(),
+            format!("http://127.0.0.1:{port}/vod/list.m3u8"),
+            String::new(),
+            String::new(),
+            Vec::new(),
+            &file,
+            now_ms() + 60_000,
+            0,
+            RecordingControl::default(),
+            LiveShare::new(),
+            |_| {},
+        )
+        .await;
+        let took = t0.elapsed();
+        let len = std::fs::metadata(&file).map(|m| m.len()).unwrap_or(0);
+        let _ = std::fs::remove_dir_all(&dir);
+        // Every segment from the first, once; the job ends when the list does, not at the
+        // scheduled stop a minute later, and the rest of the slot is not reported missing.
+        assert_eq!((res.bytes, len), (total, total));
+        assert!(took < Duration::from_secs(10), "took {took:?}");
+        assert!(!res.stopped_early && res.gap_ms == 0 && res.note.is_empty(), "{res:?}");
+        let hits = hits.lock();
+        for p in ["/vod/list.m3u8", "/vod/seg5.ts", "/vod/seg6.ts", "/vod/seg7.ts"] {
+            assert_eq!(hits.get(p), Some(&1), "{p}: {hits:?}");
+        }
     }
 
     #[test]

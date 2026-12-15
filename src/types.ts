@@ -506,6 +506,20 @@ export interface RecordingItem {
   hasStream: boolean;
   userAgent: string;
   referrer: string;
+  /** Padding already applied to startUtcMs / stopUtcMs (P4-06). */
+  prePadSec: number;
+  postPadSec: number;
+  repeatRule: RepeatRule;
+}
+
+export type RepeatRule = "once" | "daily" | "weekly";
+
+/** A running recording's progress, sent once a second (P4-06). */
+export interface RecordingProgress {
+  id: string;
+  bytesWritten: number;
+  elapsedMs: number;
+  startedAtMs: number;
 }
 
 export interface AudioDeviceInfo {
@@ -520,7 +534,7 @@ export interface ScheduleRecordingInput {
   stopUtcMs: number;
   prePadSec?: number;
   postPadSec?: number;
-  repeatRule?: string;
+  repeatRule?: RepeatRule;
 }
 
 /** The back end's start-up state while the library database is updated after an upgrade (P2-24). */
