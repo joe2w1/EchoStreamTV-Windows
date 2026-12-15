@@ -1,0 +1,44 @@
+{
+  "note": "Per-machine journey baselines (P4-20). Keys hash the CPU model, core count, memory and fixture size. Record or tighten with `node e2e/journeys.mjs --update-baseline` on the machine itself. knownBudgetBreaches lists metrics that an open defect governs: over their budget or their baseline they are reported as warnings, not failures, until the defect is fixed and the entry removed.",
+  "knownBudgetBreaches": {
+    "epg-refresh.write_p99_ms": "watchlist taps during a guide import miss the 50 ms p99 end to end (app tests p209/p218, open since P2-09; see the Sprint 7 and Sprint 10 ledgers)"
+  },
+  "machines": {
+    "05672707110dc437": {
+      "recorded": "2026-12-15T09:44:10.505Z",
+      "size": "M",
+      "cpu": "AMD Ryzen AI 9 HX 370 w/ Radeon 890M",
+      "metrics": {
+        "setup.channels": 50000,
+        "setup.vod": 73334,
+        "setup.epg_programs": 538148,
+        "launch.ready_p50_ms": 1048.43,
+        "launch.ready_p95_ms": 1058.69,
+        "group-open.paint_p50_ms": 31.7,
+        "group-open.paint_p95_ms": 32.8,
+        "group-open.long_tasks_over_50ms": 0,
+        "group-open.ipc_calls_per_open": 0,
+        "group-open.rows_painted_max": 10,
+        "zap.db_p50_ms": 0.49,
+        "zap.db_p95_ms": 1.23,
+        "zap.db_p99_ms": 1.98,
+        "unified_search.backend_p50_ms": 21.9,
+        "unified_search.backend_p95_ms": 36.12,
+        "unified_search.hits_word": 160,
+        "unified_search.hits_one_char": 160,
+        "unified_search.hits_two_char": 160,
+        "unified_search.hits_multibyte": 160,
+        "unified_search.hits_no_hit": 0,
+        "vod-open.categories": 10,
+        "vod-open.page_default_p50_ms": 1.21,
+        "vod-open.page_az_p50_ms": 6.79,
+        "vod-open.page_p95_ms": 7.96,
+        "vod-open.first_page_items": 1000,
+        "epg-refresh.import_ms": 12660.51,
+        "epg-refresh.write_p99_ms": 60.7,
+        "epg-refresh.zap_db_p95_ms": 2.44,
+        "epg-refresh.empty_guide_samples": 0
+      }
+    }
+  }
+}
