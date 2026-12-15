@@ -281,7 +281,7 @@ export function createBottomBanner(
   rewBtn.onclick = () => api.seekRelative(-10);
 
   const playBtn = el("button", "btn-primary", "⏯");
-  playBtn.onclick = () => api.togglePause();
+  playBtn.onclick = () => api.togglePause().catch((err) => showToast(String(err).replace(/^Invalid input: /, ""), "warn"));
 
   const fwdBtn = el("button", "btn-glass", "10s ↻");
   fwdBtn.onclick = () => api.seekRelative(10);
