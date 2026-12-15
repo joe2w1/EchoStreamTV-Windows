@@ -2833,6 +2833,17 @@ pub async fn debug_live_share(state: State<'_, AppState>, rec_id: String) -> App
     Ok((live_share.url(&rec_id), live_share.viewer_count(&rec_id)))
 }
 
+/// Test hook, debug builds only: a property of the main player as text, set to `value` first if
+/// given (P4-08 test).
+#[tauri::command]
+pub async fn debug_mpv_property(state: State<'_, AppState>, name: String, value: Option<String>) -> AppResult<Option<String>> {
+    if !cfg!(debug_assertions) {
+        return Err(AppError::Invalid("debug_mpv_property is only available in debug builds".into()));
+    }
+    let player = Arc::clone(&state.player);
+    Ok(tauri::async_runtime::spawn_blocking(move || player.debug_mpv_property(&name, value.as_deref())).await.unwrap_or(None))
+}
+
 /// Sprint 0 repro hook (P1-02). Debug builds only; returns immediately and runs
 /// the fallback on its own named thread, like the watchdog would.
 #[tauri::command]

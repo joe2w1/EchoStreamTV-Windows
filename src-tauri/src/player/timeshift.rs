@@ -12,131 +12,124 @@ use reqwest::header::{HeaderMap, HeaderName, HeaderValue, REFERER, USER_AGENT};
 
 use crate::recording::live_share::LiveShare;
 
-/// Reads presentation times (PTS, 90 kHz) from MPEG-TS as it passes: the first stream that
-/// carries PES headers with a PTS is the clock.
-pub struct TsClock {
-    carry: [u8; 188],
-    carried: usize,
-    clock_pid: i32,
-    /// The latest PTS seen on the clock stream, unwrapped (90 kHz ticks); -1 before one.
-    pub last_pts: i64,
-    wraps: i64,
-    raw_last: i64,
+const TS_PACKET: usize = 188;
+const TS_SYNC: u8 = 0x47;
+/// 90 kHz PTS ticks per millisecond.
+const TICKS_PER_MS: i64 = 90;
+/// PTS wraps at 2^33 ticks (about every 26.5 hours).
+const PTS_WRAP: i64 = 1i64 << 33;
+
+/// One MPEG-TS packet found by `TsScanner`, at `off` in the bytes scanned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TsPacket {
+    off: usize,
+    pid: u16,
+    /// A PES packet or a PSI section starts in this packet.
+    pusi: bool,
+    /// The adaptation field's random_access_indicator: a keyframe starts here.
+    rai: bool,
+    /// Where the payload starts in the packet, if it has one.
+    payload: Option<usize>,
 }
 
-impl TsClock {
-    pub const SYNC: u8 = 0x47;
-    pub const WRAP: i64 = 1i64 << 33;
-    pub const TICKS_PER_MS: i64 = 90;
-
-    pub fn new() -> Self {
-        Self {
-            carry: [0u8; 188],
-            carried: 0,
-            clock_pid: -1,
-            last_pts: -1,
-            wraps: 0,
-            raw_last: -1,
-        }
-    }
-
-    /// Feeds `data`; calls `on_pts(pts, Some(packet_start))` for each new PTS of the clock stream
-    /// (with `None` if the packet spanned across the previous buffer boundary).
-    pub fn feed<F>(&mut self, data: &[u8], mut on_pts: F)
-    where
-        F: FnMut(i64, Option<usize>),
-    {
-        let mut i = 0usize;
-        let end = data.len();
-
-        if self.carried > 0 {
-            let need = 188 - self.carried;
-            if end < need {
-                self.carry[self.carried..self.carried + end].copy_from_slice(data);
-                self.carried += end;
-                return;
-            }
-            self.carry[self.carried..188].copy_from_slice(&data[..need]);
-            self.carried = 0;
-            let carry_copy = self.carry;
-            self.packet(&carry_copy, None, &mut on_pts);
-            i += need;
-        }
-
-        while i < end {
-            if data[i] != Self::SYNC {
-                i += 1;
-                continue;
-            }
-            if end - i < 188 {
-                let rem = end - i;
-                self.carry[..rem].copy_from_slice(&data[i..end]);
-                self.carried = rem;
-                return;
-            }
-            self.packet(&data[i..i + 188], Some(i), &mut on_pts);
-            i += 188;
-        }
-    }
-
-    fn packet<F>(&mut self, b: &[u8], packet_start: Option<usize>, on_pts: &mut F)
-    where
-        F: FnMut(i64, Option<usize>),
-    {
-        if b.len() < 188 || b[0] != Self::SYNC {
-            return;
-        }
-        let pusi = (b[1] & 0x40) != 0;
-        let pid = (((b[1] & 0x1F) as i32) << 8) | (b[2] as i32);
-        let afc = (b[3] >> 4) & 0x03;
-        if !pusi || pid == 0 || afc == 0 || afc == 2 {
-            return;
-        }
+impl TsPacket {
+    fn parse(p: &[u8], off: usize) -> Self {
+        let pusi = p[1] & 0x40 != 0;
+        let pid = (((p[1] & 0x1F) as u16) << 8) | p[2] as u16;
+        let afc = (p[3] >> 4) & 0x03;
+        let mut rai = false;
         let mut q = 4usize;
-        if afc == 3 {
-            q += 1 + (b[q] as usize);
+        if afc & 0x02 != 0 {
+            let alen = p[4] as usize;
+            if alen > 0 {
+                rai = p[5] & 0x40 != 0;
+            }
+            q = 5 + alen;
         }
-        if q + 14 > 188 {
-            return;
-        }
-        // PES start code 00 00 01, then stream id; PTS present when flags say so.
-        if b[q] != 0 || b[q + 1] != 0 || b[q + 2] != 1 {
-            return;
-        }
-        let stream_id = b[q + 3];
-        if !(0xC0..=0xEF).contains(&stream_id) {
-            return;
-        }
-        if self.clock_pid >= 0 && pid != self.clock_pid {
-            return;
-        }
-        let pts_flag = (b[q + 7] & 0x80) != 0;
-        if !pts_flag {
-            return;
-        }
-        let x = q + 9;
-        let pts = (((b[x] as i64) & 0x0E) << 29)
-            | (((b[x + 1] as i64) & 0xFF) << 22)
-            | (((b[x + 2] as i64) & 0xFE) << 14)
-            | (((b[x + 3] as i64) & 0xFF) << 7)
-            | (((b[x + 4] as i64) & 0xFE) >> 1);
-        if self.clock_pid < 0 {
-            self.clock_pid = pid;
-        }
-        // 33-bit wrap (about every 26.5 hours).
-        if self.raw_last >= 0 && pts < self.raw_last - Self::WRAP / 2 {
-            self.wraps += 1;
-        }
-        self.raw_last = pts;
-        self.last_pts = pts + self.wraps * Self::WRAP;
-        on_pts(self.last_pts, packet_start);
+        let payload = (afc & 0x01 != 0 && q < TS_PACKET).then_some(q);
+        Self { off, pid, pusi, rai, payload }
     }
 }
 
-impl Default for TsClock {
-    fn default() -> Self {
-        Self::new()
+/// Finds 188-byte packets. A sync byte counts only when two more follow 188 and 376 bytes on,
+/// and a locked packet only when the next one's sync byte follows it, so a 0x47 inside a
+/// payload or in junk between packets does not shift the packet grid (P4-08).
+#[derive(Default)]
+struct TsScanner {
+    locked: bool,
+}
+
+impl TsScanner {
+    /// Appends the packets found in `data` to `out` and returns how many bytes were dealt with.
+    /// The rest (the last packet, until the sync byte after it arrives, or too few bytes to
+    /// confirm a sync) must be scanned again in front of the next data.
+    fn scan(&mut self, data: &[u8], out: &mut Vec<TsPacket>) -> usize {
+        let n = data.len();
+        let mut i = 0usize;
+        loop {
+            if self.locked {
+                if n - i < TS_PACKET + 1 {
+                    return i;
+                }
+                if data[i] == TS_SYNC && data[i + TS_PACKET] == TS_SYNC {
+                    out.push(TsPacket::parse(&data[i..i + TS_PACKET], i));
+                    i += TS_PACKET;
+                    continue;
+                }
+                self.locked = false;
+            }
+            if n - i < 2 * TS_PACKET + 1 {
+                return i;
+            }
+            if data[i] == TS_SYNC && data[i + TS_PACKET] == TS_SYNC && data[i + 2 * TS_PACKET] == TS_SYNC {
+                self.locked = true;
+            } else {
+                i += 1;
+            }
+        }
     }
+}
+
+/// The PTS of the audio or video PES packet that starts in `p`, if it carries one.
+fn pes_pts(p: &[u8], pk: &TsPacket) -> Option<i64> {
+    if !pk.pusi {
+        return None;
+    }
+    let q = pk.payload?;
+    if q + 14 > TS_PACKET || p[q] != 0 || p[q + 1] != 0 || p[q + 2] != 1 {
+        return None;
+    }
+    if !(0xC0..=0xEF).contains(&p[q + 3]) || p[q + 7] & 0x80 == 0 {
+        return None;
+    }
+    let x = q + 9;
+    Some(
+        (((p[x] as i64) & 0x0E) << 29)
+            | ((p[x + 1] as i64) << 22)
+            | (((p[x + 2] as i64) & 0xFE) << 14)
+            | ((p[x + 3] as i64) << 7)
+            | (((p[x + 4] as i64) & 0xFE) >> 1),
+    )
+}
+
+/// The PSI section (PAT or PMT) that starts in `p`, if it fits in this packet.
+fn psi_section<'a>(p: &'a [u8], pk: &TsPacket) -> Option<&'a [u8]> {
+    if !pk.pusi {
+        return None;
+    }
+    let q = pk.payload?;
+    let s = q + 1 + *p.get(q)? as usize;
+    if s + 3 > TS_PACKET {
+        return None;
+    }
+    let len = (((p[s + 1] & 0x0F) as usize) << 8) | p[s + 2] as usize;
+    let end = s + 3 + len;
+    (len >= 9 && end <= TS_PACKET).then(|| &p[s..end])
+}
+
+/// Stream types that carry video: MPEG-1/2, MPEG-4 part 2, H.264, HEVC, VVC, AVS, Dirac, VC-1.
+fn is_video_stream_type(t: u8) -> bool {
+    matches!(t, 0x01 | 0x02 | 0x10 | 0x1B | 0x24 | 0x33 | 0x42 | 0xD1 | 0xEA)
 }
 
 #[derive(Debug, Clone)]
@@ -186,12 +179,61 @@ struct ParseState {
     seg_discontinuity: bool,
     seg_start_pts: i64,
     last_pts: i64,
-    clock: TsClock,
     discontinuity_next: bool,
     skip_until_pts: i64,
+    scanner: TsScanner,
+    /// Bytes not yet scanned, put in front of the next data.
+    pending: Bytes,
+    found: Vec<TsPacket>,
+    pmt_pid: Option<u16>,
+    pmt_seen: bool,
+    video_pid: Option<u16>,
+    /// The latest single-packet PAT and PMT, put in front of each segment (P4-08).
+    pat: Option<[u8; TS_PACKET]>,
+    pmt: Option<[u8; TS_PACKET]>,
+    /// The stream whose PTS times the segments: the video stream once the PMT names one.
+    clock_pid: Option<u16>,
+    raw_last: i64,
+    wraps: i64,
+    /// The video stream marks keyframes (random_access_indicator): segments start at one.
+    rai_seen: bool,
+    /// Nothing marked a keyframe within START_WAIT: segments start at any PES of the clock.
+    no_rai: bool,
+    /// Bytes are dropped until a segment can start: at the start, after a reconnect and after
+    /// a jump in the stream's time.
+    waiting: bool,
+    wait_since_pts: i64,
 }
 
 impl ParseState {
+    fn new(segment_ms: i64) -> Self {
+        Self {
+            segment_ms,
+            next_index: 0,
+            seg_open: false,
+            seg_discontinuity: false,
+            seg_start_pts: -1,
+            last_pts: -1,
+            discontinuity_next: false,
+            skip_until_pts: -1,
+            scanner: TsScanner::default(),
+            pending: Bytes::new(),
+            found: Vec::new(),
+            pmt_pid: None,
+            pmt_seen: false,
+            video_pid: None,
+            pat: None,
+            pmt: None,
+            clock_pid: None,
+            raw_last: -1,
+            wraps: 0,
+            rai_seen: false,
+            no_rai: false,
+            waiting: true,
+            wait_since_pts: -1,
+        }
+    }
+
     fn write(&mut self, cmds: &mut Vec<Cmd>, data: Bytes) {
         if data.is_empty() {
             return;
@@ -200,6 +242,13 @@ impl ParseState {
             cmds.push(Cmd::Open { index: self.next_index });
             self.seg_open = true;
             self.seg_discontinuity = std::mem::take(&mut self.discontinuity_next);
+            // The stream's tables first, so a player that starts or seeks here can decode it.
+            if let (Some(pat), Some(pmt)) = (self.pat.as_ref(), self.pmt.as_ref()) {
+                let mut head = Vec::with_capacity(2 * TS_PACKET);
+                head.extend_from_slice(pat);
+                head.extend_from_slice(pmt);
+                cmds.push(Cmd::Data(Bytes::from(head)));
+            }
         }
         cmds.push(Cmd::Data(data));
     }
@@ -209,7 +258,7 @@ impl ParseState {
             return;
         }
         let ms = if self.seg_start_pts >= 0 && end_pts > self.seg_start_pts {
-            (end_pts - self.seg_start_pts) / TsClock::TICKS_PER_MS
+            (end_pts - self.seg_start_pts) / TICKS_PER_MS
         } else {
             self.segment_ms
         };
@@ -218,10 +267,108 @@ impl ParseState {
         self.next_index += 1;
         self.seg_start_pts = -1;
     }
+
+    /// Keeps the latest PAT and PMT, learns the video PID, and notes keyframe marks.
+    fn note_packet(&mut self, p: &[u8], pk: &TsPacket) {
+        if pk.pid == 0 {
+            if let Some(sec) = psi_section(p, pk).filter(|s| s[0] == 0x00) {
+                // Programs follow the 8-byte header, the CRC ends the section; program 0 is the NIT.
+                let pmt_pid = sec[8..sec.len() - 4]
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .find(|e| (e[0], e[1]) != (0, 0))
+                    .map(|e| (((e[2] & 0x1F) as u16) << 8) | e[3] as u16);
+                if let Some(pid) = pmt_pid {
+                    if self.pmt_pid != Some(pid) {
+                        self.pmt_pid = Some(pid);
+                        self.pmt = None;
+                    }
+                    self.pat = <[u8; TS_PACKET]>::try_from(p).ok();
+                }
+            }
+        } else if Some(pk.pid) == self.pmt_pid {
+            if let Some(sec) = psi_section(p, pk).filter(|s| s[0] == 0x02 && s.len() >= 16) {
+                let info = (((sec[10] & 0x0F) as usize) << 8) | sec[11] as usize;
+                let end = sec.len() - 4;
+                let mut i = 12 + info;
+                let mut video = None;
+                while i + 5 <= end {
+                    let pid = (((sec[i + 1] & 0x1F) as u16) << 8) | sec[i + 2] as u16;
+                    if video.is_none() && is_video_stream_type(sec[i]) {
+                        video = Some(pid);
+                    }
+                    i += 5 + ((((sec[i + 3] & 0x0F) as usize) << 8) | sec[i + 4] as usize);
+                }
+                if video != self.video_pid {
+                    self.video_pid = video;
+                    self.rai_seen = false;
+                    self.no_rai = false;
+                    if video.is_some() && self.clock_pid != video {
+                        self.clock_pid = None; // taken again at the video stream's next PTS
+                    }
+                }
+                self.pmt = <[u8; TS_PACKET]>::try_from(p).ok();
+                self.pmt_seen = true;
+            }
+        }
+        if pk.pusi && pk.rai && Some(pk.pid) == self.video_pid {
+            self.rai_seen = true;
+        }
+    }
+
+    /// The clock stream's PTS in `p`, unwrapped. Until the PMT names a video stream, the
+    /// first stream with a PTS is the clock.
+    fn clock_pts(&mut self, p: &[u8], pk: &TsPacket) -> Option<i64> {
+        match self.clock_pid {
+            Some(c) if c != pk.pid => return None,
+            None if self.video_pid.is_some_and(|v| v != pk.pid) => return None,
+            _ => {}
+        }
+        let pts = pes_pts(p, pk)?;
+        if self.clock_pid.is_none() {
+            self.clock_pid = Some(pk.pid);
+            self.raw_last = -1;
+        }
+        if self.raw_last >= 0 && pts < self.raw_last - PTS_WRAP / 2 {
+            self.wraps += 1;
+        }
+        self.raw_last = pts;
+        Some(pts + self.wraps * PTS_WRAP)
+    }
+
+    fn keyframes_marked(&self) -> bool {
+        self.video_pid.is_some() && self.rai_seen
+    }
+
+    fn is_keyframe(&self, pk: &TsPacket) -> bool {
+        pk.pusi && pk.rai && Some(pk.pid) == self.video_pid
+    }
+
+    /// Whether a segment may end before this packet (a PES start of the clock stream).
+    fn is_cut_point(&self, pk: &TsPacket) -> bool {
+        !self.keyframes_marked() || self.is_keyframe(pk)
+    }
+
+    /// Whether a segment may start at this packet (a PES start of the clock stream at `pts`).
+    fn is_start_point(&mut self, pk: &TsPacket, pts: i64) -> bool {
+        if self.keyframes_marked() {
+            return self.is_keyframe(pk);
+        }
+        if self.no_rai || (self.pmt_seen && self.video_pid.is_none()) {
+            return true; // nothing to wait for: no keyframe marks, or no video
+        }
+        if self.wait_since_pts >= 0 && pts - self.wait_since_pts >= TimeshiftBuffer::START_WAIT_TICKS {
+            self.no_rai = true; // no tables or no keyframe marks came in time
+            return true;
+        }
+        false
+    }
 }
 
-/// Disk-backed 2s PES-aligned `.ts` segments up to 60 min (`WINDOW_MS = 3_600_000`),
-/// served as a local live HLS playlist. The feeder only parses and queues; files are written,
+/// Disk-backed `.ts` segments of about 2 s up to 60 min (`WINDOW_MS = 3_600_000`), served as
+/// a local live HLS playlist. Each segment starts at a keyframe, with the stream's PAT and PMT in
+/// front, where the stream marks keyframes (P4-08). The feeder only parses and queues; files are written,
 /// flushed and deleted by the buffer's own thread, so neither the feeder's Tokio worker nor the
 /// playlist and segment requests wait for the disk (P2-19).
 pub struct TimeshiftBuffer {
@@ -236,6 +383,11 @@ impl TimeshiftBuffer {
     const JUMP_BACK_TICKS: i64 = 90_000;
     const SKIP_WINDOW_TICKS: i64 = 120 * 90_000;
     const JUMP_AHEAD_TICKS: i64 = 10 * 90_000;
+    /// How long to wait for the tables and a marked keyframe before starting a segment anyway.
+    const START_WAIT_TICKS: i64 = 3 * 90_000;
+    /// A segment is cut at a clock PES even without a keyframe once it is this many times
+    /// `segment_ms` long.
+    const MAX_SEGMENT_FACTOR: i64 = 5;
     /// Commands queued for the writer before the feeder waits (each `Data` is one HTTP chunk).
     const QUEUE: usize = 64;
     const FILE_BUFFER: usize = 1 << 20;
@@ -272,17 +424,7 @@ impl TimeshiftBuffer {
         let sh = Arc::clone(&shared);
         std::thread::Builder::new().name("timeshift-writer".into()).spawn(move || writer(sh, rx))?;
         Ok(Self {
-            parse: Mutex::new(ParseState {
-                segment_ms,
-                next_index: 0,
-                seg_open: false,
-                seg_discontinuity: false,
-                seg_start_pts: -1,
-                last_pts: -1,
-                clock: TsClock::new(),
-                discontinuity_next: false,
-                skip_until_pts: -1,
-            }),
+            parse: Mutex::new(ParseState::new(segment_ms)),
             shared,
             tx,
         })
@@ -315,8 +457,13 @@ impl TimeshiftBuffer {
             let mut g = self.parse.lock();
             let last = g.last_pts;
             g.finish_segment(&mut cmds, last);
-            g.discontinuity_next = true;
+            // A partial packet from the old connection is not continued by the new one.
+            g.pending = Bytes::new();
+            g.scanner = TsScanner::default();
+            g.discontinuity_next = g.next_index > 0;
             g.skip_until_pts = g.last_pts;
+            g.waiting = true;
+            g.wait_since_pts = -1;
         }
         self.send(cmds).await;
     }
@@ -331,69 +478,95 @@ impl TimeshiftBuffer {
     }
 
     fn plan_append(&self, cmds: &mut Vec<Cmd>, data: Bytes) {
-        let mut g = self.parse.lock();
-        let mut pts_events: Vec<(i64, Option<usize>)> = Vec::new();
-        g.clock.feed(&data, |pts, pkt_start| {
-            pts_events.push((pts, pkt_start));
-        });
+        let mut guard = self.parse.lock();
+        let g = &mut *guard;
+        let data = if g.pending.is_empty() {
+            data
+        } else {
+            let mut joined = Vec::with_capacity(g.pending.len() + data.len());
+            joined.extend_from_slice(&g.pending);
+            joined.extend_from_slice(&data);
+            Bytes::from(joined)
+        };
+        let mut found = std::mem::take(&mut g.found);
+        found.clear();
+        let scanned = g.scanner.scan(&data, &mut found);
+        g.pending = data.slice(scanned..);
 
+        // Bytes before `from` are written or dropped.
         let mut from = 0usize;
-        let end = data.len();
-        let mut skipping = g.skip_until_pts >= 0;
+        for pk in &found {
+            let p = &data[pk.off..pk.off + TS_PACKET];
+            g.note_packet(p, pk);
+            let pts = g.clock_pts(p, pk);
 
-        for (pts, pkt_start_opt) in pts_events {
-            if skipping {
-                if pts > g.skip_until_pts || pts < g.skip_until_pts - Self::SKIP_WINDOW_TICKS {
-                    if pts > g.skip_until_pts && pts - g.skip_until_pts < Self::JUMP_AHEAD_TICKS {
-                        g.discontinuity_next = false;
+            if g.waiting {
+                let Some(pts) = pts else {
+                    from = pk.off + TS_PACKET;
+                    continue;
+                };
+                if g.skip_until_pts >= 0 {
+                    // After a reconnect: what the server sends again is skipped.
+                    if pts > g.skip_until_pts || pts < g.skip_until_pts - Self::SKIP_WINDOW_TICKS {
+                        if pts > g.skip_until_pts && pts - g.skip_until_pts < Self::JUMP_AHEAD_TICKS {
+                            g.discontinuity_next = false;
+                        }
+                        g.skip_until_pts = -1;
+                        g.wait_since_pts = pts;
+                    } else {
+                        from = pk.off + TS_PACKET;
+                        continue;
                     }
-                    skipping = false;
-                    g.skip_until_pts = -1;
-                    from = pkt_start_opt.unwrap_or(0).min(end);
-                    g.last_pts = -1;
+                }
+                g.last_pts = pts;
+                if g.wait_since_pts < 0 {
+                    g.wait_since_pts = pts;
+                }
+                if g.is_start_point(pk, pts) {
+                    g.waiting = false;
+                    from = pk.off;
                     g.seg_start_pts = pts;
                 } else {
-                    continue;
+                    from = pk.off + TS_PACKET;
                 }
+                continue;
             }
 
+            let Some(pts) = pts else { continue };
             let jumped = g.last_pts >= 0
-                && (pts < g.last_pts - Self::JUMP_BACK_TICKS
-                    || pts > g.last_pts + Self::JUMP_AHEAD_TICKS);
-
-            if let Some(packet_start) = pkt_start_opt {
-                if jumped && (g.seg_open || packet_start > from) && packet_start >= from && packet_start < end {
-                    g.write(cmds, data.slice(from..packet_start));
-                    let last = g.last_pts;
-                    g.finish_segment(cmds, last);
-                    g.discontinuity_next = true;
-                    from = packet_start;
+                && (pts < g.last_pts - Self::JUMP_BACK_TICKS || pts > g.last_pts + Self::JUMP_AHEAD_TICKS);
+            if jumped {
+                // The stream's time jumped: the segment ends here and the next starts at a keyframe.
+                g.write(cmds, data.slice(from..pk.off));
+                let last = g.last_pts;
+                g.finish_segment(cmds, last);
+                g.discontinuity_next = true;
+                g.last_pts = pts;
+                g.wait_since_pts = pts;
+                if g.is_start_point(pk, pts) {
+                    from = pk.off;
+                    g.seg_start_pts = pts;
+                } else {
+                    g.waiting = true;
+                    from = pk.off + TS_PACKET;
                 }
-            }
-
-            if g.seg_start_pts < 0 || jumped {
-                g.seg_start_pts = pts;
+                continue;
             }
             g.last_pts = pts;
-
-            if let Some(packet_start) = pkt_start_opt {
-                if (g.seg_open || packet_start > from)
-                    && pts - g.seg_start_pts >= g.segment_ms * TsClock::TICKS_PER_MS
-                    && packet_start >= from
-                    && packet_start < end
-                {
-                    g.write(cmds, data.slice(from..packet_start));
-                    g.finish_segment(cmds, pts);
-                    from = packet_start;
-                    g.seg_start_pts = pts;
-                }
+            let elapsed = pts - g.seg_start_pts;
+            let due = (elapsed >= g.segment_ms * TICKS_PER_MS && g.is_cut_point(pk))
+                || elapsed >= Self::MAX_SEGMENT_FACTOR * g.segment_ms * TICKS_PER_MS;
+            if due && (g.seg_open || pk.off > from) {
+                g.write(cmds, data.slice(from..pk.off));
+                g.finish_segment(cmds, pts);
+                from = pk.off;
+                g.seg_start_pts = pts;
             }
         }
-
-        if skipping {
-            return;
+        if !g.waiting {
+            g.write(cmds, data.slice(from..scanned));
         }
-        g.write(cmds, data.slice(from..end));
+        g.found = found;
     }
 
     pub fn playlist(&self) -> String {
@@ -651,77 +824,263 @@ impl TimeshiftFeeder {
 mod tests {
     use super::*;
 
-    fn make_pes_ts_packet(pid: u16, pts_90k: i64) -> [u8; 188] {
+    const VIDEO: u16 = 0x100;
+    const AUDIO: u16 = 0x101;
+    const PMT_PID: u16 = 0x1000;
+
+    /// A PES start packet with a PTS; with `rai`, an adaptation field marks a keyframe.
+    fn pes_packet(pid: u16, stream_id: u8, pts_90k: i64, rai: bool) -> [u8; 188] {
         let mut pkt = [0xFFu8; 188];
-        pkt[0] = TsClock::SYNC;
+        pkt[0] = TS_SYNC;
         pkt[1] = 0x40 | ((pid >> 8) as u8 & 0x1F); // PUSI=1
         pkt[2] = (pid & 0xFF) as u8;
-        pkt[3] = 0x10; // payload only
-        // PES header at offset 4
-        pkt[4] = 0x00;
-        pkt[5] = 0x00;
-        pkt[6] = 0x01;
-        pkt[7] = 0xE0; // video stream
-        pkt[8] = 0x00;
-        pkt[9] = 0x00;
-        pkt[10] = 0x80;
-        pkt[11] = 0x80; // PTS present
-        pkt[12] = 0x05;
+        let mut q = 4;
+        if rai {
+            pkt[3] = 0x30; // adaptation field and payload
+            pkt[4] = 1;
+            pkt[5] = 0x40; // random_access_indicator
+            q = 6;
+        } else {
+            pkt[3] = 0x10; // payload only
+        }
         let p = pts_90k as u64;
-        pkt[13] = 0x21 | (((p >> 29) as u8) & 0x0E);
-        pkt[14] = ((p >> 22) & 0xFF) as u8;
-        pkt[15] = 0x01 | (((p >> 14) as u8) & 0xFE);
-        pkt[16] = ((p >> 7) & 0xFF) as u8;
-        pkt[17] = 0x01 | (((p << 1) as u8) & 0xFE);
+        let pes = [
+            0x00, 0x00, 0x01, stream_id, 0x00, 0x00, 0x80, 0x80, 0x05,
+            0x21 | (((p >> 29) as u8) & 0x0E),
+            ((p >> 22) & 0xFF) as u8,
+            0x01 | (((p >> 14) as u8) & 0xFE),
+            ((p >> 7) & 0xFF) as u8,
+            0x01 | (((p << 1) as u8) & 0xFE),
+        ];
+        pkt[q..q + pes.len()].copy_from_slice(&pes);
         pkt
     }
 
+    /// A packet that continues a PES; its payload has 0x47 bytes here and there.
+    fn cont_packet(pid: u16, seed: u8) -> [u8; 188] {
+        let mut pkt = [0u8; 188];
+        pkt[0] = TS_SYNC;
+        pkt[1] = (pid >> 8) as u8 & 0x1F;
+        pkt[2] = (pid & 0xFF) as u8;
+        pkt[3] = 0x10 | (seed & 0x0F);
+        for (j, b) in pkt.iter_mut().enumerate().skip(4) {
+            *b = if (j * 7 + seed as usize * 13) % 29 == 0 { TS_SYNC } else { 0x80 | ((j as u8).wrapping_mul(3) ^ seed) };
+        }
+        pkt
+    }
+
+    fn psi_packet(pid: u16, section: &[u8]) -> [u8; 188] {
+        let mut pkt = [0xFFu8; 188];
+        pkt[0] = TS_SYNC;
+        pkt[1] = 0x40 | ((pid >> 8) as u8 & 0x1F);
+        pkt[2] = (pid & 0xFF) as u8;
+        pkt[3] = 0x10;
+        pkt[4] = 0; // pointer field
+        pkt[5..5 + section.len()].copy_from_slice(section);
+        pkt
+    }
+
+    /// A PAT naming PMT_PID for program 1.
+    fn pat_packet() -> [u8; 188] {
+        psi_packet(0, &[0x00, 0xB0, 13, 0x00, 0x01, 0xC1, 0, 0, 0x00, 0x01, 0xE0 | (PMT_PID >> 8) as u8, PMT_PID as u8, 0, 0, 0, 0])
+    }
+
+    /// A PMT listing `(stream_type, pid)` streams.
+    fn pmt_packet(streams: &[(u8, u16)]) -> [u8; 188] {
+        let mut sec = vec![0x02, 0xB0, (13 + 5 * streams.len()) as u8, 0x00, 0x01, 0xC1, 0, 0, 0xE0 | (VIDEO >> 8) as u8, VIDEO as u8, 0xF0, 0];
+        for &(t, pid) in streams {
+            sec.extend_from_slice(&[t, 0xE0 | (pid >> 8) as u8, pid as u8, 0xF0, 0]);
+        }
+        sec.extend_from_slice(&[0, 0, 0, 0]);
+        psi_packet(PMT_PID, &sec)
+    }
+
+    fn tables(streams: &[(u8, u16)]) -> Vec<u8> {
+        let mut v = pat_packet().to_vec();
+        v.extend_from_slice(&pmt_packet(streams));
+        v
+    }
+
+    /// `frames` video frames at 25 fps from PTS 1 s, each a PES start and 3 more packets, audio
+    /// every other frame, the tables every 10 frames. With `gop`, frames 6, 6+gop, ... are
+    /// marked keyframes, so the stream does not start at one.
+    fn sample_stream(frames: usize, gop: Option<usize>, streams: &[(u8, u16)]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let video = streams.iter().any(|&(_, pid)| pid == VIDEO);
+        for k in 0..frames {
+            if k % 10 == 0 {
+                out.extend_from_slice(&tables(streams));
+            }
+            let pts = 90_000 + k as i64 * 3_600;
+            if video {
+                out.extend_from_slice(&pes_packet(VIDEO, 0xE0, pts, gop.is_some_and(|n| k % n == 6)));
+                for c in 0..3 {
+                    out.extend_from_slice(&cont_packet(VIDEO, (k * 3 + c) as u8));
+                }
+            }
+            if k % 2 == 0 {
+                out.extend_from_slice(&pes_packet(AUDIO, 0xC0, pts + 1_800, false));
+            }
+        }
+        out
+    }
+
+    async fn feed_in_pieces(buf: &TimeshiftBuffer, data: &[u8]) {
+        let sizes = [1000usize, 7, 4096, 188, 333, 20_000];
+        let mut at = 0;
+        let mut n = 0;
+        while at < data.len() {
+            let end = (at + sizes[n % sizes.len()]).min(data.len());
+            buf.append(Bytes::copy_from_slice(&data[at..end])).await;
+            at = end;
+            n += 1;
+        }
+    }
+
+    fn packets_of(file: &std::path::Path) -> Vec<([u8; 188], TsPacket)> {
+        let b = fs::read(file).unwrap();
+        assert_eq!(b.len() % 188, 0, "{} holds whole packets", file.display());
+        b.chunks(188).map(|p| (<[u8; 188]>::try_from(p).unwrap(), TsPacket::parse(p, 0))).collect()
+    }
+
+    fn temp_dir() -> PathBuf {
+        std::env::temp_dir().join(format!("echostream_ts_test_{}", uuid::Uuid::new_v4()))
+    }
+
+    /// P4-08: a 0x47 at the start of junk, or inside a payload, is not taken for a packet start.
     #[test]
-    fn ts_clock_extracts_pts_across_split_buffers_and_wrap() {
-        let mut clock = TsClock::new();
-        let pkt1 = make_pes_ts_packet(0x100, 90_000);
-        let pkt2 = make_pes_ts_packet(0x100, 180_000);
+    fn a_sync_byte_counts_only_when_more_follow_188_bytes_on() {
+        let mut data = vec![0x47, 0x40, 0x11, 0x30, 0x00, 0x22, 0x33, 0x44, 0x55, 0x66]; // junk that starts like a packet
+        let mut want = Vec::new();
+        for k in 0..8u8 {
+            if k == 4 {
+                data.extend_from_slice(&[0x47, 0x01, 0x47, 0x02, 0x03]); // junk between packets
+            }
+            want.push(data.len());
+            data.extend_from_slice(&cont_packet(VIDEO, k));
+        }
+        // The junk's 0x47 has another 188 bytes on (a payload byte of the first packet), not a third.
+        data[188] = TS_SYNC;
+        assert_ne!(data[376], TS_SYNC);
 
-        // Feed pkt1 split across two calls
-        let mut seen = Vec::new();
-        clock.feed(&pkt1[..100], |pts, off| seen.push((pts, off)));
-        assert!(seen.is_empty());
-        let mut rest = Vec::from(&pkt1[100..]);
-        rest.extend_from_slice(&pkt2);
-        clock.feed(&rest, |pts, off| seen.push((pts, off)));
+        // In pieces, as `plan_append` passes them: what a scan leaves goes in front of the next piece.
+        let mut scanner = TsScanner::default();
+        let (mut found, mut pending, mut base) = (Vec::new(), Vec::<u8>::new(), 0usize);
+        for piece in data.chunks(50) {
+            pending.extend_from_slice(piece);
+            let mut f = Vec::new();
+            let used = scanner.scan(&pending, &mut f);
+            found.extend(f.iter().map(|pk| base + pk.off));
+            pending.drain(..used);
+            base += used;
+        }
+        // The last packet waits for the sync byte after it.
+        assert_eq!(found, want[..7], "packets found at {found:?}, real ones at {want:?}");
+        assert_eq!(base, want[7]);
+    }
 
-        assert_eq!(seen, vec![(90_000, None), (180_000, Some(88))]);
-        assert_eq!(clock.last_pts, 180_000);
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_clock_reads_pts_across_pieces_and_unwraps_it() {
+        let dir = temp_dir();
+        let buf = TimeshiftBuffer::with_config(dir.clone(), 2_000, 60_000).unwrap();
+        let mut data = tables(&[(0x02, VIDEO)]);
+        for (k, pts) in [PTS_WRAP - 90_000, PTS_WRAP - 45_000, 0, 45_000, 90_000].into_iter().enumerate() {
+            data.extend_from_slice(&pes_packet(VIDEO, 0xE0, pts, k == 0));
+        }
+        data.extend_from_slice(&pes_packet(VIDEO, 0xE0, 135_000, false)); // makes the one before it whole
+        feed_in_pieces(&buf, &data).await;
+        let g = buf.parse.lock();
+        assert_eq!(g.last_pts, PTS_WRAP + 90_000, "the PTS after the wrap continues from before it");
+        assert_eq!(g.clock_pid, Some(VIDEO));
+        drop(g);
+        buf.delete();
+        let _ = fs::remove_dir_all(&dir);
+    }
 
-        // 33-bit wrap handling
-        let mut wrap_clock = TsClock::new();
-        let near_max = make_pes_ts_packet(0x100, TsClock::WRAP - 90_000);
-        let wrapped = make_pes_ts_packet(0x100, 90_000);
-        wrap_clock.feed(&near_max, |_, _| {});
-        wrap_clock.feed(&wrapped, |_, _| {});
-        assert_eq!(wrap_clock.last_pts, TsClock::WRAP + 90_000);
+    /// P4-08: each segment starts at a keyframe, with the PAT and PMT in front; the frames before
+    /// the first keyframe are not kept.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn segments_start_at_a_keyframe_with_the_tables_in_front() {
+        let dir = temp_dir();
+        let buf = TimeshiftBuffer::with_config(dir.clone(), 2_000, 600_000).unwrap();
+        let streams = [(0x02, VIDEO), (0x03, AUDIO)];
+        feed_in_pieces(&buf, &sample_stream(300, Some(12), &streams)).await;
+        buf.close().await;
+        buf.settle().await;
+
+        let segs = buf.segments_now();
+        assert!(segs.len() >= 4, "{} segments", segs.len());
+        for (n, s) in segs.iter().enumerate() {
+            let pkts = packets_of(&s.file);
+            assert_eq!((pkts[0].1.pid, pkts[1].1.pid), (0, PMT_PID), "seg{n} starts with the PAT and PMT");
+            let first_video = pkts.iter().find(|(_, pk)| pk.pid == VIDEO && pk.pusi).unwrap();
+            assert!(first_video.1.rai, "seg{n}'s first video frame is a keyframe");
+            if n + 1 < segs.len() {
+                // Keyframes every 480 ms: the first one at least 2 s on.
+                assert_eq!(s.duration_ms, 2_400, "seg{n}");
+            }
+        }
+        let pkts = packets_of(&segs[0].file);
+        let (p, pk) = pkts.iter().find(|(_, pk)| pk.pid == VIDEO && pk.pusi).unwrap();
+        assert_eq!(pes_pts(p, pk), Some(90_000 + 6 * 3_600), "seg0 starts at the first keyframe");
+        buf.delete();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Without keyframe marks, segments start once START_WAIT has passed and are cut at any
+    /// video PES; an audio-only stream starts at once.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn streams_without_keyframe_marks_or_video_still_segment() {
+        let dir = temp_dir();
+        let buf = TimeshiftBuffer::with_config(dir.clone(), 2_000, 600_000).unwrap();
+        feed_in_pieces(&buf, &sample_stream(300, None, &[(0x02, VIDEO), (0x03, AUDIO)])).await;
+        buf.close().await;
+        buf.settle().await;
+        let segs = buf.segments_now();
+        assert!(segs.len() >= 4, "{} segments", segs.len());
+        let pkts = packets_of(&segs[0].file);
+        let (p, pk) = pkts.iter().find(|(_, pk)| pk.pid == VIDEO && pk.pusi).unwrap();
+        assert_eq!(pes_pts(p, pk), Some(90_000 + 75 * 3_600), "starts 3 s after the first frame");
+        assert!(segs[..segs.len() - 1].iter().all(|s| s.duration_ms == 2_000));
+        buf.delete();
+
+        let buf = TimeshiftBuffer::with_config(dir.clone(), 2_000, 600_000).unwrap();
+        feed_in_pieces(&buf, &sample_stream(300, None, &[(0x03, AUDIO)])).await;
+        buf.close().await;
+        buf.settle().await;
+        let segs = buf.segments_now();
+        let pkts = packets_of(&segs[0].file);
+        let (p, pk) = pkts.iter().find(|(_, pk)| pk.pid == AUDIO && pk.pusi).unwrap();
+        assert_eq!(pes_pts(p, pk), Some(90_000 + 1_800), "an audio-only stream starts at its first PES");
+        buf.delete();
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn timeshift_buffer_segments_playlist_and_reconnect() {
-        let dir = std::env::temp_dir().join(format!("echostream_ts_test_{}", uuid::Uuid::new_v4()));
+        let dir = temp_dir();
         let buf = TimeshiftBuffer::with_config(dir.clone(), 2_000, 6_000).unwrap();
+        buf.append(Bytes::from(tables(&[(0x02, VIDEO)]))).await;
 
-        // Feed 0s, 1s, 2s, 3s, 4s (at 2s and 4s should cut segments)
+        // Keyframes at 0s, 1s, 2s, 3s, 4s (at 2s and 4s should cut segments); each packet is
+        // whole once the next one's sync byte arrives.
         for sec in 0..=4 {
-            let pkt = make_pes_ts_packet(0x100, sec * 90_000);
+            let pkt = pes_packet(VIDEO, 0xE0, sec * 90_000, true);
             buf.append(Bytes::copy_from_slice(&pkt)).await;
         }
+        buf.append(Bytes::from_static(&[TS_SYNC])).await;
         buf.settle().await;
         assert_eq!(buf.segments_now().len(), 2);
         assert_eq!(buf.duration_ms(), 4_000);
 
         // Reconnect with burst overlapping last_pts (3s, 4s, 5s)
         buf.stream_restarted().await;
+        buf.append(Bytes::from(tables(&[(0x02, VIDEO)]))).await;
         for sec in 3..=5 {
-            let pkt = make_pes_ts_packet(0x100, sec * 90_000);
+            let pkt = pes_packet(VIDEO, 0xE0, sec * 90_000, true);
             buf.append(Bytes::copy_from_slice(&pkt)).await;
         }
+        buf.append(Bytes::from_static(&[TS_SYNC])).await;
 
         buf.close().await;
         buf.settle().await;
@@ -729,6 +1088,8 @@ mod tests {
         assert!(m3u8.contains("#EXTM3U"));
         assert!(m3u8.contains("#EXT-X-ENDLIST"));
         assert!(m3u8.contains("seg0.ts"));
+        assert!(m3u8.contains("seg2.ts"), "the reconnect's keyframe at 5 s starts a segment");
+        assert!(!m3u8.contains("#EXT-X-DISCONTINUITY"), "the stream went on where it stopped");
         assert!(buf.segment_file(0).unwrap().exists());
 
         buf.delete();
@@ -740,15 +1101,17 @@ mod tests {
     /// leaves nothing behind once the writer thread has stopped.
     #[tokio::test(flavor = "multi_thread")]
     async fn listed_segments_are_complete_old_ones_are_removed_and_delete_cleans_up() {
-        let dir = std::env::temp_dir().join(format!("echostream_ts_test_{}", uuid::Uuid::new_v4()));
+        let dir = temp_dir();
         let buf = TimeshiftBuffer::with_config(dir.clone(), 2_000, 6_000).unwrap();
-        // One 188-byte packet every 0.5 s for 20 s: 2 s segments of 4 packets each.
+        buf.append(Bytes::from(tables(&[(0x02, VIDEO)]))).await;
+        // One keyframe packet every 0.5 s for 20 s: 2 s segments of 4 packets each, plus the
+        // PAT and PMT in front.
         for half in 0..40 {
-            let pkt = make_pes_ts_packet(0x100, half * 45_000);
+            let pkt = pes_packet(VIDEO, 0xE0, half * 45_000, true);
             buf.append(Bytes::copy_from_slice(&pkt)).await;
             buf.settle().await;
             for seg in buf.segments_now() {
-                assert_eq!(fs::metadata(&seg.file).unwrap().len(), 4 * 188, "seg{} listed before it was complete", seg.index);
+                assert_eq!(fs::metadata(&seg.file).unwrap().len(), 6 * 188, "seg{} listed before it was complete", seg.index);
             }
         }
         let segs = buf.segments_now();
