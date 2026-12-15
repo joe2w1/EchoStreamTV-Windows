@@ -1435,6 +1435,7 @@ async fn refresh_catalog_job(
 
             let parse_res = run_blocking(move || {
                 let parsed = m3u::parse_m3u_reader(reader)?;
+                m3u::require_entries(&parsed)?;
                 let (groups, channels) = m3u_catalog_inserts(&sid, &parsed.channels, &src_ua, &src_ref);
 
                 let found_epg = if !mc_epg.is_empty() {

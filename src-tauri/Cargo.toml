@@ -42,6 +42,8 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["registry", "std"] }
 parking_lot = "0.12"
 bytes = "1"
+xz2 = "0.1"
+bzip2 = "0.6"
 
 [dev-dependencies]
 # Fuzz tests over random Unicode input (P1-18).

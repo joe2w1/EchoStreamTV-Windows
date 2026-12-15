@@ -1027,7 +1027,11 @@ impl Database {
                 "UPDATE sources SET active_catalog_gen = ?2, ch_count = ?3 WHERE id = ?1",
                 params![source_id, g, n],
             )?;
-            let moved = remap_channel_ids_tx(&tx, source_id, shown_catalog, g)?;
+            let renamed = carry_m3u_title_rule_tx(&tx, source_id, shown_catalog, g)?;
+            if !renamed.is_empty() {
+                tracing::info!(source_id, channels = renamed.len(), "channel edits moved to the whole M3U titles");
+            }
+            let moved = remap_channel_ids_tx(&tx, source_id, shown_catalog, g, &renamed)?;
             if moved > 0 {
                 tracing::info!(source_id, moved, "stored channel ids moved to the new catalogue");
             }
@@ -7414,7 +7418,77 @@ fn upsert_channel_edit_tx(
 /// recents, reminders, recordings, Multi-View tiles) that are in the outgoing generation but not
 /// the incoming one at the incoming row with the same channel reference (P2-16): the one-time
 /// switch to stable M3U ids, and a channel whose stream URL changed. Returns the ids moved.
-fn remap_channel_ids_tx(tx: &rusqlite::Transaction<'_>, source_id: &str, old_gen: i64, new_gen: i64) -> AppResult<usize> {
+/// P4-14 changed the M3U title rule: a title is everything after the first comma outside quotes,
+/// where it was the text after the last comma, so "News, Weather & Sport" was "Weather & Sport".
+/// An M3U channel's reference holds its name, so on the first switch after the upgrade its edits
+/// (favourite, hidden, custom name, parental lock) would stay behind under the old reference and
+/// its stored ids would find no channel. For each incoming channel whose old-rule name differs,
+/// when the outgoing catalogue has a channel under the old-rule reference and the incoming one
+/// doesn't, its edits move to the new reference (unless that already has edits of its own).
+/// Returns the old -> new references, for `remap_channel_ids_tx`.
+fn carry_m3u_title_rule_tx(
+    tx: &rusqlite::Transaction<'_>,
+    source_id: &str,
+    old_gen: i64,
+    new_gen: i64,
+) -> AppResult<HashMap<String, String>> {
+    let mut out = HashMap::new();
+    if old_gen == new_gen {
+        return Ok(out);
+    }
+    let Some((st, host)) = tx
+        .query_row(
+            "SELECT source_type, display_host FROM sources WHERE id = ?1",
+            params![source_id],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+        )
+        .optional()?
+    else {
+        return Ok(out);
+    };
+    let st = SourceType::from_str_lossy(&st);
+    if !matches!(st, SourceType::M3u) {
+        return Ok(out);
+    }
+    let rows: Vec<(String, String, String, String)> = tx
+        .prepare(
+            "SELECT channel_ref, stream_id, tvg_id, provider_name FROM channel_rows
+             WHERE source_id = ?1 AND gen = ?2 AND instr(provider_name, ',') > 0",
+        )?
+        .query_map(params![source_id, new_gen], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+        .collect::<Result<_, _>>()?;
+    let mut has_ref = tx.prepare_cached(
+        "SELECT 1 FROM channel_rows WHERE channel_ref = ?3 AND source_id = ?1 AND gen = ?2 LIMIT 1",
+    )?;
+    for (new_ref, stream_id, tvg_id, name) in rows {
+        let Some(old_name) = crate::parsers::m3u::legacy_extinf_title(&name) else {
+            continue;
+        };
+        let old_ref = make_channel_ref(&st, &host, &stream_id, &tvg_id, old_name);
+        if old_ref == new_ref || out.contains_key(&old_ref) {
+            continue;
+        }
+        if !has_ref.exists(params![source_id, old_gen, old_ref])? || has_ref.exists(params![source_id, new_gen, old_ref])? {
+            continue;
+        }
+        tx.execute(
+            "UPDATE channel_edits SET channel_ref = ?2
+             WHERE channel_ref = ?1 AND NOT EXISTS (SELECT 1 FROM channel_edits WHERE channel_ref = ?2)",
+            params![old_ref, new_ref],
+        )?;
+        out.insert(old_ref, new_ref);
+    }
+    Ok(out)
+}
+
+/// `renamed`: references whose channel now has another reference (`carry_m3u_title_rule_tx`).
+fn remap_channel_ids_tx(
+    tx: &rusqlite::Transaction<'_>,
+    source_id: &str,
+    old_gen: i64,
+    new_gen: i64,
+    renamed: &HashMap<String, String>,
+) -> AppResult<usize> {
     if old_gen == new_gen {
         return Ok(0);
     }
@@ -7459,6 +7533,7 @@ fn remap_channel_ids_tx(tx: &rusqlite::Transaction<'_>, source_id: &str, old_gen
             if cref.is_empty() || in_new.exists(params![id, new_gen])? {
                 continue;
             }
+            let cref = renamed.get(&cref).cloned().unwrap_or(cref);
             if let Some(n) = new_id.query_row(params![cref, new_gen, source_id], |r| r.get::<_, String>(0)).optional()? {
                 map.insert(id.clone(), n);
             }
@@ -10148,6 +10223,91 @@ mod tests {
         load(&format!("#EXTM3U\n{}{}{three}", entry("New Two", "n2.tv", 8), entry("New One", "n1.tv", 9)), false);
         assert_eq!(db.get_setting::<String>("last_channel_id").unwrap().as_deref(), Some(last.as_str()));
         assert_eq!(name_of(&last).as_deref(), Some("Beta"));
+    }
+
+    #[test]
+    fn the_whole_m3u_title_keeps_a_channels_edits_and_stored_ids() {
+        // P4-14: the first refresh after the upgrade renames "Weather & Sport" to "News, Weather &
+        // Sport"; its favourite, lock, custom name, recents and last-channel entry follow it.
+        let db = Database::open_in_memory().unwrap();
+        let src = SourceSummary {
+            source_type: SourceType::M3u,
+            display_host: "list.test".into(),
+            ..make_test_source("m1")
+        };
+        db.upsert_source(&src).unwrap();
+        let text = concat!(
+            "#EXTM3U\n",
+            "#EXTINF:-1 tvg-id=\"n.tv\" tvg-name=\"A, B\" group-title=\"G\",News, Weather & Sport\n",
+            "http://list.test/live/u/p/1.ts\n",
+            "#EXTINF:-1 tvg-id=\"p.tv\" group-title=\"G\",Plain\n",
+            "http://list.test/live/u/p/2.ts\n",
+        );
+        let load = |old_rule: bool| {
+            let mut parsed = crate::parsers::m3u::parse_m3u(text);
+            if old_rule {
+                for ch in parsed.channels.iter_mut() {
+                    if let Some(old) = crate::parsers::m3u::legacy_extinf_title(&ch.name) {
+                        ch.name = old.to_string();
+                    }
+                }
+            }
+            let ids = crate::parsers::m3u::stable_channel_ids("m1", &parsed.channels);
+            let (g, c) = crate::commands::m3u_catalog_inserts("m1", &parsed.channels, "", "");
+            db.replace_catalog("m1", &g, &c, 1000).unwrap();
+            ids
+        };
+        let edits = |r: &str| -> Option<(i64, i64, Option<String>)> {
+            db.writer
+                .lock()
+                .query_row(
+                    "SELECT is_favorite, is_locked, custom_name FROM channel_edits WHERE channel_ref = ?1",
+                    params![r],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .optional()
+                .unwrap()
+        };
+        let old_ids = load(true);
+        let old_ref = make_channel_ref(&SourceType::M3u, "list.test", "1", "n.tv", "Weather & Sport");
+        let plain_ref = make_channel_ref(&SourceType::M3u, "list.test", "2", "p.tv", "Plain");
+        assert_eq!(db.get_channel_by_id(&old_ids[0]).unwrap().unwrap().provider_name, "Weather & Sport");
+        {
+            let w = db.writer.lock();
+            w.execute(
+                "INSERT INTO channel_edits (channel_ref, is_favorite, is_locked, custom_name) VALUES (?1, 1, 1, 'Mine')",
+                params![old_ref],
+            )
+            .unwrap();
+            w.execute("INSERT INTO channel_edits (channel_ref, is_favorite) VALUES (?1, 1)", params![plain_ref]).unwrap();
+        }
+        db.record_recent_channel(&old_ids[0], 5).unwrap();
+        db.set_setting("last_channel_id", &old_ids[0]).unwrap();
+
+        let new_ids = load(false);
+        assert_ne!(new_ids[0], old_ids[0], "the id hashes the name");
+        assert_eq!(new_ids[1], old_ids[1]);
+        let new_ref = make_channel_ref(&SourceType::M3u, "list.test", "1", "n.tv", "News, Weather & Sport");
+        assert_eq!(db.get_channel_by_id(&new_ids[0]).unwrap().unwrap().provider_name, "News, Weather & Sport");
+        assert_eq!(edits(&new_ref), Some((1, 1, Some("Mine".into()))), "favourite, lock and custom name follow");
+        assert_eq!(edits(&old_ref), None);
+        assert_eq!(edits(&plain_ref), Some((1, 0, None)), "an unchanged channel keeps its edits");
+        let recents: Vec<String> = db
+            .writer
+            .lock()
+            .prepare("SELECT channel_id FROM recents")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(recents, [new_ids[0].clone()]);
+        assert_eq!(db.get_setting::<String>("last_channel_id").unwrap(), Some(new_ids[0].clone()));
+
+        // The next refresh changes nothing.
+        load(false);
+        assert_eq!(edits(&new_ref), Some((1, 1, Some("Mine".into()))));
+        assert_eq!(db.get_setting::<String>("last_channel_id").unwrap(), Some(new_ids[0].clone()));
     }
 
     #[test]

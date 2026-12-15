@@ -1,8 +1,7 @@
 use std::collections::{HashMap, HashSet};
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, Read};
 
 use chrono::{FixedOffset, NaiveDateTime, TimeZone};
-use flate2::read::GzDecoder;
 use quick_xml::events::Event;
 use quick_xml::Reader;
 
@@ -160,37 +159,18 @@ fn parse_stream<R: Read, F: FnMut(&[EpgProgram]) -> AppResult<()>>(
     batch_size: usize,
     on_batch: F,
 ) -> AppResult<usize> {
-    let mut buf_reader = BufReader::with_capacity(64 * 1024, reader);
-    let is_gzip = {
-        let peek = buf_reader.fill_buf()?;
-        peek.len() >= 2 && peek[0] == 0x1f && peek[1] == 0x8b
-    };
-
-    if is_gzip {
-        let dec = GzDecoder::new(buf_reader);
-        let dec_reader = BufReader::with_capacity(64 * 1024, dec);
-        parse_xmltv_inner(
-            source_id,
-            dec_reader,
-            allowed_tvg_ids,
-            ids_by_key,
-            window_start_ms,
-            window_end_ms,
-            batch_size,
-            on_batch,
-        )
-    } else {
-        parse_xmltv_inner(
-            source_id,
-            buf_reader,
-            allowed_tvg_ids,
-            ids_by_key,
-            window_start_ms,
-            window_end_ms,
-            batch_size,
-            on_batch,
-        )
-    }
+    // A guide served as a plain .xml.gz, .xml.xz or .xml.bz2 file (P4-14).
+    let decoded = crate::parsers::compression::decoded_reader(reader)?;
+    parse_xmltv_inner(
+        source_id,
+        decoded,
+        allowed_tvg_ids,
+        ids_by_key,
+        window_start_ms,
+        window_end_ms,
+        batch_size,
+        on_batch,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -621,6 +601,29 @@ mod tests {
         assert_eq!(progs[0].category, "News");
         assert_eq!(progs[0].episode, "S2E3");
         assert_eq!(progs[1].title, "Evening News");
+    }
+
+    #[test]
+    fn an_xz_or_bzip2_guide_imports_like_a_plain_one() {
+        use std::io::Write;
+        let xml = r#"<tv><channel id="ch1"><display-name>One</display-name></channel>
+          <programme start="20261203120000 +0000" stop="20261203130000 +0000" channel="ch1"><title>Show A</title></programme>
+          <programme start="20261203130000 +0000" stop="20261203140000 +0000" channel="ch1"><title>Show B</title></programme></tv>"#;
+        let mut xz = xz2::write::XzEncoder::new(Vec::new(), 6);
+        xz.write_all(xml.as_bytes()).unwrap();
+        let mut bz = bzip2::write::BzEncoder::new(Vec::new(), bzip2::Compression::default());
+        bz.write_all(xml.as_bytes()).unwrap();
+        let start = parse_xmltv_time("20261203100000 +0000").unwrap();
+        let stop = parse_xmltv_time("20261203160000 +0000").unwrap();
+        for bytes in [xml.as_bytes().to_vec(), xz.finish().unwrap(), bz.finish().unwrap()] {
+            let mut titles = Vec::new();
+            parse_xmltv_stream("s1", std::io::Cursor::new(bytes), &HashSet::new(), start, stop, 10, |b| {
+                titles.extend(b.iter().map(|p| p.title.clone()));
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(titles, ["Show A", "Show B"]);
+        }
     }
 
     #[test]
