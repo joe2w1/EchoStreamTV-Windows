@@ -42,6 +42,8 @@ fn epg_import(c: &mut Criterion) {
             let keys = b.db.epg_channel_keys_for_source(common::SID).expect("keys");
             let before = echostream_tv_lib::parsers::xmltv::ChannelKeys::from_allowed(keys.allowed);
             g.bench_function("M_name_copies", |bn| bn.iter(|| common::import_epg_with(&b.db, &xml, size, &before)));
+            // P4-12: the app's path, with the guide's channels listed and saved.
+            g.bench_function("M_listed", |bn| bn.iter(|| common::import_epg_listed(&b.db, &xml)));
         }
     }
     g.finish();

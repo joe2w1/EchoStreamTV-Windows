@@ -12,6 +12,8 @@ import type {
   CatalogUpdated,
   StartupStatus,
   EditSessionInfo,
+  EpgChannelHit,
+  EpgMapping,
   EpgProgram,
   MultiViewPersistedState,
   MultiViewSlotStatusInfo,
@@ -65,6 +67,14 @@ export const api = {
     invoke<SourceSummary>("update_source", { sourceId, name, epgOffsetMinutes, userAgent, referrer }),
   updateSourceEpgUrl: (sourceId: string, epgUrl: string) =>
     invoke<SourceSummary>("update_source_epg_url", { sourceId, epgUrl }),
+  // P4-12: guide channels matched by hand.
+  listEpgMappings: () => invoke<EpgMapping[]>("list_epg_mappings"),
+  setEpgMapping: (channelRef: string, epgSourceId: string, epgChannelId: string) =>
+    invoke<void>("set_epg_mapping", { channelRef, epgSourceId, epgChannelId }),
+  deleteEpgMapping: (channelRef: string) => invoke<boolean>("delete_epg_mapping", { channelRef }),
+  searchEpgChannels: (query: string, limit?: number) =>
+    invoke<EpgChannelHit[]>("search_epg_channels", { query, limit }),
+  refreshSourceGuide: (sourceId: string) => invoke<void>("refresh_source_guide", { sourceId }),
   toggleSourceActive: (sourceId: string, active: boolean) =>
     invoke<void>("toggle_source_active", { sourceId, active }),
   setSourcePrimary: (sourceId: string) =>

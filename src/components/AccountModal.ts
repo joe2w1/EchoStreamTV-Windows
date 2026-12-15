@@ -337,10 +337,13 @@ export function openEditSourceModal(src: SourceSummary, onDone: () => void): voi
   refIn.value = src.referrer;
   refIn.placeholder = "Custom HTTP Referrer (optional)";
 
-  const epgIn = el("input", "input-field") as HTMLInputElement;
+  // Several guide URLs, one per line (P4-12).
+  const epgIn = el("textarea", "input-field") as HTMLTextAreaElement;
+  epgIn.rows = 2;
+  epgIn.style.resize = "vertical";
   epgIn.placeholder = src.hasEpgUrl
-    ? "XMLTV EPG URL (configured — enter new URL to replace)"
-    : "XMLTV EPG URL (optional, http://... or https://...)";
+    ? "XMLTV guide URLs (configured — enter new URLs to replace them), one per line"
+    : "XMLTV guide URLs (optional, http://... or https://...), one per line";
   let epgTouched = false;
   epgIn.oninput = () => {
     epgTouched = true;
@@ -400,7 +403,7 @@ export function openEditSourceModal(src: SourceSummary, onDone: () => void): voi
     uaIn,
     el("label", "panel-subtitle", "Referrer"),
     refIn,
-    el("label", "panel-subtitle", "XMLTV EPG URL"),
+    el("label", "panel-subtitle", "XMLTV EPG URLs"),
     epgIn
   );
   if (src.allowInsecureTls) card.appendChild(tlsRow);

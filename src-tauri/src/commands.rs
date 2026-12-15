@@ -16,7 +16,7 @@ use crate::db::sqlite::{
 use crate::error::{AppError, AppResult};
 use crate::models::{
     CatalogStats, ChannelEditInput, ChannelGroup, ChannelItem, ConnectionTestResult,
-    DisplaySettings, EpgProgram, M3uCredentials, MultiViewPersistedState, MultiViewSlotStatusInfo,
+    DisplaySettings, EpgChannelHit, EpgMapping, EpgProgram, M3uCredentials, MultiViewPersistedState, MultiViewSlotStatusInfo,
     NameCleanupConfig, PlaybackSettings, ReminderItem, ScheduleRecordingInput, SourceCredentials,
     SourceSummary, SourceType, UnifiedSearchResults, VodCategory, VodLanguageCount, VodMovieDetail,
     VodResumeEntry, VodSeriesDetail, VodTitle, VodTitlePage, VodWatchlistEntry, XtreamCredentials,
@@ -673,6 +673,46 @@ pub async fn refresh_source_catalog(
     refresh_source_catalog_inner(&state, &source_id).await
 }
 
+/// Guide URLs a playlist's header enables by itself; more are a provider's catalogue (P4-12,
+/// IPTVnator enables five the same way).
+const MAX_HEADER_GUIDE_URLS: usize = 5;
+/// Guide URLs one source imports.
+const MAX_GUIDE_URLS: usize = 8;
+
+/// The guide URLs of a source (P4-12): the ones the user entered (several: one per line, or
+/// separated by spaces or commas), else `fallback` (the playlist header's, or the one an Xtream
+/// login gives).
+fn guide_urls(entered: &str, fallback: Vec<String>) -> Vec<String> {
+    let mut urls = m3u::split_guide_urls(entered);
+    if urls.is_empty() {
+        urls = fallback;
+    }
+    urls.truncate(MAX_GUIDE_URLS);
+    urls
+}
+
+/// The key a guide URL's programmes and channels are stored under (P4-12): FNV-1a of the URL,
+/// never 0 (0 marks rows from before, which belong to the source's first URL).
+fn guide_feed_key(url: &str) -> i64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in url.trim().as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    match h as i64 {
+        0 => 1,
+        k => k,
+    }
+}
+
+/// A guide URL's host, for messages: its path and query may carry a login.
+fn guide_url_host(url: &str) -> String {
+    reqwest::Url::parse(url.trim())
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_string))
+        .unwrap_or_else(|| "a guide URL".into())
+}
+
 async fn run_epg_sync_for_source(
     jobs: Arc<crate::jobs::JobManager>,
     http: Client,
@@ -680,12 +720,14 @@ async fn run_epg_sync_for_source(
     player: Arc<PlayerManager>,
     source_id: String,
     source_name: String,
-    xmltv_url: String,
+    xmltv_urls: Vec<String>,
     user_agent: String,
     referrer: String,
     now_ms: i64,
 ) {
-    if xmltv_url.trim().is_empty() {
+    let xmltv_urls: Vec<String> =
+        xmltv_urls.into_iter().map(|u| u.trim().to_string()).filter(|u| !u.is_empty()).collect();
+    if xmltv_urls.is_empty() {
         player.push_log(&format!("EPG sync skipped for '{}': empty XMLTV URL", source_name));
         return;
     }
@@ -704,7 +746,7 @@ async fn run_epg_sync_for_source(
     };
     let res = crate::jobs::scope(
         guard.job().clone(),
-        epg_sync_job(http, db, player, source_id.clone(), source_name, xmltv_url, user_agent, referrer, now_ms),
+        epg_sync_job(http, db, player, source_id.clone(), source_name, xmltv_urls, user_agent, referrer, now_ms),
     )
     .await;
     if guard.finish(res).is_ok() {
@@ -712,43 +754,30 @@ async fn run_epg_sync_for_source(
     }
 }
 
+/// One guide URL of an import (P4-12): downloads it and writes its programmes into the
+/// import's generation `gen` under `feed`. Returns the programmes written and the channels the
+/// guide lists.
 #[allow(clippy::too_many_arguments)]
-async fn epg_sync_job(
-    http: Client,
-    db: Arc<Database>,
-    player: Arc<PlayerManager>,
-    source_id: String,
-    source_name: String,
-    xmltv_url: String,
-    user_agent: String,
-    referrer: String,
-    now_ms: i64,
-) -> AppResult<usize> {
-    // Wall time of the whole sync, download included (closed when this function returns).
-    let _perf = tracing::info_span!("perf.epg_import");
-
-    let allowed = match run_blocking({
-        let db = Arc::clone(&db);
-        let sid = source_id.clone();
-        move || db.epg_channel_keys_for_source(&sid)
-    })
-    .await
-    {
-        Ok(ids) => ids,
-        Err(e) => {
-            player.push_log(&format!(
-                "EPG allowed-ids query failed for '{}': {}",
-                source_name, e
-            ));
-            return Err(e);
-        }
-    };
-
+async fn import_guide_url(
+    http: &Client,
+    db: &Arc<Database>,
+    player: &Arc<PlayerManager>,
+    source_id: &str,
+    source_name: &str,
+    xmltv_url: &str,
+    user_agent: &str,
+    referrer: &str,
+    keys: Arc<xmltv::ChannelKeys>,
+    gen: i64,
+    feed: i64,
+    id_tag: String,
+    window: (i64, i64),
+) -> AppResult<(usize, Vec<xmltv::XmltvChannel>)> {
     player.push_log(&format!(
         "EPG sync starting for '{}': {} (allowed_ids={})",
         source_name,
         xmltv_url.trim(),
-        allowed.allowed.len()
+        keys.allowed.len()
     ));
 
     let mut req = http.get(xmltv_url.trim());
@@ -779,40 +808,144 @@ async fn epg_sync_job(
     };
 
     let (reader, pump_handle) = xtream::spawn_response_reader(resp);
-    let win_start = now_ms - 7 * 86_400_000;
-    let win_end = now_ms + 48 * 3_600_000;
-    let sid = source_id.clone();
-    let db_for_epg = Arc::clone(&db);
-
-    // Write the new guide as a new generation and make it the guide only after the whole
-    // download parsed; until then every read shows the previous one, and a failed download
-    // keeps it (P1-01, P2-08).
-    let staged = run_blocking(move || {
-        let gen = db_for_epg.begin_epg_stage(&sid)?;
-        let res = xmltv::parse_xmltv_stream_keyed(&sid, reader, &allowed, win_start, win_end, 5000, |batch| {
+    let sid = source_id.to_string();
+    let db_for_epg = Arc::clone(db);
+    let parsed = run_blocking(move || {
+        let mut channels = Vec::new();
+        let res = xmltv::parse_xmltv_feed(&sid, &id_tag, reader, &keys, window.0, window.1, 5000, &mut channels, |batch| {
             crate::jobs::check()?; // Cancel lands between batches
-            db_for_epg.stage_epg_batch(gen, batch)
+            db_for_epg.stage_epg_feed_batch(gen, feed, batch)
         });
-        Ok((gen, res))
+        Ok((res, channels))
     })
     .await;
-    let (gen, parse_res) = match staged {
-        Ok((gen, res)) => (Some(gen), res),
-        Err(e) => (None, Err(e)),
-    };
 
-    let pump_res = pump_handle.await;
-    let pump_err = match pump_res {
+    let pump_err = match pump_handle.await {
         Ok(Err(pe)) => Some(pe),
         Err(je) => Some(je.to_string()),
         Ok(Ok(())) => None,
     };
-    let parse_res = match (parse_res, pump_err) {
+    let (parse_res, channels) = parsed?;
+    let count = match (parse_res, pump_err) {
         (_, Some(pe)) => Err(AppError::Invalid(format!("EPG download failed: {pe}"))),
         (res, None) => res,
+    }?;
+    crate::jobs::check()?;
+    Ok((count, channels))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn epg_sync_job(
+    http: Client,
+    db: Arc<Database>,
+    player: Arc<PlayerManager>,
+    source_id: String,
+    source_name: String,
+    xmltv_urls: Vec<String>,
+    user_agent: String,
+    referrer: String,
+    now_ms: i64,
+) -> AppResult<usize> {
+    // Wall time of the whole sync, download included (closed when this function returns).
+    let _perf = tracing::info_span!("perf.epg_import");
+
+    let allowed = match run_blocking({
+        let db = Arc::clone(&db);
+        let sid = source_id.clone();
+        move || db.epg_channel_keys_for_source(&sid)
+    })
+    .await
+    {
+        Ok(ids) => Arc::new(ids),
+        Err(e) => {
+            player.push_log(&format!(
+                "EPG allowed-ids query failed for '{}': {}",
+                source_name, e
+            ));
+            return Err(e);
+        }
     };
-    // Cancelled after the last batch: discard rather than commit.
-    let parse_res = parse_res.and_then(|c| crate::jobs::check().map(|_| c));
+
+    // Every guide URL of the source goes into one new generation, which becomes the guide only
+    // after the last one; until then every read shows the previous guide, and an import that
+    // fails keeps it (P1-01, P2-08). A URL that fails while others load keeps its previous
+    // programmes (P4-12).
+    let gen = {
+        let db_c = Arc::clone(&db);
+        let sid = source_id.clone();
+        run_blocking(move || db_c.begin_epg_stage(&sid)).await?
+    };
+    let window = (now_ms - 7 * 86_400_000, now_ms + 48 * 3_600_000);
+    let total_urls = xmltv_urls.len();
+    let mut count = 0usize;
+    let mut listed: Vec<(i64, xmltv::XmltvChannel)> = Vec::new();
+    // (position, feed, URL, error) of each URL that failed.
+    let mut failed: Vec<(usize, i64, String, AppError)> = Vec::new();
+    for (idx, url) in xmltv_urls.iter().enumerate() {
+        if crate::jobs::check().is_err() {
+            break;
+        }
+        let feed = guide_feed_key(url);
+        // A source with one guide URL writes the programme ids it always has; with several,
+        // each URL's ids carry its key, so no two can be the same (P4-12).
+        let id_tag = if total_urls > 1 { format!("{:016x}-", feed as u64) } else { String::new() };
+        if total_urls > 1 {
+            if let Some(j) = crate::jobs::current() {
+                j.phase(&format!("Downloading guide {} of {}", idx + 1, total_urls), 0);
+            }
+        }
+        let res = import_guide_url(
+            &http, &db, &player, &source_id, &source_name, url, &user_agent, &referrer,
+            Arc::clone(&allowed), gen, feed, id_tag, window,
+        )
+        .await;
+        match res {
+            Ok((n, channels)) => {
+                count += n;
+                listed.extend(channels.into_iter().map(|c| (feed, c)));
+            }
+            Err(e) => failed.push((idx, feed, url.clone(), e)),
+        }
+    }
+
+    let parse_res: AppResult<usize> = if crate::jobs::check().is_err() {
+        Err(AppError::Cancelled)
+    } else if failed.len() == total_urls {
+        Err(failed.remove(0).3)
+    } else if failed.is_empty() {
+        Ok(count)
+    } else {
+        let feeds: Vec<i64> = failed.iter().map(|f| f.1).collect();
+        let legacy_as = failed.iter().find(|f| f.0 == 0).map(|f| f.1);
+        let db_c = Arc::clone(&db);
+        let sid_c = source_id.clone();
+        run_blocking(move || db_c.carry_epg_feeds(&sid_c, gen, &feeds, legacy_as))
+            .await
+            .map(|carried| {
+                player.push_log(&format!(
+                    "EPG sync for '{}': {} of {} guide URLs failed; kept their {} previous programmes",
+                    source_name,
+                    failed.len(),
+                    total_urls,
+                    carried
+                ));
+                count + carried
+            })
+    };
+
+    if parse_res.is_ok() {
+        // The channels the guide lists, for matching channels by hand. Written even when no
+        // programme matched: that is when a match is needed.
+        let kept: Vec<i64> = failed.iter().map(|f| f.1).collect();
+        let listed = std::mem::take(&mut listed);
+        let n = listed.len();
+        let db_c = Arc::clone(&db);
+        let sid_c = source_id.clone();
+        if let Err(e) = run_blocking(move || db_c.replace_epg_channels(&sid_c, &kept, &listed)).await {
+            player.push_log(&format!("EPG channel list for '{}' not saved ({} channels): {}", source_name, n, e));
+        }
+    }
+
     let parse_res = match parse_res {
         Ok(count) => {
             if let Some(j) = crate::jobs::current() {
@@ -820,7 +953,6 @@ async fn epg_sync_job(
             }
             let db_c = Arc::clone(&db);
             let sid_c = source_id.clone();
-            let gen = gen.expect("a parsed import has a generation");
             match run_blocking(move || db_c.flip_epg_stage(&sid_c, gen)).await {
                 Ok(None) => Ok(0),
                 Ok(Some(old)) => {
@@ -852,14 +984,23 @@ async fn epg_sync_job(
             }
         }
         Err(e) => {
-            if let Some(gen) = gen {
-                let db_c = Arc::clone(&db);
-                let sid_c = source_id.clone();
-                let _ = run_blocking(move || db_c.discard_epg_stage(&sid_c, gen)).await;
-            }
+            let db_c = Arc::clone(&db);
+            let sid_c = source_id.clone();
+            let _ = run_blocking(move || db_c.discard_epg_stage(&sid_c, gen)).await;
             Err(e)
         }
     };
+    if parse_res.is_ok() && !failed.is_empty() {
+        let what: Vec<String> =
+            failed.iter().map(|(_, _, url, e)| format!("{}: {}", guide_url_host(url), e)).collect();
+        player.notify_sync_problem(&format!(
+            "Guide for '{}': {} of {} guide URLs failed ({}); kept their previous programmes",
+            source_name,
+            failed.len(),
+            total_urls,
+            what.join("; ")
+        ));
+    }
     match parse_res {
         Ok(0) => {
             player.push_log(&format!(
@@ -936,12 +1077,12 @@ fn spawn_background_epg_sync(
     player: Arc<PlayerManager>,
     source_id: String,
     source_name: String,
-    xmltv_url: String,
+    xmltv_urls: Vec<String>,
     user_agent: String,
     referrer: String,
     now_ms: i64,
 ) {
-    if xmltv_url.trim().is_empty() {
+    if xmltv_urls.iter().all(|u| u.trim().is_empty()) {
         return;
     }
     tauri::async_runtime::spawn(async move {
@@ -952,7 +1093,7 @@ fn spawn_background_epg_sync(
             player,
             source_id,
             source_name,
-            xmltv_url,
+            xmltv_urls,
             user_agent,
             referrer,
             now_ms,
@@ -1166,7 +1307,7 @@ fn spawn_background_xtream_post_sync(
     player: Arc<PlayerManager>,
     source_id: String,
     source_name: String,
-    xmltv_url: String,
+    xmltv_urls: Vec<String>,
     creds: XtreamCredentials,
     user_agent: String,
     referrer: String,
@@ -1180,7 +1321,7 @@ fn spawn_background_xtream_post_sync(
             Arc::clone(&player),
             source_id.clone(),
             source_name.clone(),
-            xmltv_url,
+            xmltv_urls,
             user_agent.clone(),
             referrer.clone(),
             now_ms,
@@ -1368,11 +1509,7 @@ async fn refresh_catalog_job(
                         src.name, g_cnt, c_cnt
                     ));
 
-                    let xmltv_url = if !xc.epg_url.trim().is_empty() {
-                        xc.epg_url.trim().to_string()
-                    } else {
-                        xtream::build_xmltv_url(&xc)
-                    };
+                    let xmltv_urls = guide_urls(&xc.epg_url, vec![xtream::build_xmltv_url(&xc)]);
                     spawn_background_xtream_post_sync(
                         Arc::clone(&state.jobs),
                         state.http.clone(),
@@ -1380,7 +1517,7 @@ async fn refresh_catalog_job(
                         Arc::clone(&state.player),
                         source_id.to_string(),
                         src.name.clone(),
-                        xmltv_url,
+                        xmltv_urls,
                         xc,
                         src.user_agent.clone(),
                         src.referrer.clone(),
@@ -1438,13 +1575,15 @@ async fn refresh_catalog_job(
                 m3u::require_entries(&parsed)?;
                 let (groups, channels) = m3u_catalog_inserts(&sid, &parsed.channels, &src_ua, &src_ref);
 
-                let found_epg = if !mc_epg.is_empty() {
-                    mc_epg
-                } else if !parsed.guide_url.is_empty() {
-                    parsed.guide_url
+                let header: Vec<String> = parsed.guide_urls.iter().take(MAX_HEADER_GUIDE_URLS).cloned().collect();
+                let fallback = if !header.is_empty() {
+                    header
+                } else if !derived_epg.is_empty() {
+                    vec![derived_epg]
                 } else {
-                    derived_epg
+                    Vec::new()
                 };
+                let found_epg = guide_urls(&mc_epg, fallback);
                 Ok((groups, channels, parsed.vod_items, found_epg))
             })
             .await;
@@ -4020,17 +4159,21 @@ pub async fn export_file(
     .await
 }
 
+/// Several guide URLs are kept one per line (P4-12).
 fn validate_epg_url(epg_url: &str) -> AppResult<String> {
-    let trimmed = epg_url.trim().to_string();
-    if !trimmed.is_empty() {
-        let lower = trimmed.to_ascii_lowercase();
+    let urls = m3u::split_guide_urls(epg_url);
+    for url in &urls {
+        let lower = url.to_ascii_lowercase();
         if !lower.starts_with("http://") && !lower.starts_with("https://") {
             return Err(AppError::Invalid(
                 "EPG URL must start with http:// or https://".into(),
             ));
         }
     }
-    Ok(trimmed)
+    if urls.len() > MAX_GUIDE_URLS {
+        return Err(AppError::Invalid(format!("At most {MAX_GUIDE_URLS} guide URLs per source")));
+    }
+    Ok(urls.join("\n"))
 }
 
 fn update_source_epg_url_blocking(
@@ -4061,6 +4204,82 @@ fn update_source_epg_url_blocking(
     db.update_source_epg_flag(source_id, has_epg)?;
     db.get_source_by_id(source_id)?
         .ok_or_else(|| AppError::Invalid("Source not found".into()))
+}
+
+/// The channels matched by hand to a guide channel (P4-12).
+#[tauri::command]
+pub async fn list_epg_mappings(state: State<'_, AppState>) -> AppResult<Vec<EpgMapping>> {
+    let db = Arc::clone(&state.db);
+    run_blocking(move || db.list_epg_mappings()).await
+}
+
+/// Matches a channel to a channel of a source's guide (P4-12). Its programmes show after that
+/// guide's next import (`refresh_source_guide`); the match is kept by the channel's reference,
+/// so it survives refreshes.
+#[tauri::command]
+pub async fn set_epg_mapping(
+    state: State<'_, AppState>,
+    channel_ref: String,
+    epg_source_id: String,
+    epg_channel_id: String,
+) -> AppResult<()> {
+    if channel_ref.trim().is_empty() || epg_channel_id.trim().is_empty() {
+        return Err(AppError::Invalid("A channel and a guide channel are needed".into()));
+    }
+    let db = Arc::clone(&state.db);
+    let now_ms = Utc::now().timestamp_millis();
+    run_blocking(move || db.set_epg_mapping(&channel_ref, &epg_source_id, &epg_channel_id, now_ms)).await
+}
+
+#[tauri::command]
+pub async fn delete_epg_mapping(state: State<'_, AppState>, channel_ref: String) -> AppResult<bool> {
+    let db = Arc::clone(&state.db);
+    run_blocking(move || db.delete_epg_mapping(&channel_ref)).await
+}
+
+/// Channels the sources' guides list, for the match dialog (P4-12).
+#[tauri::command]
+pub async fn search_epg_channels(
+    state: State<'_, AppState>,
+    query: String,
+    limit: Option<usize>,
+) -> AppResult<Vec<EpgChannelHit>> {
+    let db = Arc::clone(&state.db);
+    run_blocking(move || db.search_epg_channels(&query, limit.unwrap_or(50))).await
+}
+
+/// Imports a source's guide again, alone (P4-12: after a channel is matched, so its programmes
+/// show without a full refresh). A playlist whose guide URLs come from its own header is
+/// refreshed whole, since the header is where they are.
+#[tauri::command]
+pub async fn refresh_source_guide(state: State<'_, AppState>, source_id: String) -> AppResult<()> {
+    let db = Arc::clone(&state.db);
+    let sid = source_id.clone();
+    let src = run_blocking(move || db.get_source_by_id(&sid))
+        .await?
+        .ok_or_else(|| AppError::Invalid("Source not found".into()))?;
+    let urls = match state.get_credentials_async(&source_id).await? {
+        SourceCredentials::Xtream(xc) => guide_urls(&xc.epg_url, vec![xtream::build_xmltv_url(&xc)]),
+        SourceCredentials::M3u(mc) => guide_urls(&mc.epg_url, Vec::new()),
+    };
+    if urls.is_empty() {
+        refresh_source_catalog_inner(&state, &source_id).await?;
+        return Ok(());
+    }
+    run_epg_sync_for_source(
+        Arc::clone(&state.jobs),
+        state.http.clone(),
+        Arc::clone(&state.db),
+        Arc::clone(&state.player),
+        source_id,
+        src.name,
+        urls,
+        src.user_agent,
+        src.referrer,
+        Utc::now().timestamp_millis(),
+    )
+    .await;
+    Ok(())
 }
 
 #[tauri::command]

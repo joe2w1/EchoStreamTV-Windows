@@ -23,6 +23,8 @@ import { clear, el, showToast } from "./utils/dom";
 import { errorMessage } from "./utils/scrub";
 import { installDialogA11y } from "./utils/focusTrap";
 import { startJobTracking } from "./state/jobs";
+import { loadEpgMappings } from "./state/epgMappings";
+import { guideChanged } from "./state/guideChanges";
 import { navigateToView, openSettingsDrawer, toggleSettingsDrawer } from "./state/navigation";
 
 async function boot(): Promise<void> {
@@ -227,6 +229,7 @@ async function boot(): Promise<void> {
   // boot catalogue load used to re-set the settings, which ran this the first time).
   syncViewPanels(store.get());
 
+  const guideMatchesReady = loadEpgMappings();
   // Subscribe to native libmpv telemetry
   await api.onTelemetry((tel) => {
     store.set({ telemetry: tel });
@@ -251,6 +254,8 @@ async function boot(): Promise<void> {
     openAccountExpiryModal(expiring, () => void openSettingsDrawer("account"));
   };
 
+  // Guide channels matched by hand (P4-12): the guide views ask for them first.
+  await guideMatchesReady;
   await store.reloadCatalogData({ firstWindow: true, includeSettings: false });
   // Launch time (P2-21): the backend closes its `perf.launch` span once the list has painted.
   requestAnimationFrame(() => requestAnimationFrame(() => void api.perfLaunchReady().catch(() => {})));
@@ -288,6 +293,8 @@ async function boot(): Promise<void> {
       const kinds = pending;
       const since = firstAt;
       pending = new Set();
+      // A catalogue reload does not reach the guide views' programmes (P4-12).
+      if (kinds.has("guide")) guideChanged();
       if (store.lastCatalogReloadAt >= since) return;
       if (kinds.has("channels")) {
         await store.reloadCatalogData();

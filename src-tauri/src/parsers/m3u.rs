@@ -60,6 +60,8 @@ pub struct ParsedM3uVodItem {
 #[derive(Debug, Clone)]
 pub struct ParsedM3u {
     pub guide_url: String,
+    /// Every guide URL the header lists, in order (P4-12); `guide_url` is the first.
+    pub guide_urls: Vec<String>,
     pub header_tvg_shift_minutes: i32,
     pub channels: Vec<ParsedM3uChannel>,
     pub vod_items: Vec<ParsedM3uVodItem>,
@@ -114,6 +116,37 @@ const BLOCKED_HEADERS: &[&str] = &[
     "host", "content-length", "transfer-encoding", "connection", "upgrade", "te", "trailer",
     "expect", "keep-alive", "proxy-authorization", "proxy-connection",
 ];
+
+/// Guide URLs in a list as playlists and people write them (P4-12): separated by commas, spaces
+/// or line breaks. A comma inside a URL (in a query value) stays; a comma splits only where
+/// another `http://` or `https://` follows it. Duplicates dropped, order kept.
+pub fn split_guide_urls(raw: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for token in raw.split_whitespace() {
+        let mut rest = token;
+        loop {
+            // ASCII lower-casing keeps every byte offset.
+            let lower = rest.to_ascii_lowercase();
+            let cut = lower.match_indices(',').map(|(i, _)| i).find(|&i| {
+                let after = lower[i + 1..].trim_start_matches(',');
+                after.starts_with("http://") || after.starts_with("https://")
+            });
+            let (head, tail) = match cut {
+                Some(i) => (&rest[..i], Some(&rest[i + 1..])),
+                None => (rest, None),
+            };
+            let url = head.trim_matches(',');
+            if !url.is_empty() && !out.iter().any(|u| u == url) {
+                out.push(url.to_string());
+            }
+            match tail {
+                Some(t) => rest = t,
+                None => break,
+            }
+        }
+    }
+    out
+}
 
 pub fn header_allowed(name: &str, value: &str) -> bool {
     !name.is_empty()
@@ -681,6 +714,7 @@ fn resolve_catchup(
 
 pub fn parse_m3u_reader<R: Read>(reader: R) -> AppResult<ParsedM3u> {
     let mut guide_url = String::new();
+    let mut guide_urls: Vec<String> = Vec::new();
     let mut header_shift = 0i32;
     let mut header_catchup = HeaderCatchup::default();
     let mut channels = Vec::new();
@@ -727,12 +761,8 @@ pub fn parse_m3u_reader<R: Read>(reader: R) -> AppResult<ParsedM3u> {
                 raw_tvg = extract_attr(line, "x-tvg-url");
             }
             if !raw_tvg.is_empty() && guide_url.is_empty() {
-                guide_url = raw_tvg
-                    .split(',')
-                    .next()
-                    .unwrap_or("")
-                    .trim()
-                    .to_string();
+                guide_urls = split_guide_urls(&raw_tvg);
+                guide_url = guide_urls.first().cloned().unwrap_or_default();
             }
             let shift = extract_attr(line, "tvg-shift");
             if !shift.is_empty() {
@@ -990,6 +1020,7 @@ pub fn parse_m3u_reader<R: Read>(reader: R) -> AppResult<ParsedM3u> {
 
     Ok(ParsedM3u {
         guide_url,
+        guide_urls,
         header_tvg_shift_minutes: header_shift,
         channels,
         vod_items,
@@ -1134,6 +1165,7 @@ mod tests {
         );
         let parsed = parse_m3u(playlist);
         assert_eq!(parsed.guide_url, "http://epg.example/guide.xml");
+        assert_eq!(parsed.guide_urls, vec!["http://epg.example/guide.xml", "http://epg.example/other.xml"]);
         assert_eq!(parsed.channels.len(), 3);
         assert_eq!(parsed.vod_items.len(), 1);
 
@@ -1409,5 +1441,14 @@ mod tests {
             assert_eq!(names, ["Alpha", "Beta, Two"]);
             assert_eq!(parsed.guide_url, "http://h/guide.xml.xz");
         }
+    }
+
+    #[test]
+    fn guide_url_lists_split_where_another_url_starts() {
+        assert_eq!(
+            split_guide_urls("http://a/g.xml,https://b/g.xml.gz\n http://c/x?ids=1,2,3 , HTTP://d/e  http://a/g.xml"),
+            vec!["http://a/g.xml", "https://b/g.xml.gz", "http://c/x?ids=1,2,3", "HTTP://d/e"]
+        );
+        assert!(split_guide_urls("  ,, \n").is_empty());
     }
 }
