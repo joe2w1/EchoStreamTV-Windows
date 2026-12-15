@@ -515,6 +515,10 @@ pub struct MultiViewSlotStatusInfo {
     pub status: String,
     pub label: String,
     pub is_problem: bool,
+    /// The tile's video window is shown (P3-09). Tiles start one second apart, so a tile can be
+    /// TUNING for seconds before its window appears; the page cuts a hole only over a shown one.
+    #[serde(default)]
+    pub video_visible: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
