@@ -8,6 +8,8 @@
 #   ECHO_SIGN_TIMESTAMP_URL  RFC 3161 timestamp server (default http://timestamp.digicert.com);
 #                            "none" signs without a timestamp (the signature then expires with
 #                            the certificate: for test certificates only)
+#   ECHO_SIGN_MANIFEST       optional: a file to which each signed file is appended as
+#                            "<signer thumbprint><TAB><path>" (build-installer.ps1 checks it)
 param([Parameter(Mandatory = $true)][string]$Path)
 $ErrorActionPreference = "Stop"
 
@@ -41,3 +43,12 @@ if ($Timestamp -ne "none") { $SignArgs += @("/tr", $Timestamp, "/td", "SHA256") 
 
 & $SignTool @SignArgs $Path
 if ($LASTEXITCODE -ne 0) { throw "signtool failed (exit $LASTEXITCODE) for $Path." }
+
+# Read the signature back: Tauri may restore or repack some of these files afterwards (the app
+# exe it signs is restored to the unpatched build once bundled), so this is the one place where
+# each signed file can still be checked.
+$Sig = Get-AuthenticodeSignature -LiteralPath $Path
+if (-not $Sig.SignerCertificate) { throw "signtool reported success but $Path has no signature." }
+if ($env:ECHO_SIGN_MANIFEST) {
+  Add-Content -LiteralPath $env:ECHO_SIGN_MANIFEST -Value ("{0}`t{1}" -f $Sig.SignerCertificate.Thumbprint, $Path) -Encoding UTF8
+}

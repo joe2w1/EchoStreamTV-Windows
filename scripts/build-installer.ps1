@@ -26,10 +26,14 @@ Write-Output "Running the Rust tests in release mode..."
 & cargo test --release --manifest-path (Join-Path $Root "src-tauri\Cargo.toml")
 if ($LASTEXITCODE -ne 0) { throw "cargo test --release failed (exit $LASTEXITCODE); the installer was not built." }
 
-# Signing (P4-19): with ECHO_SIGN_CERT set, Tauri signs the app exe before bundling, and the
-# uninstaller and the installer, through scripts\sign-file.ps1 (see that file for the settings).
+# Signing (P4-19): with ECHO_SIGN_CERT set, Tauri signs the app exe and libmpv-2.dll before
+# bundling, and the uninstaller and the installer, through scripts\sign-file.ps1 (see that file
+# for the settings). Each signed file is logged to a manifest, checked after the build.
 $BuildArgs = @("tauri", "build", "--bundles", "nsis")
 $Signing = [bool]$env:ECHO_SIGN_CERT
+$Manifest = Join-Path $Root "src-tauri\target\sign-manifest.txt"
+$MpvDll = Join-Path $Root "src-tauri\resources\libmpv-2.dll"
+$MpvDllUnsigned = Join-Path $Root "src-tauri\target\libmpv-2.unsigned.dll"
 if ($Signing) {
   $SignScript = Join-Path $PSScriptRoot "sign-file.ps1"
   $SignConfig = @{ bundle = @{ windows = @{ signCommand = @{
@@ -40,12 +44,25 @@ if ($Signing) {
   New-Item -ItemType Directory -Force -Path (Split-Path -Parent $SignConfigPath) | Out-Null
   [System.IO.File]::WriteAllText($SignConfigPath, $SignConfig, (New-Object System.Text.UTF8Encoding $false))
   $BuildArgs += @("--config", $SignConfigPath)
+  Remove-Item -LiteralPath $Manifest -Force -ErrorAction SilentlyContinue
+  $env:ECHO_SIGN_MANIFEST = $Manifest
+  # Tauri signs bundled resources in place. The installer gets the signed copy; the source tree
+  # keeps the pinned, unsigned DLL that fetch-libmpv.ps1 checks on the next build.
+  Copy-Item -LiteralPath $MpvDll -Destination $MpvDllUnsigned -Force
   Write-Output "Signing with ECHO_SIGN_CERT."
 } else {
   Write-Output "ECHO_SIGN_CERT is not set: the installer will not be signed."
 }
-& npx.cmd @BuildArgs
-if ($LASTEXITCODE -ne 0) { throw "Tauri NSIS build failed" }
+try {
+  & npx.cmd @BuildArgs
+  $BuildExit = $LASTEXITCODE
+} finally {
+  if ($Signing) {
+    Copy-Item -LiteralPath $MpvDllUnsigned -Destination $MpvDll -Force
+    Remove-Item -LiteralPath $MpvDllUnsigned -Force
+  }
+}
+if ($BuildExit -ne 0) { throw "Tauri NSIS build failed" }
 
 $NsisOut = Join-Path $Root "src-tauri\target\release\bundle\nsis"
 $InstallerDir = Join-Path $Root "installer"
@@ -70,11 +87,16 @@ Copy-Item -Path $SetupExe.FullName -Destination $Dest -Force
 Write-Output "Installer copied to: $Dest"
 
 if ($Signing) {
-  $AppExe = Join-Path $Root "src-tauri\target\release\echostream-tv.exe"
-  foreach ($File in @($AppExe, $Dest)) {
-    $Sig = Get-AuthenticodeSignature -FilePath $File
-    if (-not $Sig.SignerCertificate) { throw "$File is not signed." }
-    $Stamp = if ($Sig.TimeStamperCertificate) { "timestamped" } else { "no timestamp" }
-    Write-Output ("Signature of {0}: {1}, signed by {2}, {3}" -f (Split-Path -Leaf $File), $Sig.Status, $Sig.SignerCertificate.Subject, $Stamp)
+  # The files packed into the installer are checked through the manifest: Tauri restores the
+  # unpatched, unsigned app exe in target\release once it has bundled the signed one.
+  $Signed = @(Get-Content -LiteralPath $Manifest -ErrorAction SilentlyContinue | ForEach-Object { ($_ -split "`t", 2)[1] })
+  foreach ($Leaf in @("echostream-tv.exe", "libmpv-2.dll")) {
+    if (-not ($Signed | Where-Object { (Split-Path -Leaf $_) -eq $Leaf })) { throw "$Leaf was not signed before bundling." }
   }
+  Write-Output ("Signed before bundling: {0}" -f (($Signed | ForEach-Object { Split-Path -Leaf $_ }) -join ", "))
+  $Sig = Get-AuthenticodeSignature -LiteralPath $Dest
+  if (-not $Sig.SignerCertificate) { throw "$Dest is not signed." }
+  $Stamp = if ($Sig.TimeStamperCertificate) { "timestamped" } else { "no timestamp" }
+  Write-Output ("Signature of {0}: {1}, signed by {2}, {3}" -f (Split-Path -Leaf $Dest), $Sig.Status, $Sig.SignerCertificate.Subject, $Stamp)
+  if ($Sig.Status -ne "Valid") { Write-Output "  ($($Sig.StatusMessage))" }
 }
