@@ -388,6 +388,7 @@ pub fn run() {
             commands::get_player_logs,
             commands::debug_force_vo_fallback,
             commands::debug_video_windows,
+            commands::debug_underlay_sync,
             commands::debug_live_share,
             commands::debug_mpv_property,
             commands::debug_panic,
