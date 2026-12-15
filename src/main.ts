@@ -213,15 +213,18 @@ async function boot(): Promise<void> {
 
   // P3-15: the parental PIN for VOD and Settings is asked for before the store changes
   // (state/navigation.ts), not by reverting the change here after other views have reacted.
-  store.subscribe((s) => {
+  const syncViewPanels = (s: ReturnType<typeof store.get>) => {
     quickGuide.classList.toggle("hidden", s.activeView !== "quick-guide");
     epgGrid.classList.toggle("hidden", s.activeView !== "epg");
     multiview.element.classList.toggle("hidden", s.activeView !== "multiview");
     vodView.element.classList.toggle("hidden", s.activeView !== "vod");
     searchView.classList.toggle("hidden", s.activeView !== "search");
     safeZone.classList.toggle("hidden", !s.display.safeZoneOverlay);
-  }, ["activeView", "drawerOpen", "display"]);
-  safeZone.classList.toggle("hidden", !store.get().display.safeZoneOverlay);
+  };
+  store.subscribe(syncViewPanels, ["activeView", "drawerOpen", "display"]);
+  // Once now: the panels start shown, and since P3-18 nothing at boot re-sets these keys (the
+  // boot catalogue load used to re-set the settings, which ran this the first time).
+  syncViewPanels(store.get());
 
   // Subscribe to native libmpv telemetry
   await api.onTelemetry((tel) => {
