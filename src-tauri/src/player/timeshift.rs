@@ -1,7 +1,7 @@
 use std::collections::{HashSet, VecDeque};
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use parking_lot::Mutex;
 use std::sync::Arc;
@@ -138,6 +138,7 @@ pub struct TimeshiftSegment {
     pub index: u64,
     pub file: PathBuf,
     pub duration_ms: i64,
+    pub bytes: u64,
 }
 
 /// Work for the buffer's writer thread, in stream order (P2-19).
@@ -161,6 +162,13 @@ struct Published {
     segments: VecDeque<TimeshiftSegment>,
     discontinuities: HashSet<u64>,
     ended: bool,
+    /// The most the listed segments may take on disk now (P4-09).
+    max_bytes: u64,
+    /// The budget the buffer started with; free space can only lower `max_bytes` below it.
+    cap_bytes: u64,
+    total_bytes: u64,
+    /// Time in segments dropped from the front, for where the live edge is (P4-09).
+    evicted_ms: i64,
 }
 
 struct Shared {
@@ -395,13 +403,49 @@ impl TimeshiftBuffer {
     const QUEUE: usize = 64;
     const FILE_BUFFER: usize = 1 << 20;
 
-    pub fn new(dir: PathBuf) -> std::io::Result<Self> {
-        Self::with_config(dir, Self::SEGMENT_MS, Self::WINDOW_MS)
+    /// Free space the buffer always leaves on its drive (P4-09).
+    pub const FREE_FLOOR_BYTES: u64 = 2 << 30;
+    /// Timeshift does not start with less room than this above the floor.
+    pub const MIN_BUDGET_BYTES: u64 = 256 << 20;
+    /// The most the buffer keeps on disk however much is free (about 60 min at 18 Mbit/s).
+    pub const MAX_BYTES: u64 = 8 << 30;
+    /// Free space is checked again after this many segments (about a minute).
+    const FREE_RECHECK_SEGMENTS: u64 = 30;
+
+    /// A buffer of up to `max_bytes` (see `disk_budget`) and the usual 60-minute window.
+    pub fn with_budget(dir: PathBuf, max_bytes: u64) -> std::io::Result<Self> {
+        Self::with_limits(dir, Self::SEGMENT_MS, Self::WINDOW_MS, max_bytes)
+    }
+
+    /// How much the buffer may keep on the drive that holds `dir`: the smaller of `MAX_BYTES` and
+    /// free space less `FREE_FLOOR_BYTES`; an error saying why when that is too little (P4-09).
+    pub fn disk_budget(dir: &Path) -> Result<u64, String> {
+        let _ = fs::create_dir_all(dir);
+        Self::budget_for_free(free_bytes(dir))
+    }
+
+    fn budget_for_free(free: u64) -> Result<u64, String> {
+        let need = Self::FREE_FLOOR_BYTES + Self::MIN_BUDGET_BYTES;
+        if free < need {
+            const GB: f64 = (1u64 << 30) as f64;
+            return Err(format!(
+                "only {:.1} GB is free on the drive that holds the timeshift buffer, and it needs {:.2} GB",
+                free as f64 / GB,
+                need as f64 / GB
+            ));
+        }
+        Ok((free - Self::FREE_FLOOR_BYTES).min(Self::MAX_BYTES))
+    }
+
+    pub fn with_config(dir: PathBuf, segment_ms: i64, window_ms: i64) -> std::io::Result<Self> {
+        Self::with_limits(dir, segment_ms, window_ms, u64::MAX)
     }
 
     /// Segments go to a new folder under `dir`; what an earlier buffer left in `dir` is removed.
     /// An earlier buffer's writer may still be finishing, so each buffer has its own folder.
-    pub fn with_config(dir: PathBuf, segment_ms: i64, window_ms: i64) -> std::io::Result<Self> {
+    /// The oldest segments go once the newest are `window_ms` long or `max_bytes` big; with a
+    /// limited `max_bytes`, free space is checked as the buffer grows.
+    pub fn with_limits(dir: PathBuf, segment_ms: i64, window_ms: i64, max_bytes: u64) -> std::io::Result<Self> {
         fs::create_dir_all(&dir)?;
         if let Ok(entries) = fs::read_dir(&dir) {
             for entry in entries.flatten() {
@@ -419,6 +463,10 @@ impl TimeshiftBuffer {
                 segments: VecDeque::new(),
                 discontinuities: HashSet::new(),
                 ended: false,
+                max_bytes,
+                cap_bytes: max_bytes,
+                total_bytes: 0,
+                evicted_ms: 0,
             }),
             closed: AtomicBool::new(false),
             deleted: AtomicBool::new(false),
@@ -440,6 +488,26 @@ impl TimeshiftBuffer {
 
     pub fn duration_ms(&self) -> i64 {
         self.shared.published.lock().segments.iter().map(|s| s.duration_ms).sum()
+    }
+
+    /// How far the newest data received is from the first segment the buffer ever listed: the
+    /// listed and dropped segments, and the one being written (P4-09). Grows with every packet,
+    /// so "behind live" moves on while paused.
+    pub fn live_edge_ms(&self) -> i64 {
+        let open = {
+            let g = self.parse.lock();
+            if g.seg_open && g.seg_start_pts >= 0 && g.last_pts > g.seg_start_pts {
+                (g.last_pts - g.seg_start_pts) / TICKS_PER_MS
+            } else {
+                0
+            }
+        };
+        let g = self.shared.published.lock();
+        g.evicted_ms + g.segments.iter().map(|s| s.duration_ms).sum::<i64>() + open
+    }
+
+    pub fn total_bytes(&self) -> u64 {
+        self.shared.published.lock().total_bytes
     }
 
     pub fn is_closed(&self) -> bool {
@@ -677,8 +745,20 @@ impl TimeshiftBuffer {
     }
 }
 
+/// Free space on the drive that holds `dir`. Debug builds read `ECHOSTREAM_DEBUG_FREE_BYTES`
+/// instead when it is set (P4-09 test).
+fn free_bytes(dir: &Path) -> u64 {
+    if cfg!(debug_assertions) {
+        if let Some(v) = std::env::var("ECHOSTREAM_DEBUG_FREE_BYTES").ok().and_then(|v| v.parse::<u64>().ok()) {
+            return v;
+        }
+    }
+    crate::recording::recorder::free_space_bytes(dir)
+}
+
 fn writer(shared: Arc<Shared>, mut rx: tokio::sync::mpsc::Receiver<Cmd>) {
-    let mut cur: Option<(u64, PathBuf, BufWriter<File>)> = None;
+    let mut cur: Option<(u64, PathBuf, BufWriter<File>, u64)> = None;
+    let mut finished = 0u64;
     while let Some(cmd) = rx.blocking_recv() {
         if shared.deleted.load(Ordering::Acquire) {
             break;
@@ -687,7 +767,7 @@ fn writer(shared: Arc<Shared>, mut rx: tokio::sync::mpsc::Receiver<Cmd>) {
             Cmd::Open { index } => {
                 let path = shared.dir.join(format!("seg{index}.ts"));
                 cur = match File::create(&path) {
-                    Ok(f) => Some((index, path, BufWriter::with_capacity(TimeshiftBuffer::FILE_BUFFER, f))),
+                    Ok(f) => Some((index, path, BufWriter::with_capacity(TimeshiftBuffer::FILE_BUFFER, f), 0)),
                     Err(_) => {
                         shared.closed.store(true, Ordering::Release);
                         None
@@ -695,7 +775,8 @@ fn writer(shared: Arc<Shared>, mut rx: tokio::sync::mpsc::Receiver<Cmd>) {
                 };
             }
             Cmd::Data(b) => {
-                if let Some((_, _, w)) = cur.as_mut() {
+                if let Some((_, _, w, n)) = cur.as_mut() {
+                    *n += b.len() as u64;
                     if w.write_all(&b).is_err() {
                         shared.closed.store(true, Ordering::Release);
                         cur = None; // a segment with a hole is not listed
@@ -703,26 +784,38 @@ fn writer(shared: Arc<Shared>, mut rx: tokio::sync::mpsc::Receiver<Cmd>) {
                 }
             }
             Cmd::Finish { index, duration_ms, discontinuity } => {
-                let Some((i, path, w)) = cur.take() else { continue };
+                let Some((i, path, w, bytes)) = cur.take() else { continue };
                 if i != index || w.into_inner().is_err() {
                     shared.closed.store(true, Ordering::Release);
                     continue;
                 }
+                finished += 1;
+                // With a limited budget, free space taken by others lowers it as the buffer grows.
+                let free = {
+                    let cap = shared.published.lock().cap_bytes;
+                    (cap != u64::MAX && finished.is_multiple_of(TimeshiftBuffer::FREE_RECHECK_SEGMENTS)).then(|| free_bytes(&shared.dir))
+                };
                 let removed = {
                     let mut g = shared.published.lock();
-                    g.segments.push_back(TimeshiftSegment { index, file: path, duration_ms });
+                    g.segments.push_back(TimeshiftSegment { index, file: path, duration_ms, bytes });
+                    g.total_bytes += bytes;
                     if discontinuity {
                         g.discontinuities.insert(index);
+                    }
+                    if let Some(free) = free {
+                        g.max_bytes = (g.total_bytes + free.saturating_sub(TimeshiftBuffer::FREE_FLOOR_BYTES)).min(g.cap_bytes);
                     }
                     let mut removed = Vec::new();
                     while g.segments.len() > 2 {
                         let total: i64 = g.segments.iter().map(|s| s.duration_ms).sum();
                         let first_dur = g.segments.front().map(|s| s.duration_ms).unwrap_or(0);
-                        if total - first_dur <= g.window_ms {
+                        if total - first_dur <= g.window_ms && g.total_bytes <= g.max_bytes {
                             break;
                         }
                         if let Some(old) = g.segments.pop_front() {
                             g.discontinuities.remove(&old.index);
+                            g.total_bytes -= old.bytes;
+                            g.evicted_ms += old.duration_ms;
                             removed.push(old.file);
                         }
                     }
@@ -1455,6 +1548,71 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert_eq!(hits.lock().get("/f/index.m3u8"), Some(&1), "no retry after a stream that cannot be buffered");
         buf.delete();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// P4-09: the budget is free space less the 2 GiB floor, at most MAX_BYTES; too little refuses.
+    #[test]
+    fn the_disk_budget_leaves_the_floor_free_and_refuses_below_it() {
+        let floor = TimeshiftBuffer::FREE_FLOOR_BYTES;
+        let min = TimeshiftBuffer::MIN_BUDGET_BYTES;
+        let err = TimeshiftBuffer::budget_for_free(floor + min - 1).unwrap_err();
+        assert!(err.contains("is free") && err.contains("needs"), "{err}");
+        assert!(TimeshiftBuffer::budget_for_free(0).is_err());
+        assert_eq!(TimeshiftBuffer::budget_for_free(floor + min), Ok(min));
+        assert_eq!(TimeshiftBuffer::budget_for_free(floor + (1 << 30)), Ok(1 << 30));
+        assert_eq!(TimeshiftBuffer::budget_for_free(500 << 30), Ok(TimeshiftBuffer::MAX_BYTES));
+    }
+
+    fn ts_files_under(dir: &Path) -> usize {
+        fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_dir())
+            .flat_map(|d| fs::read_dir(d).unwrap().flatten())
+            .filter(|e| e.path().extension().is_some_and(|x| x == "ts"))
+            .count()
+    }
+
+    /// P4-09: over its byte budget the buffer drops its oldest segments and their files; the live
+    /// edge still counts them, and counts the segment being written.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_byte_budget_drops_the_oldest_segments_and_the_live_edge_keeps_counting() {
+        let data = sample_stream(600, Some(12), &AV);
+        let received = (599 - 6) * 40; // from the first keyframe (frame 6) to the last frame, in ms
+        let dir_all = temp_dir();
+        let all = TimeshiftBuffer::with_config(dir_all.clone(), 2_000, 600_000).unwrap();
+        feed_in_pieces(&all, &data).await;
+        all.settle().await;
+        let edge_open = all.live_edge_ms();
+        let listed_open = all.duration_ms();
+        all.close().await;
+        all.settle().await;
+        let full = all.segments_now();
+        assert!(full.len() >= 8, "{} segments", full.len());
+        assert!(edge_open > listed_open && (received - 40..=received).contains(&edge_open), "open {edge_open} ms, listed {listed_open} ms");
+        assert_eq!(all.live_edge_ms(), all.duration_ms());
+        assert_eq!(all.total_bytes(), full.iter().map(|s| s.bytes).sum::<u64>());
+        assert!(full.iter().all(|s| s.bytes == fs::metadata(&s.file).unwrap().len()));
+
+        let last3 = &full[full.len() - 3..];
+        let keep: u64 = last3.iter().map(|s| s.bytes).sum();
+        let dir = temp_dir();
+        let buf = TimeshiftBuffer::with_limits(dir.clone(), 2_000, 600_000, keep).unwrap();
+        feed_in_pieces(&buf, &data).await;
+        buf.close().await;
+        buf.settle().await;
+        let segs = buf.segments_now();
+        assert_eq!(segs.iter().map(|s| s.index).collect::<Vec<_>>(), last3.iter().map(|s| s.index).collect::<Vec<_>>());
+        assert_eq!(buf.total_bytes(), keep);
+        assert_eq!(ts_files_under(&dir), 3, "the dropped segments' files are deleted");
+        assert_eq!(buf.live_edge_ms(), all.live_edge_ms(), "dropped segments still count toward the live edge");
+        assert!(buf.duration_ms() < buf.live_edge_ms() / 2);
+        assert!(buf.playlist().contains(&format!("#EXT-X-MEDIA-SEQUENCE:{}", last3[0].index)), "{}", buf.playlist());
+        all.delete();
+        buf.delete();
+        let _ = fs::remove_dir_all(&dir_all);
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -372,6 +372,15 @@ impl PlayerCommand {
 }
 
 /// Telemetry states in which the watchdog runs no startup, stall or frozen-frame checks.
+/// "Behind live" while paused in timeshift (P4-09): grows with the clock, so the counter moves on
+/// every second although stream data arrives unevenly, but stays within 2.5 s of what the buffer
+/// holds (`measured`), and never goes back.
+fn behind_live_while_paused(shown: f64, measured: f64, elapsed: Duration) -> f64 {
+    const MAX_LEAD_SEC: f64 = 2.5;
+    let by_clock = shown + elapsed.as_secs_f64().min(2.0);
+    by_clock.min(measured + MAX_LEAD_SEC).max(measured)
+}
+
 fn watchdog_skips(state: &str) -> bool {
     matches!(state, "idle" | "slot-wait" | "error" | "reconnecting" | "ended")
 }
@@ -1771,181 +1780,200 @@ impl PlayerManager {
     }
 
     fn spawn_watchdog(mgr: Arc<Self>) {
-        let _ = std::thread::Builder::new().name("player-watchdog".into()).spawn(move || loop {
-            std::thread::sleep(Duration::from_secs(1));
-            if mgr.shutting_down.load(Ordering::SeqCst) {
-                break;
-            }
-            let mpv_opt = mgr.primary_mpv.lock().as_ref().map(Arc::clone);
-            let Some(mpv) = mpv_opt else {
-                continue;
-            };
-
-            let (cur_state, paused, v_codec, a_codec, tel_vo_configured) = {
-                let tel = mgr.telemetry.lock();
-                (
-                    tel.state.clone(),
-                    tel.paused,
-                    tel.video_codec.clone(),
-                    tel.audio_codec.clone(),
-                    tel.vo_configured,
-                )
-            };
-            if watchdog_skips(&cur_state) {
-                continue;
-            }
-
-            // Own statement: the timeshift_buffer guard must not live on while telemetry is
-            // locked below (leaf lock, P1-04).
-            let timeshift_buf = mgr.timeshift_buffer.lock().as_ref().map(Arc::clone);
-            if let Some(buf) = timeshift_buf {
-                let dur_sec = (buf.duration_ms() as f64) / 1000.0;
-                let mut tel = mgr.telemetry.lock();
-                if tel.timeshift_active {
-                    tel.timeshift_buffered_sec = dur_sec;
-                    tel.timeshift_behind_live_sec = (dur_sec - tel.time_pos).max(0.0);
+        let _ = std::thread::Builder::new().name("player-watchdog".into()).spawn(move || {
+            // When "behind live" was last published while paused in timeshift (P4-09).
+            let mut paused_tick: Option<Instant> = None;
+            loop {
+                std::thread::sleep(Duration::from_secs(1));
+                if mgr.shutting_down.load(Ordering::SeqCst) {
+                    break;
                 }
-            }
+                let mpv_opt = mgr.primary_mpv.lock().as_ref().map(Arc::clone);
+                let Some(mpv) = mpv_opt else {
+                    continue;
+                };
 
-            let mut trigger_reconnect: Option<&'static str> = None;
-            let mut trigger_vo_fallback = false;
-            let mut trigger_hls_fallback: Option<(PlayTarget, String)> = None;
-            let mut trigger_no_audio = false;
-            let mut reset_reconnect_telemetry = false;
+                let (cur_state, paused, v_codec, a_codec, tel_vo_configured) = {
+                    let tel = mgr.telemetry.lock();
+                    (
+                        tel.state.clone(),
+                        tel.paused,
+                        tel.video_codec.clone(),
+                        tel.audio_codec.clone(),
+                        tel.vo_configured,
+                    )
+                };
+                if watchdog_skips(&cur_state) {
+                    continue;
+                }
 
-            {
-                let mut st = mgr.state.lock();
-                let now = Instant::now();
-                let is_live = st.target.as_ref().map_or(false, |t| t.is_live);
-                let in_seek_grace = st.seek_grace_until.map_or(false, |until| now < until);
-
-                if let Some(started) = st.started_at {
-                    // 30 s of uninterrupted progress since the latest (re)start restores the
-                    // full reconnect budget (P1-12).
-                    let progressing = st.last_progress_at.map_or(false, |p| now.duration_since(p).as_secs() < 3);
-                    if progressing
-                        && st.progress_since.map_or(false, |p| now.duration_since(p).as_secs() >= HEALTHY_RESET_SEC)
-                        && (st.reconnect_attempt > 0 || st.slot_retry_count > 0)
-                    {
-                        st.reconnect_attempt = 0;
-                        st.slot_retry_count = 0;
-                        st.slot_wait_started_at = None;
-                        reset_reconnect_telemetry = true;
+                // Own statement: the timeshift_buffer guard must not live on while telemetry is
+                // locked below (leaf lock, P1-04).
+                let timeshift_buf = mgr.timeshift_buffer.lock().as_ref().map(Arc::clone);
+                if let Some(buf) = timeshift_buf {
+                    let dur_sec = (buf.duration_ms() as f64) / 1000.0;
+                    let edge_sec = (buf.live_edge_ms() as f64) / 1000.0;
+                    let now = Instant::now();
+                    let paused = {
+                        let mut tel = mgr.telemetry.lock();
+                        let paused = tel.timeshift_active && tel.paused;
+                        if tel.timeshift_active {
+                            tel.timeshift_buffered_sec = dur_sec;
+                            let measured = (edge_sec - tel.time_pos).max(0.0);
+                            tel.timeshift_behind_live_sec = match paused_tick {
+                                Some(prev) if paused => behind_live_while_paused(tel.timeshift_behind_live_sec, measured, now - prev),
+                                _ => measured,
+                            };
+                        }
+                        paused
+                    };
+                    paused_tick = paused.then_some(now);
+                    // Paused, mpv reports nothing and "behind live" would stand still (P4-09).
+                    if paused {
+                        mgr.emit_telemetry();
                     }
+                }
 
-                    // 4 s silent-audio check (P1-11): switch from MPEG-TS to the HLS
-                    // alternative once per channel; if HLS has no audio either, say so and keep
-                    // the picture playing instead of switching again.
-                    if !st.audio_fallback_checked
-                        && st.last_progress_at.is_some()
-                        && now.duration_since(started).as_secs() >= AUDIO_CHECK_DELAY_SEC
-                    {
-                        st.audio_fallback_checked = true;
-                        if !v_codec.is_empty() && a_codec.is_empty() {
-                            if let Some(ref t) = st.target {
-                                match silent_audio_action(
-                                    t.hls_audio_fallback,
-                                    t.fallback_hls_url.as_deref(),
-                                    &st.active_url,
-                                ) {
-                                    SilentAudioAction::SwitchToHls(url) => {
-                                        trigger_hls_fallback = Some((t.clone(), url));
+                let mut trigger_reconnect: Option<&'static str> = None;
+                let mut trigger_vo_fallback = false;
+                let mut trigger_hls_fallback: Option<(PlayTarget, String)> = None;
+                let mut trigger_no_audio = false;
+                let mut reset_reconnect_telemetry = false;
+
+                {
+                    let mut st = mgr.state.lock();
+                    let now = Instant::now();
+                    let is_live = st.target.as_ref().map_or(false, |t| t.is_live);
+                    let in_seek_grace = st.seek_grace_until.map_or(false, |until| now < until);
+
+                    if let Some(started) = st.started_at {
+                        // 30 s of uninterrupted progress since the latest (re)start restores the
+                        // full reconnect budget (P1-12).
+                        let progressing = st.last_progress_at.map_or(false, |p| now.duration_since(p).as_secs() < 3);
+                        if progressing
+                            && st.progress_since.map_or(false, |p| now.duration_since(p).as_secs() >= HEALTHY_RESET_SEC)
+                            && (st.reconnect_attempt > 0 || st.slot_retry_count > 0)
+                        {
+                            st.reconnect_attempt = 0;
+                            st.slot_retry_count = 0;
+                            st.slot_wait_started_at = None;
+                            reset_reconnect_telemetry = true;
+                        }
+
+                        // 4 s silent-audio check (P1-11): switch from MPEG-TS to the HLS
+                        // alternative once per channel; if HLS has no audio either, say so and keep
+                        // the picture playing instead of switching again.
+                        if !st.audio_fallback_checked
+                            && st.last_progress_at.is_some()
+                            && now.duration_since(started).as_secs() >= AUDIO_CHECK_DELAY_SEC
+                        {
+                            st.audio_fallback_checked = true;
+                            if !v_codec.is_empty() && a_codec.is_empty() {
+                                if let Some(ref t) = st.target {
+                                    match silent_audio_action(
+                                        t.hls_audio_fallback,
+                                        t.fallback_hls_url.as_deref(),
+                                        &st.active_url,
+                                    ) {
+                                        SilentAudioAction::SwitchToHls(url) => {
+                                            trigger_hls_fallback = Some((t.clone(), url));
+                                        }
+                                        SilentAudioAction::ReportNoAudio => {
+                                            st.no_audio_notice = true;
+                                            trigger_no_audio = true;
+                                        }
+                                        SilentAudioAction::Ignore => {}
                                     }
-                                    SilentAudioAction::ReportNoAudio => {
-                                        st.no_audio_notice = true;
-                                        trigger_no_audio = true;
-                                    }
-                                    SilentAudioAction::Ignore => {}
                                 }
                             }
                         }
-                    }
 
-                    // Frozen-frame / missing-VO check after 3s
-                    if !paused && !in_seek_grace && now.duration_since(started).as_secs() >= 3 {
-                        let vf_fps = mpv.get_property_f64("estimated-vf-fps").unwrap_or(0.0);
-                        let vo_ok = mpv.get_property_flag("vo-configured").unwrap_or(tel_vo_configured);
-                        let symptom = frozen_frame_symptom(
-                            &v_codec,
-                            vo_ok,
-                            vf_fps,
-                            mgr.vo_fallback_level.load(Ordering::SeqCst),
-                        );
-                        match symptom {
-                            Some(action) if st.last_progress_at.is_some() => {
-                                let since = *st.frozen_since.get_or_insert(now);
-                                if now.duration_since(since).as_secs() >= FROZEN_FRAME_WATCHDOG_SEC {
-                                    st.frozen_since = None;
-                                    match action {
-                                        FrozenFrameAction::VoFallback => trigger_vo_fallback = true,
-                                        FrozenFrameAction::Reconnect => {
-                                            trigger_reconnect = Some("Video frame frozen")
+                        // Frozen-frame / missing-VO check after 3s
+                        if !paused && !in_seek_grace && now.duration_since(started).as_secs() >= 3 {
+                            let vf_fps = mpv.get_property_f64("estimated-vf-fps").unwrap_or(0.0);
+                            let vo_ok = mpv.get_property_flag("vo-configured").unwrap_or(tel_vo_configured);
+                            let symptom = frozen_frame_symptom(
+                                &v_codec,
+                                vo_ok,
+                                vf_fps,
+                                mgr.vo_fallback_level.load(Ordering::SeqCst),
+                            );
+                            match symptom {
+                                Some(action) if st.last_progress_at.is_some() => {
+                                    let since = *st.frozen_since.get_or_insert(now);
+                                    if now.duration_since(since).as_secs() >= FROZEN_FRAME_WATCHDOG_SEC {
+                                        st.frozen_since = None;
+                                        match action {
+                                            FrozenFrameAction::VoFallback => trigger_vo_fallback = true,
+                                            FrozenFrameAction::Reconnect => {
+                                                trigger_reconnect = Some("Video frame frozen")
+                                            }
                                         }
                                     }
                                 }
+                                _ => st.frozen_since = None,
                             }
-                            _ => st.frozen_since = None,
+                        }
+                    }
+
+                    if !paused && !in_seek_grace && trigger_reconnect.is_none() && !trigger_vo_fallback {
+                        if let Some(last_prog) = st.last_progress_at {
+                            let stall_limit = if is_live {
+                                STALL_LIVE_WATCHDOG_SEC
+                            } else {
+                                STALL_VOD_WATCHDOG_SEC
+                            };
+                            if now.duration_since(last_prog).as_secs() >= stall_limit {
+                                trigger_reconnect = Some("Stream stalled");
+                            }
+                        } else if let Some(started) = st.started_at {
+                            let startup_limit = if is_live {
+                                STARTUP_LIVE_WATCHDOG_SEC
+                            } else {
+                                STARTUP_VOD_WATCHDOG_SEC
+                            };
+                            if now.duration_since(started).as_secs() >= startup_limit {
+                                trigger_reconnect = Some("Stream startup timed out");
+                            }
                         }
                     }
                 }
 
-                if !paused && !in_seek_grace && trigger_reconnect.is_none() && !trigger_vo_fallback {
-                    if let Some(last_prog) = st.last_progress_at {
-                        let stall_limit = if is_live {
-                            STALL_LIVE_WATCHDOG_SEC
-                        } else {
-                            STALL_VOD_WATCHDOG_SEC
-                        };
-                        if now.duration_since(last_prog).as_secs() >= stall_limit {
-                            trigger_reconnect = Some("Stream stalled");
-                        }
-                    } else if let Some(started) = st.started_at {
-                        let startup_limit = if is_live {
-                            STARTUP_LIVE_WATCHDOG_SEC
-                        } else {
-                            STARTUP_VOD_WATCHDOG_SEC
-                        };
-                        if now.duration_since(started).as_secs() >= startup_limit {
-                            trigger_reconnect = Some("Stream startup timed out");
-                        }
+                if let Some((mut t, hls_url)) = trigger_hls_fallback {
+                    mgr.push_log("No decodable audio on MPEG-TS; switching this channel to HLS (once)");
+                    if let Some(ref cid) = t.channel_id {
+                        let _ = mgr.db.set_channel_hls_fallback(cid, true);
                     }
+                    t.url = hls_url;
+                    t.hls_audio_fallback = true;
+                    t.default_format = "m3u8".into();
+                    let _ = mgr.play_primary(t);
+                    continue;
                 }
-            }
 
-            if let Some((mut t, hls_url)) = trigger_hls_fallback {
-                mgr.push_log("No decodable audio on MPEG-TS; switching this channel to HLS (once)");
-                if let Some(ref cid) = t.channel_id {
-                    let _ = mgr.db.set_channel_hls_fallback(cid, true);
+                if reset_reconnect_telemetry {
+                    mgr.telemetry.lock().reconnect_attempt = 0;
+                    mgr.emit_telemetry();
                 }
-                t.url = hls_url;
-                t.hls_audio_fallback = true;
-                t.default_format = "m3u8".into();
-                let _ = mgr.play_primary(t);
-                continue;
-            }
 
-            if reset_reconnect_telemetry {
-                mgr.telemetry.lock().reconnect_attempt = 0;
-                mgr.emit_telemetry();
-            }
-
-            if trigger_no_audio {
-                mgr.push_log("No decodable audio on the HLS stream either; not switching again");
-                {
-                    let mut tel = mgr.telemetry.lock();
-                    Self::apply_problem_fields(&mut tel, "unplayable", NO_AUDIO_MESSAGE);
+                if trigger_no_audio {
+                    mgr.push_log("No decodable audio on the HLS stream either; not switching again");
+                    {
+                        let mut tel = mgr.telemetry.lock();
+                        Self::apply_problem_fields(&mut tel, "unplayable", NO_AUDIO_MESSAGE);
+                    }
+                    mgr.emit_telemetry();
                 }
-                mgr.emit_telemetry();
-            }
 
-            if trigger_vo_fallback {
-                mgr.trigger_vo_fallback_restart("Video output failed to initialize");
-                continue;
-            }
+                if trigger_vo_fallback {
+                    mgr.trigger_vo_fallback_restart("Video output failed to initialize");
+                    continue;
+                }
 
-            if let Some(reason) = trigger_reconnect {
-                mgr.handle_stream_failure(reason, 0);
-                continue;
+                if let Some(reason) = trigger_reconnect {
+                    mgr.handle_stream_failure(reason, 0);
+                    continue;
+                }
             }
         });
     }
@@ -2328,6 +2356,12 @@ impl PlayerManager {
                 "Timeshift is only available on live streams".into(),
             ));
         }
+        // Before live stops: too little free space leaves live playing and says why (P4-09).
+        let ts_dir = crate::db::app_data_dir()?.join("timeshift");
+        let budget = TimeshiftBuffer::disk_budget(&ts_dir).map_err(|why| {
+            self.push_log(&format!("Timeshift could not start: {why}"));
+            AppError::Invalid(format!("Pausing live TV isn't available: {why}"))
+        })?;
 
         *self.timeshift_live_target.lock() = Some(target.clone());
         self.stop_timeshift_internal(false);
@@ -2337,8 +2371,7 @@ impl PlayerManager {
             let _ = mpv.command_async(0, &["stop"]);
         }
 
-        let ts_dir = crate::db::app_data_dir()?.join("timeshift");
-        let buf = Arc::new(TimeshiftBuffer::new(ts_dir)?);
+        let buf = Arc::new(TimeshiftBuffer::with_budget(ts_dir, budget)?);
         self.live_share.set_timeshift(Some(Arc::clone(&buf)));
 
         let stream_url = {
@@ -3367,6 +3400,25 @@ fn target_offset_ms_round(sec: f64) -> i64 {
 
 #[cfg(test)]
 mod tests {
+    /// P4-09: paused, "behind live" moves with the clock, within 2.5 s of the buffer, never back.
+    #[test]
+    fn behind_live_while_paused_follows_the_clock_within_the_buffer() {
+        use super::behind_live_while_paused as step;
+        let sec = |s: f64| Duration::from_secs_f64(s);
+        // Data arrives unevenly (0.8 s, then 1.2 s of stream per second): the counter moves 1 s a second.
+        assert_eq!(step(10.0, 10.8, sec(1.0)), 11.0);
+        assert_eq!(step(11.0, 12.0, sec(1.0)), 12.0);
+        // The stream stalls: the counter stops 2.5 s past what the buffer holds.
+        assert_eq!(step(12.0, 12.0, sec(1.0)), 13.0);
+        assert_eq!(step(14.0, 12.0, sec(1.0)), 14.5);
+        assert_eq!(step(14.5, 12.0, sec(1.0)), 14.5);
+        // A burst catches up: the counter jumps to the buffer.
+        assert_eq!(step(14.5, 20.0, sec(1.0)), 20.0);
+        // A late tick advances at most 2 s.
+        assert_eq!(step(20.0, 30.0, sec(5.0)), 30.0);
+        assert_eq!(step(20.0, 21.0, sec(5.0)), 22.0);
+    }
+
     use super::*;
 
     fn mib(v: &str) -> u64 {

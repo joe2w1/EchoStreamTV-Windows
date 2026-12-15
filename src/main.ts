@@ -525,7 +525,7 @@ async function boot(): Promise<void> {
       void toggleFullscreen();
     } else if (e.code === kb.playPause) {
       e.preventDefault();
-      void api.togglePause();
+      void api.togglePause().catch((err) => showToast(String(err).replace(/^Invalid input: /, ""), "warn"));
       wakeHud();
     } else if (e.code === kb.mute) {
       e.preventDefault();
