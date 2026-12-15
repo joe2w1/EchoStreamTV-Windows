@@ -11,7 +11,9 @@
       by more than 15% between runs).
   Every run also writes src-tauri\target\bench-latest.json.
 
-  Medians are machine-specific: compare runs on the same machine only. The first run straight
+  Medians are machine-specific: the comparison runs only on the machine that recorded the
+  baseline (its "rig" line); elsewhere (a CI runner, say) the results are recorded in
+  bench-latest.json and not compared, unless -CompareAnyRig. The first run straight
   after a compile was up to 29% slower than later runs on the reference rig, so record a
   baseline from a warm run (run the script twice, then -UpdateBaseline).
 
@@ -26,7 +28,8 @@ param(
     [switch]$UpdateBaseline,
     [double]$Threshold = 0.15,
     [double]$MinDeltaMs = 0.05,
-    [string[]]$Bench = @('parse', 'xtream', 'db', 'search', 'tails')
+    [string[]]$Bench = @('parse', 'xtream', 'db', 'search', 'tails'),
+    [switch]$CompareAnyRig
 )
 
 $ErrorActionPreference = 'Stop'
@@ -92,7 +95,14 @@ if ($UpdateBaseline -or -not (Test-Path $baselinePath)) {
     exit 0
 }
 
-$base = (Get-Content -Raw -Path $baselinePath | ConvertFrom-Json).results
+$baseDoc = Get-Content -Raw -Path $baselinePath | ConvertFrom-Json
+if ($baseDoc.rig -ne $rig -and -not $CompareAnyRig) {
+    Write-Host "The baseline was recorded on another machine ($($baseDoc.rig)); this one is $rig."
+    Write-Host "Results recorded in $latestPath, not compared ($($results.Count) benchmarks, $elapsed s)."
+    $results.GetEnumerator() | ForEach-Object { '{0,-52} {1,12:N3} ms' -f $_.Key, $_.Value } | Write-Host
+    exit 0
+}
+$base = $baseDoc.results
 $baseMap = @{}
 $base.PSObject.Properties | ForEach-Object { $baseMap[$_.Name] = [double]$_.Value }
 $regressions = 0

@@ -2891,6 +2891,14 @@ pub async fn get_player_logs(state: State<'_, AppState>) -> AppResult<Vec<String
     run_blocking_infallible(move || player.get_logs()).await
 }
 
+/// P4-17 test hook, debug builds only: `start` and `stop` the underlay sync probe (`stop`
+/// reports it); `early` (the default), `batched` or `sequential` picks how the video windows
+/// follow the main window.
+#[tauri::command]
+pub async fn debug_underlay_sync(action: String) -> AppResult<serde_json::Value> {
+    crate::player::win32_host::debug_underlay_sync(&action).map_err(AppError::Invalid)
+}
+
 /// Sprint 9 test hook (P3-09/P3-11), debug builds only: each video window's visibility and
 /// screen rect, so a test can check tiles against their cutouts.
 #[tauri::command]

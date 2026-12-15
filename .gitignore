@@ -5,3 +5,5 @@ installer/*.exe
 src-tauri/resources/libmpv-2.dll
 .DS_Store
 Thumbs.db
+e2e/.fixtures/
+e2e/.results/

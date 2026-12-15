@@ -6,7 +6,8 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
-    "tauri": "tauri"
+    "tauri": "tauri",
+    "e2e": "node e2e/journeys.mjs"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.2.0",

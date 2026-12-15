@@ -1,0 +1,70 @@
+# P4-20: unit tests, the performance journeys and the Criterion benches on Windows.
+#
+# The job fails when a journey breaks, a budget from Audit section 2.6 is exceeded, or a counter
+# or timing regresses against this runner's baseline in e2e/journey-baselines.json (baselines
+# are per machine: a runner type with no baseline is checked against the budgets only; record one
+# with `node e2e/journeys.mjs --update-baseline` on that machine and commit the file). The
+# benches compare against src-tauri/benches/bench-baseline.json only on the machine that
+# recorded it; elsewhere they are recorded in the uploaded results.
+name: journeys
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  journeys:
+    runs-on: windows-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Fetch libmpv (pinned SHA-256)
+        shell: pwsh
+        run: ./scripts/fetch-libmpv.ps1
+
+      - name: Unit tests
+        run: cargo test --manifest-path src-tauri/Cargo.toml
+
+      - name: Build the frontend
+        run: npm run build
+
+      - name: Build the app for the journeys (perf-fixtures, bundled frontend)
+        run: cargo build --profile bench --features perf-fixtures,tauri/custom-protocol --manifest-path src-tauri/Cargo.toml
+
+      - name: Generate the M fixtures
+        run: cargo run --profile bench --features perf-fixtures --manifest-path src-tauri/Cargo.toml --example gen_fixtures -- M e2e/.fixtures
+
+      - name: Journeys
+        run: node e2e/journeys.mjs
+
+      - name: Criterion benches
+        if: always()
+        shell: pwsh
+        run: ./scripts/bench.ps1
+
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: journeys-and-benches
+          path: |
+            e2e/.results/
+            src-tauri/target/bench-latest.json
+            src-tauri/target/bench-tails.json

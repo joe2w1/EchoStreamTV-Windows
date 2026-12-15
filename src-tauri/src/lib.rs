@@ -271,6 +271,14 @@ pub fn run() {
     spawn_deadlock_detector();
 
     let installer_setup_mode = std::env::args().any(|a| a == "--installer-setup");
+    // P4-18: an installer that launches the account wizard over a library that already has
+    // accounts (an upgrade by an installer without the upgrade check) has nothing to set up:
+    // exit before any window opens, so the installer carries on at once.
+    if installer_setup_mode
+        && app_data_dir().is_ok_and(|dir| crate::db::sqlite::library_has_sources(&dir.join("echostream.db")))
+    {
+        return;
+    }
 
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
@@ -380,6 +388,7 @@ pub fn run() {
             commands::get_player_logs,
             commands::debug_force_vo_fallback,
             commands::debug_video_windows,
+            commands::debug_underlay_sync,
             commands::debug_live_share,
             commands::debug_mpv_property,
             commands::debug_panic,

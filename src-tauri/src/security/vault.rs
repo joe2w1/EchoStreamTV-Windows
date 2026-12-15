@@ -2,6 +2,7 @@ use crate::error::{AppError, AppResult};
 use crate::models::{M3uCredentials, SourceCredentials, XtreamCredentials};
 
 #[cfg(windows)]
+#[cfg_attr(feature = "perf-fixtures", allow(dead_code))]
 mod win_impl {
     use super::*;
     use std::ffi::c_void;
@@ -193,7 +194,45 @@ mod win_impl {
     }
 }
 
-pub use win_impl::{delete_secret, dpapi_decrypt, dpapi_encrypt, load_secret, store_secret};
+/// Benchmark and journey builds (feature `perf-fixtures`, P2-01, P4-20) never touch the
+/// Credential Manager: each secret is a DPAPI file in the profile's own `vault` folder, so a
+/// throwaway profile takes its secrets (an account's URL, the PIN) with it.
+#[cfg(feature = "perf-fixtures")]
+mod profile_impl {
+    use super::*;
+
+    fn path(key: &str) -> AppResult<std::path::PathBuf> {
+        let dir = crate::db::app_data_dir()?.join("vault");
+        std::fs::create_dir_all(&dir)?;
+        Ok(dir.join(format!("{}.dpapi", key.replace(['/', '\\', ':'], "_"))))
+    }
+
+    pub fn store_secret(key: &str, plaintext: &[u8]) -> AppResult<()> {
+        std::fs::write(path(key)?, win_impl::dpapi_encrypt(plaintext)?)?;
+        Ok(())
+    }
+
+    pub fn load_secret(key: &str) -> AppResult<Option<Vec<u8>>> {
+        match std::fs::read(path(key)?) {
+            Ok(blob) => Ok(Some(win_impl::dpapi_decrypt(&blob)?)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    pub fn delete_secret(key: &str) -> AppResult<()> {
+        match std::fs::remove_file(path(key)?) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+            _ => Ok(()),
+        }
+    }
+}
+
+pub use win_impl::{dpapi_decrypt, dpapi_encrypt};
+#[cfg(not(feature = "perf-fixtures"))]
+pub use win_impl::{delete_secret, load_secret, store_secret};
+#[cfg(feature = "perf-fixtures")]
+pub use profile_impl::{delete_secret, load_secret, store_secret};
 
 pub struct ZeroizingSourceCredentials(SourceCredentials);
 
@@ -274,16 +313,21 @@ fn get_db_aes_key() -> AppResult<&'static [u8; 32]> {
         return Ok(k);
     }
     // Benchmark builds (feature `perf-fixtures`, P2-01) never touch the Credential Manager: they
-    // use a random key that is never stored, and refuse to run without the opt-in variable.
+    // use a key that is never stored, and refuse to run without the opt-in variable. A 64-digit
+    // hex value is that key (the journeys relaunch the app on one profile, P4-20); any other value
+    // gets a random one.
     #[cfg(feature = "perf-fixtures")]
     {
-        if std::env::var_os("ECHOSTREAM_EPHEMERAL_DB_KEY").is_none() {
+        let Some(opt_in) = std::env::var_os("ECHOSTREAM_EPHEMERAL_DB_KEY") else {
             return Err(AppError::Security(
                 "perf-fixtures build: set ECHOSTREAM_EPHEMERAL_DB_KEY=1 (the Credential Manager is never used)".into(),
             ));
-        }
-        let mut arr = [0u8; 32];
-        rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut arr);
+        };
+        let arr = parse_hex_key(&opt_in.to_string_lossy()).unwrap_or_else(|| {
+            let mut arr = [0u8; 32];
+            rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut arr);
+            arr
+        });
         let _ = DB_AES_KEY.set(arr);
         return Ok(DB_AES_KEY.get().expect("DB_AES_KEY initialized"));
     }
@@ -294,6 +338,20 @@ fn get_db_aes_key() -> AppResult<&'static [u8; 32]> {
     )?;
     let _ = DB_AES_KEY.set(key);
     Ok(DB_AES_KEY.get().expect("DB_AES_KEY initialized"))
+}
+
+/// 64 hex digits as a 32-byte key; anything else is None.
+#[cfg_attr(not(feature = "perf-fixtures"), allow(dead_code))]
+fn parse_hex_key(s: &str) -> Option<[u8; 32]> {
+    let s = s.trim();
+    if s.len() != 64 || !s.is_ascii() {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (i, byte) in out.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&s[2 * i..2 * i + 2], 16).ok()?;
+    }
+    Some(out)
 }
 
 const DB_AES_KEY_NAME: &str = "db_aes_key";
@@ -433,6 +491,16 @@ pub fn decrypt_db_secret(blob: &[u8]) -> AppResult<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_benchmark_key_is_exactly_64_hex_digits() {
+        let k = parse_hex_key(&"0f".repeat(32)).expect("64 hex digits");
+        assert_eq!(k, [0x0f; 32]);
+        assert_eq!(parse_hex_key(&format!(" {} ", "AB".repeat(32))), Some([0xab; 32]));
+        for bad in ["1", "", &"0f".repeat(31), &"0f".repeat(33), &"zz".repeat(32), &"é".repeat(32)] {
+            assert_eq!(parse_hex_key(bad), None, "{bad:?}");
+        }
+    }
 
     #[test]
     fn dpapi_and_credential_manager_roundtrip() {
