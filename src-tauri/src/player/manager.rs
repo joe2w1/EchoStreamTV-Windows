@@ -314,10 +314,10 @@ impl Default for TileRuntimeState {
             label: String::new(),
             is_problem: false,
             rect: VideoRect {
-                x: 0,
-                y: 0,
-                width: 320,
-                height: 180,
+                x: 0.0,
+                y: 0.0,
+                width: 320.0,
+                height: 180.0,
             },
             url: String::new(),
             user_agent: String::new(),
@@ -2710,6 +2710,7 @@ impl PlayerManager {
                 status: s.status.clone(),
                 label: s.label.clone(),
                 is_problem: s.is_problem,
+                video_visible: self.host_pool.tile_visible(index),
             })
             .collect()
     }
@@ -2839,6 +2840,8 @@ impl PlayerManager {
         let Some(hwnd) = self.host_pool.ensure_tile_hwnd(index, rect) else {
             return Err(AppError::Player("Could not create Multi-View tile HWND".into()));
         };
+        // The window is shown now: tell the page, so it opens the tile's cutout (P3-09).
+        self.emit_multiview_status();
         let active_audio = *self.active_audio_tile.lock();
         let muted = index != active_audio;
 
@@ -3185,6 +3188,11 @@ impl PlayerManager {
         }
     }
 
+    /// Debug test hook: where the video windows are (`debug_video_windows`).
+    pub fn debug_host_snapshot(&self) -> crate::player::win32_host::HostSnapshot {
+        self.host_pool.debug_snapshot()
+    }
+
     pub fn stop_multiview(self: &Arc<Self>) {
         for i in 0..MAX_MULTIVIEW_TILES {
             self.host_pool.set_tile_rendering_active(i, false);
@@ -3200,6 +3208,9 @@ impl PlayerManager {
         }
         self.host_pool.hide_all_tiles();
         self.emit_multiview_status();
+        // P3-09: the page keeps no tile it did not see stop (leaving the view, or a minimize
+        // that the backend handles on its own); it restores from the saved state.
+        let _ = self.app.emit("multiview-stopped", ());
     }
 
     pub fn shutdown_mpv_instances(&self) {
