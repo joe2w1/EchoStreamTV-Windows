@@ -315,6 +315,8 @@ export const api = {
     listen<CatalogUpdated>("catalog-updated", (ev) => cb(ev.payload)),
   onMultiviewStatus: (cb: (slots: MultiViewSlotStatusInfo[]) => void): Promise<UnlistenFn> =>
     listen<MultiViewSlotStatusInfo[]>("multiview-status", (ev) => cb(ev.payload)),
+  /** P3-09: the backend stopped every tile (leaving Multi-View, Stop All, or a minimize). */
+  onMultiviewStopped: (cb: () => void): Promise<UnlistenFn> => listen("multiview-stopped", () => cb()),
 
   win: () => getCurrentWindow(),
 };

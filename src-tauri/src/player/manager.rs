@@ -314,10 +314,10 @@ impl Default for TileRuntimeState {
             label: String::new(),
             is_problem: false,
             rect: VideoRect {
-                x: 0,
-                y: 0,
-                width: 320,
-                height: 180,
+                x: 0.0,
+                y: 0.0,
+                width: 320.0,
+                height: 180.0,
             },
             url: String::new(),
             user_agent: String::new(),
@@ -440,6 +440,14 @@ fn reconfig_counts_as_progress(state: &str) -> bool {
 /// Prefer snapshotting what you need into locals and dropping the guard before taking the next
 /// lock. Remember that in Rust 2021 a guard created in an `if let`/`while let`/`match` condition
 /// lives until the end of the whole statement, body included.
+/// Debug builds only: `ECHOSTREAM_DEBUG_ZAP_SYNC_WAIT=1` restores the pre-P3-23 zap (always
+/// a synchronous video-window sync, always a full Multi-View stop, a synchronous unpause of the
+/// previous stream), for before/after runs.
+fn debug_zap_sync_wait() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| cfg!(debug_assertions) && std::env::var_os("ECHOSTREAM_DEBUG_ZAP_SYNC_WAIT").is_some())
+}
+
 pub struct PlayerManager {
     app: AppHandle,
     db: Arc<Database>,
@@ -972,11 +980,32 @@ impl PlayerManager {
     }
 
     pub fn play_primary(self: &Arc<Self>, target: PlayTarget) -> AppResult<()> {
+        // P3-23: entry to return, with where a zap's time goes.
+        let perf = tracing::info_span!(
+            "perf.zap_play",
+            mv_stop_ms = tracing::field::Empty,
+            sync_ms = tracing::field::Empty,
+            sync = tracing::field::Empty,
+            ts_ms = tracing::field::Empty,
+            settings_ms = tracing::field::Empty,
+            state_ms = tracing::field::Empty,
+            stop_prev_ms = tracing::field::Empty,
+            emit_ms = tracing::field::Empty,
+            queue_ms = tracing::field::Empty
+        );
+        let ms = |t: Instant| (t.elapsed().as_secs_f64() * 1e6).round() / 1e3;
         self.push_log(&format!("play_primary: '{}' (live={})", target.title, target.is_live));
+        let t_mv = Instant::now();
         self.stop_multiview();
+        perf.record("mv_stop_ms", ms(t_mv));
+        let t_ts = Instant::now();
         self.stop_timeshift_internal(true);
+        perf.record("ts_ms", ms(t_ts));
         let gen = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
-        let settings = match self.db.get_playback_settings() {
+        let t_settings = Instant::now();
+        let settings_res = self.db.get_playback_settings();
+        perf.record("settings_ms", ms(t_settings));
+        let settings = match settings_res {
             Ok(s) => s,
             Err(e) => {
                 self.push_log(&format!("play_primary failed reading playback settings: {e}"));
@@ -989,8 +1018,17 @@ impl PlayerManager {
             return Err(err);
         };
         self.host_pool.set_primary_visible(true);
-        self.host_pool.sync_primary_now();
+        let t_sync = Instant::now();
+        let how = if debug_zap_sync_wait() {
+            self.host_pool.sync_primary_now();
+            "wait"
+        } else {
+            self.host_pool.sync_primary_for_play()
+        };
+        perf.record("sync_ms", ms(t_sync));
+        perf.record("sync", how);
 
+        let t_state = Instant::now();
         let wait_ms = {
             let mut st = self.state.lock();
             let now = Instant::now();
@@ -1033,13 +1071,24 @@ impl PlayerManager {
             st.tls_cert_error = false;
             gap_ms
         };
+        perf.record("state_ms", ms(t_state));
 
-        // Stop active stream immediately outside the mutex
+        // Stop active stream immediately outside the mutex. P3-23: both are queued on the core
+        // (mpv_command_async) rather than waited for: a synchronous property set waits until
+        // the core is free, and while it is still opening the previous stream that took
+        // 100-140 ms per zap. The core runs queued commands in order, before the next loadfile.
+        let t_prev = Instant::now();
         let prev_mpv = self.primary_mpv.lock().as_ref().map(Arc::clone);
         if let Some(mpv) = prev_mpv {
-            let _ = mpv.set_property_flag("pause", false);
+            if debug_zap_sync_wait() {
+                let _ = mpv.set_property_flag("pause", false);
+            } else {
+                let _ = mpv.command_async(0, &["set", "pause", "no"]);
+            }
             let _ = mpv.command_async(0, &["stop"]);
         }
+        perf.record("stop_prev_ms", ms(t_prev));
+        let t_emit = Instant::now();
 
         {
             let mut tel = self.telemetry.lock();
@@ -1075,8 +1124,12 @@ impl PlayerManager {
             tel.timeshift_behind_live_sec = 0.0;
         }
         self.emit_telemetry();
+        perf.record("emit_ms", ms(t_emit));
 
-        if !self.queue_start(gen, Duration::from_millis(wait_ms), hwnd, target, settings) {
+        let t_queue = Instant::now();
+        let queued = self.queue_start(gen, Duration::from_millis(wait_ms), hwnd, target, settings);
+        perf.record("queue_ms", ms(t_queue));
+        if !queued {
             return Err(AppError::Player("Player is shutting down".into()));
         }
         Ok(())
@@ -2710,6 +2763,7 @@ impl PlayerManager {
                 status: s.status.clone(),
                 label: s.label.clone(),
                 is_problem: s.is_problem,
+                video_visible: self.host_pool.tile_visible(index),
             })
             .collect()
     }
@@ -2839,6 +2893,8 @@ impl PlayerManager {
         let Some(hwnd) = self.host_pool.ensure_tile_hwnd(index, rect) else {
             return Err(AppError::Player("Could not create Multi-View tile HWND".into()));
         };
+        // The window is shown now: tell the page, so it opens the tile's cutout (P3-09).
+        self.emit_multiview_status();
         let active_audio = *self.active_audio_tile.lock();
         let muted = index != active_audio;
 
@@ -3185,7 +3241,24 @@ impl PlayerManager {
         }
     }
 
+    /// Debug test hook: where the video windows are (`debug_video_windows`).
+    pub fn debug_host_snapshot(&self) -> crate::player::win32_host::HostSnapshot {
+        self.host_pool.debug_snapshot()
+    }
+
+    /// Any tile with a core, a channel, a status or a shown window.
+    fn multiview_active(&self) -> bool {
+        self.multiview_mpvs.lock().iter().any(Option::is_some)
+            || self.multiview_slots.lock().iter().any(|s| s.channel_id.is_some() || s.status != "EMPTY")
+            || (0..MAX_MULTIVIEW_TILES).any(|i| self.host_pool.tile_visible(i))
+    }
+
     pub fn stop_multiview(self: &Arc<Self>) {
+        // P3-23: every zap stops Multi-View; with nothing running there is nothing to hide, so
+        // skip the synchronous UI-thread round trip and the event.
+        if !self.multiview_active() && !debug_zap_sync_wait() {
+            return;
+        }
         for i in 0..MAX_MULTIVIEW_TILES {
             self.host_pool.set_tile_rendering_active(i, false);
             self.destroy_tile(i);
@@ -3200,6 +3273,9 @@ impl PlayerManager {
         }
         self.host_pool.hide_all_tiles();
         self.emit_multiview_status();
+        // P3-09: the page keeps no tile it did not see stop (leaving the view, or a minimize
+        // that the backend handles on its own); it restores from the saved state.
+        let _ = self.app.emit("multiview-stopped", ());
     }
 
     pub fn shutdown_mpv_instances(&self) {

@@ -2639,6 +2639,19 @@ pub async fn get_player_logs(state: State<'_, AppState>) -> AppResult<Vec<String
     run_blocking_infallible(move || player.get_logs()).await
 }
 
+/// Sprint 9 test hook (P3-09/P3-11), debug builds only: each video window's visibility and
+/// screen rect, so a test can check tiles against their cutouts.
+#[tauri::command]
+pub async fn debug_video_windows(
+    state: State<'_, AppState>,
+) -> AppResult<crate::player::win32_host::HostSnapshot> {
+    if !cfg!(debug_assertions) {
+        return Err(AppError::Invalid("debug_video_windows is only available in debug builds".into()));
+    }
+    let player = Arc::clone(&state.player);
+    run_blocking_infallible(move || player.debug_host_snapshot()).await
+}
+
 /// Sprint 0 repro hook (P1-02). Debug builds only; returns immediately and runs
 /// the fallback on its own named thread, like the watchdog would.
 #[tauri::command]
@@ -3325,8 +3338,29 @@ pub async fn reset_unreadable_vault_key() -> AppResult<()> {
     run_blocking(crate::security::vault::reset_unreadable_db_key).await
 }
 
+/// Test hook (debug builds only): `ECHOSTREAM_DEBUG_FAIL_SETTINGS_BUNDLE=N` makes the first N
+/// `get_settings_bundle` calls fail, so the boot error screen and its Retry can be tested (P3-17).
+fn debug_fail_settings_bundle() -> bool {
+    if !cfg!(debug_assertions) {
+        return false;
+    }
+    static FAILED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let Some(n) = std::env::var("ECHOSTREAM_DEBUG_FAIL_SETTINGS_BUNDLE")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+    else {
+        return false;
+    };
+    FAILED.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < n
+}
+
 #[tauri::command]
 pub async fn get_settings_bundle(state: State<'_, AppState>) -> AppResult<SettingsBundle> {
+    if debug_fail_settings_bundle() {
+        return Err(AppError::Invalid(
+            "debug: settings bundle failure (ECHOSTREAM_DEBUG_FAIL_SETTINGS_BUNDLE)".into(),
+        ));
+    }
     let db = Arc::clone(&state.db);
     let zap_book = Arc::clone(&state.zap_book);
     run_blocking(move || {

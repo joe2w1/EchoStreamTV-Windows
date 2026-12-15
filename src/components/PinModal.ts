@@ -2,25 +2,30 @@ import { api } from "../api/tauri";
 import { store } from "../state/store";
 import { el, showToast } from "../utils/dom";
 
-export function promptParentalPin(
+/**
+ * Asks for the parental PIN when one is set and the scope is not already unlocked. Resolves
+ * `false` when the PIN status can't be read (P3-17: it used to hang), so callers fail closed.
+ */
+export async function promptParentalPin(
   reason: string,
   opts?: { scope?: string; channelId?: string; forcePrompt?: boolean },
 ): Promise<boolean> {
-  return new Promise(async (resolve) => {
-    const status = await api.getParentalStatus();
-    if (!status.isSet) {
-      resolve(true);
-      return;
-    }
+  let status: Awaited<ReturnType<typeof api.getParentalStatus>>;
+  try {
+    status = await api.getParentalStatus();
+  } catch (err) {
+    console.error("Parental PIN status unavailable:", err);
+    return false;
+  }
+  if (!status.isSet) return true;
 
-    if (!opts?.forcePrompt) {
-      const unlocked = await api.isParentalUnlocked(opts?.scope, opts?.channelId);
-      if (unlocked) {
-        resolve(true);
-        return;
-      }
-    }
+  if (!opts?.forcePrompt) {
+    // An unreadable unlock state shows the prompt rather than letting the content through.
+    const unlocked = await api.isParentalUnlocked(opts?.scope, opts?.channelId).catch(() => false);
+    if (unlocked) return true;
+  }
 
+  return new Promise<boolean>((resolve) => {
     const backdrop = el("div", "modal-backdrop");
     const card = el("div", "modal-card glass-panel");
     card.style.width = "min(400px, 92vw)";
@@ -52,11 +57,14 @@ export function promptParentalPin(
 
     cancelBtn.onclick = () => close(false);
     okBtn.onclick = async () => {
-      const res = await api.verifyParentalPin(
-        input.value.trim(),
-        opts?.scope,
-        opts?.channelId,
-      );
+      let res: Awaited<ReturnType<typeof api.verifyParentalPin>>;
+      try {
+        res = await api.verifyParentalPin(input.value.trim(), opts?.scope, opts?.channelId);
+      } catch (err) {
+        errEl.textContent = "The PIN could not be checked. Try again.";
+        console.error("Parental PIN check failed:", err);
+        return;
+      }
       if (res.ok) {
         close(true);
       } else if (res.lockedOut) {

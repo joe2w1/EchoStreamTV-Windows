@@ -1,5 +1,6 @@
 import { api } from "../api/tauri";
 import logoIcon from "../assets/logo-icon.png";
+import { openSettingsDrawer } from "../state/navigation";
 import { store } from "../state/store";
 import { earliestExpiringSource, expiryBadgeText } from "../utils/accountExpiry";
 import { el } from "../utils/dom";
@@ -28,7 +29,22 @@ export function createTitleBar(onToggleFullscreen: () => void): HTMLElement {
   const controls = el("div", "titlebar-controls");
   const fsBtn = el("button", "win-btn", "⛶");
   fsBtn.title = "Fullscreen (F)";
+  fsBtn.setAttribute("aria-pressed", "false");
   fsBtn.onclick = onToggleFullscreen;
+
+  // P3-19: in fullscreen the bar is not a window-drag area, and the button shows the state.
+  let lastFullscreen: boolean | null = null;
+  const syncFullscreen = (fullscreen: boolean) => {
+    if (fullscreen === lastFullscreen) return;
+    lastFullscreen = fullscreen;
+    for (const node of [bar, left]) {
+      if (fullscreen) node.removeAttribute("data-tauri-drag-region");
+      else node.setAttribute("data-tauri-drag-region", "");
+    }
+    fsBtn.title = fullscreen ? "Exit fullscreen (F / Esc)" : "Fullscreen (F)";
+    fsBtn.setAttribute("aria-pressed", String(fullscreen));
+  };
+  store.subscribe((s) => syncFullscreen(s.fullscreen), ["fullscreen"]);
 
   const minBtn = el("button", "win-btn", "—");
   minBtn.title = "Minimize";
@@ -68,9 +84,7 @@ export function createTitleBar(onToggleFullscreen: () => void): HTMLElement {
       expiryBadge.textContent = expiryBadgeText(expiring.expiryEpoch);
       expiryBadge.classList.remove("hidden");
       expiryBadge.onclick = () =>
-        openAccountExpiryModal(expiring, () =>
-          store.set({ drawerOpen: true, settingsTab: "account" })
-        );
+        openAccountExpiryModal(expiring, () => void openSettingsDrawer("account"));
     } else {
       expiryBadge.classList.add("hidden");
       expiryBadge.onclick = null;

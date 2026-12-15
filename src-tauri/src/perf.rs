@@ -7,13 +7,15 @@
 //! `perf.epg_window` (Audit section 2.6); start-up adds `perf.db_open`, `perf.migration` (one per
 //! schema step that runs, field `version`) and `perf.dvr_reconcile` (P2-21); every per-channel
 //! guide call to a provider adds `perf.epg_fallback` with `in_flight`, the calls running then (P3-08).
+//! `perf.zap_play` is `PlayerManager::play_primary`, with `mv_stop_ms`, `sync_ms` and `sync`
+//! (how the video window was placed: `skip`, `post` or `wait`) recorded as it runs (P3-23).
 
 use std::io::Write;
 use std::time::Instant;
 
 use parking_lot::Mutex;
 use tracing::field::{Field, Visit};
-use tracing::span::{Attributes, Id};
+use tracing::span::{Attributes, Id, Record};
 use tracing::Subscriber;
 use tracing_subscriber::layer::{Context, Layer};
 use tracing_subscriber::prelude::*;
@@ -28,6 +30,9 @@ impl Visit for Fields<'_> {
         self.0.insert(f.name().into(), v.into());
     }
     fn record_u64(&mut self, f: &Field, v: u64) {
+        self.0.insert(f.name().into(), v.into());
+    }
+    fn record_f64(&mut self, f: &Field, v: f64) {
         self.0.insert(f.name().into(), v.into());
     }
     fn record_bool(&mut self, f: &Field, v: bool) {
@@ -54,6 +59,15 @@ impl<S: Subscriber + for<'a> LookupSpan<'a>> Layer<S> for PerfLayer {
         attrs.record(&mut Fields(&mut fields));
         if let Some(span) = ctx.span(id) {
             span.extensions_mut().insert(Started(Instant::now(), fields));
+        }
+    }
+
+    /// Fields recorded after the span opened (`span.record(...)`) join its line.
+    fn on_record(&self, id: &Id, values: &Record<'_>, ctx: Context<'_, S>) {
+        let Some(span) = ctx.span(id) else { return };
+        let mut ext = span.extensions_mut();
+        if let Some(Started(_, fields)) = ext.get_mut::<Started>() {
+            values.record(&mut Fields(fields));
         }
     }
 
@@ -160,4 +174,40 @@ pub fn init() {
     let path = dir.join(format!("perf-{}.jsonl", chrono::Local::now().format("%Y-%m-%d")));
     let Ok(file) = std::fs::OpenOptions::new().create(true).append(true).open(path) else { return };
     let _ = tracing_subscriber::registry().with(PerfLayer { out: Mutex::new(file) }).try_init();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// P3-23: a field recorded after the span opened is written with the span's line.
+    #[test]
+    fn fields_recorded_later_join_the_line() {
+        let path = std::env::temp_dir().join(format!("echostream-perf-test-{}.jsonl", std::process::id()));
+        let file = std::fs::File::create(&path).unwrap();
+        let sub = tracing_subscriber::registry().with(PerfLayer { out: Mutex::new(file) });
+        tracing::subscriber::with_default(sub, || {
+            let span = tracing::info_span!(
+                "perf.test_record",
+                early = 1u64,
+                late_ms = tracing::field::Empty,
+                how = tracing::field::Empty
+            );
+            span.record("late_ms", 2.5f64);
+            span.record("how", "skip");
+            drop(span);
+            // Not a perf span: no line.
+            drop(tracing::info_span!("other.span", x = 1u64));
+        });
+        let text = std::fs::read_to_string(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        let lines: Vec<serde_json::Value> = text.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        assert_eq!(lines.len(), 1, "{text}");
+        let l = &lines[0];
+        assert_eq!(l["span"], "perf.test_record");
+        assert_eq!(l["early"], 1);
+        assert_eq!(l["late_ms"], 2.5);
+        assert_eq!(l["how"], "skip");
+        assert!(l["ms"].is_number());
+    }
 }

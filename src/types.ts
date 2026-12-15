@@ -479,6 +479,8 @@ export interface MultiViewSlotStatusInfo {
   status: MultiViewSlotStatus;
   label: string;
   isProblem: boolean;
+  /** The tile's video window is shown (P3-09); only such a tile gets a cutout. */
+  videoVisible?: boolean;
 }
 
 export interface MultiViewPersistedState {

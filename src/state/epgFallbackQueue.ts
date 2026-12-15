@@ -23,7 +23,8 @@ export interface FallbackRequest {
   toMs?: number;
 }
 
-export type FallbackOwner = "guide" | "quick-guide";
+/** `banner`: the bottom banner's now/next line during live playback (P3-13). */
+export type FallbackOwner = "guide" | "quick-guide" | "banner";
 
 /** Called for an answer (`programs`) or a failure (`null`) to a channel the owner still shows. */
 export type FallbackListener = (req: FallbackRequest, programs: EpgProgram[] | null) => void;

@@ -2,6 +2,7 @@ import { api } from "../api/tauri";
 import { store, type AppStoreState } from "../state/store";
 import type { ChannelItem, EpgProgram, LiveSortMode } from "../types";
 import { clear, el, formatTime, showToast } from "../utils/dom";
+import { promptDialog } from "./Dialog";
 import { promptParentalPin } from "./PinModal";
 import { cachedFallback, inViewFirst, onFallback, wantFallbacks, type FallbackRequest } from "../state/epgFallbackQueue";
 
@@ -674,14 +675,18 @@ export function createQuickGuide(
       await api.saveChannelEdit({ channelRef: ch.channelRef, isFavorite: nextFav });
     });
     addItem("✎ Rename Channel", async () => {
-      const next = window.prompt("Custom channel name (leave blank to reset):", ch.customName ?? ch.displayName);
+      const next = await promptDialog({
+        title: "Rename channel",
+        label: "Custom channel name (leave blank to reset)",
+        value: ch.customName ?? ch.displayName,
+      });
       if (next !== null) {
         const trimmed = next.trim();
         store.patchChannelEdit(ch.channelRef, {
           customName: trimmed || null,
           displayName: trimmed || ch.providerName || ch.displayName,
         });
-        await api.saveChannelEdit({ channelRef: ch.channelRef, customName: next });
+        await api.saveChannelEdit({ channelRef: ch.channelRef, customName: trimmed });
       }
     });
     addItem("👁 Hide Channel", async () => {
@@ -733,7 +738,8 @@ export function createQuickGuide(
     activeMenu = menu;
     document.body.appendChild(menu);
 
-    const topMin = store.get().fullscreen ? 8 : 44;
+    // Below the title bar, which is on screen whenever menus are (P3-19).
+    const topMin = 44;
     const pad = 8;
     menu.style.maxHeight = `${Math.max(120, window.innerHeight - topMin - pad)}px`;
     menu.style.overflowY = "auto";

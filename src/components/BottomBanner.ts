@@ -1,5 +1,7 @@
 import { api } from "../api/tauri";
-import { store } from "../state/store";
+import { formatKeyCode } from "../state/shortcuts";
+import { cachedFallback, onFallback, wantFallbacks } from "../state/epgFallbackQueue";
+import { store, type AppStoreState } from "../state/store";
 import { vodContinuity } from "../state/vodContinuity";
 import type { ChannelItem, EpgProgram } from "../types";
 import { clear, el, formatDurationSec, formatTime, showToast } from "../utils/dom";
@@ -129,11 +131,13 @@ function ensureRecPulseStyle(): void {
   const style = document.createElement("style");
   style.id = "echostream-rec-pulse-style";
   style.textContent = `
+    /* P3-20: opacity only (a box-shadow animation repaints every frame); the glow is static. */
     @keyframes echoRecPulse {
-      0%, 100% { opacity: 1; box-shadow: 0 0 8px rgba(255, 69, 88, 0.55); }
-      50% { opacity: 0.6; box-shadow: 0 0 2px rgba(255, 69, 88, 0.25); }
+      0%, 100% { opacity: 1; }
+      50% { opacity: 0.6; }
     }
     .rec-pill-pulse {
+      box-shadow: 0 0 6px rgba(255, 69, 88, 0.45);
       animation: echoRecPulse 1.5s ease-in-out infinite;
     }
   `;
@@ -177,7 +181,8 @@ export function createBottomBanner(
   const track = el("div", "progress-track");
   track.style.marginTop = "6px";
   const fill = el("div", "progress-fill");
-  fill.style.width = "0%";
+  // P3-12/P3-20: progress is drawn with transform: scaleX (composited, no layout).
+  fill.style.transform = "scaleX(0)";
   track.appendChild(fill);
   infoCol.append(titleRow, subEl, track);
 
@@ -262,8 +267,7 @@ export function createBottomBanner(
     window.setTimeout(() => cancel.focus(), 20);
   };
 
-  const stopVodBtn = el("button", "btn-danger hidden", "⏹ Stop (S)");
-  stopVodBtn.title = "Stop VOD and return to details (Esc / S)";
+  const stopVodBtn = el("button", "btn-danger hidden", "⏹ Stop");
   stopVodBtn.onclick = () => onStopVod?.();
 
   const nextEpBtn = el("button", "btn-primary hidden", "⏭ Next Episode");
@@ -292,6 +296,17 @@ export function createBottomBanner(
   volRange.value = "100";
   volRange.style.width = "80px";
   volRange.oninput = () => api.setVolume(Number(volRange.value));
+  // P3-12: telemetry never moves the slider while the user holds or focuses it.
+  let volDragging = false;
+  volRange.addEventListener("pointerdown", () => {
+    volDragging = true;
+  });
+  window.addEventListener("pointerup", () => {
+    volDragging = false;
+  });
+  window.addEventListener("pointercancel", () => {
+    volDragging = false;
+  });
 
   const tracksBtn = el("button", "btn-glass", "Tracks");
   tracksBtn.onclick = () => openTrackPickerModal();
@@ -336,6 +351,11 @@ export function createBottomBanner(
     const session = vodContinuity.getActiveSession();
     const isVod = session !== null;
     stopVodBtn.classList.toggle("hidden", !isVod);
+    if (isVod) {
+      const key = formatKeyCode(store.get().keybindings.stopVod);
+      stopVodBtn.textContent = `⏹ Stop (${key})`;
+      stopVodBtn.title = `Stop VOD and return to details (Esc / ${key})`;
+    }
 
     if (!session || session.kind !== "episode") {
       lastVodEpisodeKey = "";
@@ -377,17 +397,24 @@ export function createBottomBanner(
     syncVodButtons();
   });
 
+  // P3-12: telemetry arrives several times a second; the DOM is written only when a value changes.
+  const setText = (node: HTMLElement, text: string) => {
+    if (node.textContent !== text) node.textContent = text;
+  };
+  let lastFillScale = -1;
+  let lastVolume = -1;
+
   const renderBanner = () => {
     syncVodButtons();
     const s = store.get();
     const t = s.telemetry;
     const nowMs = Date.now();
 
-    titleEl.textContent = t.title || "EchoStreamTV Ready";
+    setText(titleEl, t.title || "EchoStreamTV Ready");
     recBadge.classList.toggle("hidden", !t.isRecordingChannel);
 
     if (t.timeshiftActive && !t.isCatchup) {
-      timeshiftBadge.textContent = `⏸ Timeshift (-${formatDurationSec(t.timeshiftBehindLiveSec)})`;
+      setText(timeshiftBadge, `⏸ Timeshift (-${formatDurationSec(t.timeshiftBehindLiveSec)})`);
       timeshiftBadge.classList.remove("hidden");
     } else {
       timeshiftBadge.classList.add("hidden");
@@ -416,43 +443,54 @@ export function createBottomBanner(
       // The backend already appends the long hint to errorMessage (with_problem_hint), so only
       // add it here for messages that lack it, or it shows twice.
       const needsHint = t.problemHint && !t.errorMessage.includes(t.problemHint);
-      subEl.textContent = `${t.errorMessage}${needsHint ? " — " + t.problemHint : ""}`;
+      setText(subEl, `${t.errorMessage}${needsHint ? " — " + t.problemHint : ""}`);
       pct = t.duration > 0 ? Math.min(100, (t.timePos / t.duration) * 100) : 0;
     } else if (t.isCatchup) {
       const totalDur =
         t.catchupStopMs > t.catchupStartMs
           ? (t.catchupStopMs - t.catchupStartMs) / 1000
           : Math.max(1, t.duration);
-      subEl.textContent = `↺ Catch-Up · ${formatDurationSec(t.catchupOffsetSec)} / ${formatDurationSec(totalDur)}`;
+      setText(subEl, `↺ Catch-Up · ${formatDurationSec(t.catchupOffsetSec)} / ${formatDurationSec(totalDur)}`);
       pct = totalDur > 0 ? Math.max(0, Math.min(100, (t.catchupOffsetSec / totalDur) * 100)) : 0;
     } else if (t.timeshiftActive) {
       const buf = Math.max(0, t.timeshiftBufferedSec);
       const posInBuf = Math.max(0, buf - t.timeshiftBehindLiveSec);
-      subEl.textContent = `Timeshift · Buffered ${formatDurationSec(buf)} (${formatDurationSec(t.timeshiftBehindLiveSec)} behind live)`;
+      setText(subEl, `Timeshift · Buffered ${formatDurationSec(buf)} (${formatDurationSec(t.timeshiftBehindLiveSec)} behind live)`);
       pct = buf > 0 ? Math.max(0, Math.min(100, (posInBuf / buf) * 100)) : 0;
     } else if (t.duration > 0) {
-      subEl.textContent = `${formatDurationSec(t.timePos)} / ${formatDurationSec(t.duration)}`;
+      setText(subEl, `${formatDurationSec(t.timePos)} / ${formatDurationSec(t.duration)}`);
       pct = Math.min(100, (t.timePos / t.duration) * 100);
     } else if (t.state === "playing" || t.state === "paused") {
       if (liveNowProg) {
-        subEl.textContent = `${liveNowProg.title} (${formatTime(liveNowStartMs)}–${formatTime(liveNowStopMs)})${
-          liveNextProg ? ` · Next: ${liveNextProg.title} (${formatTime(liveNextStartMs)})` : ""
-        }`;
+        setText(
+          subEl,
+          `${liveNowProg.title} (${formatTime(liveNowStartMs)}–${formatTime(liveNowStopMs)})${
+            liveNextProg ? ` · Next: ${liveNextProg.title} (${formatTime(liveNextStartMs)})` : ""
+          }`
+        );
         const dur = Math.max(1, liveNowStopMs - liveNowStartMs);
         pct = Math.max(0, Math.min(100, ((nowMs - liveNowStartMs) / dur) * 100));
       } else if (liveNextProg) {
-        subEl.textContent = `Live Stream · Next: ${liveNextProg.title} (${formatTime(liveNextStartMs)})`;
+        setText(subEl, `Live Stream · Next: ${liveNextProg.title} (${formatTime(liveNextStartMs)})`);
       } else {
-        subEl.textContent = "Live Stream";
+        setText(subEl, "Live Stream");
       }
     } else {
-      subEl.textContent = "D3D11 hardware acceleration & WASAPI audio";
+      setText(subEl, "D3D11 hardware acceleration & WASAPI audio");
     }
 
-    fill.style.width = `${pct}%`;
-    playBtn.textContent = t.paused ? "▶" : "⏸";
-    muteBtn.textContent = t.muted ? "🔇" : "🔊";
-    volRange.value = String(t.volume);
+    // 0.1% steps: finer changes are not visible on a 5 px bar.
+    const scale = Math.round(pct * 10) / 1000;
+    if (scale !== lastFillScale) {
+      lastFillScale = scale;
+      fill.style.transform = `scaleX(${scale})`;
+    }
+    setText(playBtn, t.paused ? "▶" : "⏸");
+    setText(muteBtn, t.muted ? "🔇" : "🔊");
+    if (t.volume !== lastVolume && !volDragging && document.activeElement !== volRange) {
+      lastVolume = t.volume;
+      volRange.value = String(t.volume);
+    }
   };
 
   const refreshLiveChannelEpg = async () => {
@@ -493,20 +531,26 @@ export function createBottomBanner(
         progs = [];
       }
     }
+    if (seq !== epgFetchSeq) return;
 
     if (progs.length === 0) {
       const src = s.sources.find((x) => x.id === ch.sourceId);
       if (src?.sourceType === "xtream") {
-        try {
-          progs = await api.fetchChannelEpgFallback(ch.id, "short");
-        } catch {
-          progs = [];
+        // P3-13: through P3-08's queue (shared answers and limits with the guide views).
+        const req = { channelId: ch.id, mode: "short" as const };
+        const cached = cachedFallback(req);
+        if (cached === undefined) {
+          wantFallbacks("banner", [req]);
+          return; // the answer arrives through onFallback("banner")
         }
+        progs = cached;
       }
     }
+    applyLivePrograms(ch, progs);
+  };
 
-    if (seq !== epgFetchSeq) return;
-
+  const applyLivePrograms = (ch: ChannelItem, progs: EpgProgram[]) => {
+    const offsetMs = getChannelOffsetMs(ch);
     let foundNow: EpgProgram | null = null;
     let foundNowStart = 0;
     let foundNowStop = 0;
@@ -536,20 +580,48 @@ export function createBottomBanner(
     renderBanner();
   };
 
-  window.setInterval(() => {
-    void refreshLiveChannelEpg();
-  }, 30_000);
+  onFallback("banner", (req, programs) => {
+    const s = store.get();
+    const chId = s.telemetry.channelId || s.currentChannelId;
+    if (req.channelId !== chId || !liveEpgWanted(s)) return;
+    const ch = store.getChannelById(chId);
+    if (ch) applyLivePrograms(ch, programs ?? []);
+  });
+
+  // P3-13: the now/next line is only on screen during live playback, so it is only kept fresh
+  // then: the 30 s poll runs while the live view plays a channel (not VOD, not catch-up), and
+  // stops when playback stops or another view or VOD takes over.
+  const liveEpgWanted = (s: AppStoreState) =>
+    s.activeView === "live" &&
+    !vodContinuity.isActive() &&
+    !s.telemetry.isCatchup &&
+    (s.telemetry.state === "playing" || s.telemetry.state === "paused");
+  let epgPoll: number | null = null;
+  const syncLiveEpg = (s: AppStoreState, channelChanged: boolean) => {
+    if (liveEpgWanted(s)) {
+      const starting = epgPoll === null;
+      if (starting) epgPoll = window.setInterval(() => void refreshLiveChannelEpg(), 30_000);
+      if (starting || channelChanged) void refreshLiveChannelEpg();
+    } else if (epgPoll !== null) {
+      window.clearInterval(epgPoll);
+      epgPoll = null;
+      epgFetchSeq++; // drop an answer still on its way
+      wantFallbacks("banner", []);
+    }
+  };
 
   store.subscribe((s) => {
     const chId = s.telemetry.channelId || s.currentChannelId;
-    if (chId !== epgChannelId) {
+    const channelChanged = chId !== epgChannelId;
+    if (channelChanged) {
       epgChannelId = chId;
       liveNowProg = null;
       liveNextProg = null;
-      void refreshLiveChannelEpg();
     }
+    syncLiveEpg(s, channelChanged);
     renderBanner();
-  }, ["telemetry", "prevChannelId", "currentChannelId", "display"]);
+  }, ["telemetry", "prevChannelId", "currentChannelId", "display", "activeView"]);
+  vodContinuity.subscribe(() => syncLiveEpg(store.get(), false));
 
   return banner;
 }

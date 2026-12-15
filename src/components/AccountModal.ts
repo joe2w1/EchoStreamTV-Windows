@@ -13,16 +13,21 @@ export function openAddAccountModal(initialMode: AccountModalMode = "xtream", on
   let mode: AccountModalMode = initialMode;
   let pollTimer: number | null = null;
   let session: PairingSessionInfo | null = null;
+  // P3-16: bumped by close, a tab switch and New QR Code. A pairing start or poll that finishes
+  // after the bump belongs to a screen that is gone: it cancels its session and stops.
+  let pairingGen = 0;
 
-  // Drop the Rust-side pairing session the UI no longer polls.
-  const forgetSession = () => {
+  // Stop polling and drop the Rust-side pairing session the UI no longer polls.
+  const stopPairing = () => {
+    pairingGen++;
+    if (pollTimer !== null) window.clearInterval(pollTimer);
+    pollTimer = null;
     if (session) void api.cancelRelayPairing(session.handle).catch(() => {});
     session = null;
   };
 
   const close = () => {
-    if (pollTimer !== null) window.clearInterval(pollTimer);
-    forgetSession();
+    stopPairing();
     backdrop.remove();
     store.popModal("account");
   };
@@ -40,11 +45,7 @@ export function openAddAccountModal(initialMode: AccountModalMode = "xtream", on
   body.style.gap = "10px";
 
   const renderMode = () => {
-    if (pollTimer !== null) {
-      window.clearInterval(pollTimer);
-      pollTimer = null;
-    }
-    forgetSession();
+    stopPairing();
     clear(tabs);
     clear(body);
 
@@ -174,15 +175,21 @@ export function openAddAccountModal(initialMode: AccountModalMode = "xtream", on
       const refreshBtn = el("button", "btn-glass", "↻ New QR Code") as HTMLButtonElement;
 
       const startQr = async () => {
-        if (pollTimer !== null) window.clearInterval(pollTimer);
-        forgetSession();
+        stopPairing();
+        const gen = pairingGen;
         refreshBtn.disabled = true;
         clear(qrBox);
         linkBtn.classList.add("hidden");
         copyLinkBtn.classList.add("hidden");
         status.textContent = "Generating encrypted pairing session...";
         try {
-          session = await api.startRelayPairing();
+          const started = await api.startRelayPairing();
+          if (gen !== pairingGen) {
+            // Closed or replaced while the session was being created.
+            void api.cancelRelayPairing(started.handle).catch(() => {});
+            return;
+          }
+          session = started;
           appendTrustedSvg(qrBox, session.qrSvg);
           linkHint.textContent = session.linkUrl;
           linkBtn.href = session.linkUrl;
@@ -199,24 +206,29 @@ export function openAddAccountModal(initialMode: AccountModalMode = "xtream", on
           };
           status.textContent = "Scan QR or open/copy the pairing link above. Waiting for submission...";
 
+          let polling = false;
           pollTimer = window.setInterval(async () => {
-            if (!session) return;
+            if (gen !== pairingGen || !session || polling) return;
+            polling = true;
             try {
               const res = await api.pollRelayPairing(session.handle);
+              if (gen !== pairingGen) return; // closed while this poll was in flight
               if (res.status === "received" && res.account) {
-                if (pollTimer !== null) window.clearInterval(pollTimer);
                 close();
                 openConfirmIncomingAccountModal(res.account, onDone);
               } else if (res.status === "expired") {
                 if (pollTimer !== null) window.clearInterval(pollTimer);
+                pollTimer = null;
                 status.textContent = "QR code expired. Click New QR Code.";
               }
             } catch {
               // keep polling on transient errors
+            } finally {
+              polling = false;
             }
           }, 3000);
         } catch (err) {
-          status.textContent = `Relay error: ${err}`;
+          if (gen === pairingGen) status.textContent = `Relay error: ${err}`;
         } finally {
           refreshBtn.disabled = false;
         }

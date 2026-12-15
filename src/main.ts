@@ -19,11 +19,22 @@ import { vodContinuity } from "./state/vodContinuity";
 import type { ChannelItem, ReminderItem, VodTitle } from "./types";
 import { dayNumber, earliestExpiringSource } from "./utils/accountExpiry";
 import { clear, el, showToast } from "./utils/dom";
+import { errorMessage } from "./utils/scrub";
+import { installDialogA11y } from "./utils/focusTrap";
 import { startJobTracking } from "./state/jobs";
+import { navigateToView, openSettingsDrawer, toggleSettingsDrawer } from "./state/navigation";
 
 async function boot(): Promise<void> {
+  installDialogA11y();
   const root = document.getElementById("app")!;
+  // P3-17: the splash stays over the page until the settings are loaded (the start-up screen of
+  // a library upgrade, the setup wizard or a boot error take its place).
+  const splash = root.querySelector<HTMLElement>(".boot-splash");
   clear(root);
+  if (splash) {
+    splash.classList.add("boot-splash-overlay");
+    document.body.appendChild(splash);
+  }
 
   let lastInteractionAt = Date.now();
   let hudTimer: number | null = null;
@@ -53,6 +64,26 @@ async function boot(): Promise<void> {
   const titleBar = createTitleBar(() => void toggleFullscreen());
   root.appendChild(titleBar);
 
+  // P3-19: fullscreen can also change outside the app (a system shortcut, a display change):
+  // re-read it after each burst of resize events so the store, the body class and the buttons
+  // follow the window.
+  let fsCheck: number | null = null;
+  void api.win().onResized(() => {
+    if (fsCheck !== null) window.clearTimeout(fsCheck);
+    fsCheck = window.setTimeout(() => {
+      fsCheck = null;
+      void api
+        .win()
+        .isFullscreen()
+        .then((fullscreen) => {
+          if (fullscreen === store.get().fullscreen) return;
+          store.set({ fullscreen });
+          return api.syncVideoBounds();
+        })
+        .catch(() => {});
+    }, 150);
+  });
+
   // P2-24: after an upgrade the database may still be migrating; only the title bar and the
   // start-up screen show until it is open.
   await waitForStartup(root);
@@ -61,6 +92,7 @@ async function boot(): Promise<void> {
   store.set({ installerSetupMode: isSetup });
 
   if (isSetup) {
+    removeBootSplash();
     root.appendChild(createSetupWizard(true, () => {}));
     const toast = el("div", "toast glass-pill hidden");
     toast.id = "toast";
@@ -69,6 +101,7 @@ async function boot(): Promise<void> {
   }
 
   await store.hydrateSettingsAndPrefs();
+  removeBootSplash();
 
   const tuneChannel = async (channelId: string) => {
     const ch = store.getChannelById(channelId);
@@ -113,9 +146,8 @@ async function boot(): Promise<void> {
 
   const stopVodAndReturnToDetail = async () => {
     const info = await vodContinuity.stopAndReturnToDetail();
-    bypassVodLock = true;
+    // Back from VOD playback to its detail page: VOD was already unlocked.
     store.set({ activeView: "vod", drawerOpen: false });
-    bypassVodLock = false;
     if (info) {
       vodView.openItem(info.sourceId, info.item);
     }
@@ -125,10 +157,6 @@ async function boot(): Promise<void> {
   const topHud = createTopHud(() => void toggleFullscreen());
   const leftRail = createLeftRail(() => void returnToLiveTv());
   const stage = el("main", "overlay-stage");
-
-  let bypassSettingsLock = false;
-  let bypassVodLock = false;
-  let pinPromptPending = false;
 
   const quickGuide = createQuickGuide(
     (id) => void tuneChannel(id),
@@ -144,13 +172,7 @@ async function boot(): Promise<void> {
     (id) => void tuneChannel(id),
     (groupId) => store.set({ selectedGroupId: groupId, activeView: "quick-guide", drawerOpen: false }),
     async (sourceId, item: VodTitle) => {
-      if (store.get().display.parentalLockVod) {
-        const ok = await promptParentalPin("On-Demand (VOD) is locked behind Parental PIN.", { scope: "vod" });
-        if (!ok) return;
-      }
-      bypassVodLock = true;
-      store.set({ activeView: "vod", drawerOpen: false });
-      bypassVodLock = false;
+      if (!(await navigateToView("vod"))) return;
       vodView.openItem(sourceId, item);
     },
     async (chId, title, startMs, stopMs) => {
@@ -189,57 +211,20 @@ async function boot(): Promise<void> {
     void vodContinuity.flushAndClear();
   });
 
-  let prevDrawerOpen = store.get().drawerOpen;
-  let prevActiveView = store.get().activeView;
-
-  store.subscribe((s) => {
-    if (!prevDrawerOpen && s.drawerOpen) {
-      prevDrawerOpen = true;
-      if (s.display.parentalLockSettings && !bypassSettingsLock && !pinPromptPending) {
-        pinPromptPending = true;
-        store.set({ drawerOpen: false });
-        void promptParentalPin("Settings are locked behind Parental PIN.", { scope: "settings" }).then((ok) => {
-          pinPromptPending = false;
-          if (ok) {
-            bypassSettingsLock = true;
-            store.set({ drawerOpen: true });
-            bypassSettingsLock = false;
-          }
-        });
-        return;
-      }
-    } else {
-      prevDrawerOpen = s.drawerOpen;
-    }
-
-    if (prevActiveView !== "vod" && s.activeView === "vod") {
-      const returnView = prevActiveView;
-      prevActiveView = "vod";
-      if (s.display.parentalLockVod && !bypassVodLock && !pinPromptPending) {
-        pinPromptPending = true;
-        store.set({ activeView: returnView });
-        void promptParentalPin("On-Demand (VOD) is locked behind Parental PIN.", { scope: "vod" }).then((ok) => {
-          pinPromptPending = false;
-          if (ok) {
-            bypassVodLock = true;
-            store.set({ activeView: "vod", drawerOpen: false });
-            bypassVodLock = false;
-          }
-        });
-        return;
-      }
-    } else {
-      prevActiveView = s.activeView;
-    }
-
+  // P3-15: the parental PIN for VOD and Settings is asked for before the store changes
+  // (state/navigation.ts), not by reverting the change here after other views have reacted.
+  const syncViewPanels = (s: ReturnType<typeof store.get>) => {
     quickGuide.classList.toggle("hidden", s.activeView !== "quick-guide");
     epgGrid.classList.toggle("hidden", s.activeView !== "epg");
     multiview.element.classList.toggle("hidden", s.activeView !== "multiview");
     vodView.element.classList.toggle("hidden", s.activeView !== "vod");
     searchView.classList.toggle("hidden", s.activeView !== "search");
     safeZone.classList.toggle("hidden", !s.display.safeZoneOverlay);
-  }, ["activeView", "drawerOpen", "display"]);
-  safeZone.classList.toggle("hidden", !store.get().display.safeZoneOverlay);
+  };
+  store.subscribe(syncViewPanels, ["activeView", "drawerOpen", "display"]);
+  // Once now: the panels start shown, and since P3-18 nothing at boot re-sets these keys (the
+  // boot catalogue load used to re-set the settings, which ran this the first time).
+  syncViewPanels(store.get());
 
   // Subscribe to native libmpv telemetry
   await api.onTelemetry((tel) => {
@@ -260,10 +245,10 @@ async function boot(): Promise<void> {
     } catch {
       // ignore localStorage errors
     }
-    openAccountExpiryModal(expiring, () => store.set({ drawerOpen: true, settingsTab: "account" }));
+    openAccountExpiryModal(expiring, () => void openSettingsDrawer("account"));
   };
 
-  await store.reloadCatalogData({ firstWindow: true });
+  await store.reloadCatalogData({ firstWindow: true, includeSettings: false });
   // Launch time (P2-21): the backend closes its `perf.launch` span once the list has painted.
   requestAnimationFrame(() => requestAnimationFrame(() => void api.perfLaunchReady().catch(() => {})));
   maybeWarnAccountExpiry();
@@ -475,6 +460,9 @@ async function boot(): Promise<void> {
 
     if (isFormControl) return;
     if (modalOpen) return;
+    // P3-21: the shortcuts are single keys; with Ctrl, Alt or the Windows key held they belong to
+    // the system or WebView2 (Ctrl+F, Ctrl+W, Alt+F4…), so the app does nothing. Shift is allowed.
+    if (e.ctrlKey || e.altKey || e.metaKey) return;
 
     if (s.drawerOpen) {
       if (e.code === kb.back || e.code === kb.settings) {
@@ -486,7 +474,7 @@ async function boot(): Promise<void> {
 
     // Multi-View quick audio tile keys 1-9 (top row + numpad)
     const mvMatch = /^(?:Digit|Numpad)([1-9])$/.exec(e.code);
-    if (s.activeView === "multiview" && mvMatch && !e.ctrlKey && !e.altKey && !e.metaKey) {
+    if (s.activeView === "multiview" && mvMatch) {
       e.preventDefault();
       void multiview.setAudioTile(Number(mvMatch[1]) - 1);
       return;
@@ -520,7 +508,7 @@ async function boot(): Promise<void> {
 
     // Channel number entry 0-9 (top row + numpad)
     const digitMatch = /^(?:Digit|Numpad)([0-9])$/.exec(e.code);
-    if (digitMatch && !e.ctrlKey && !e.altKey && !e.metaKey) {
+    if (digitMatch) {
       e.preventDefault();
       const next = (digitBuf + digitMatch[1]).replace(/^0+(?=\d)/, "");
       if (next.length > MAX_DIGITS) return;
@@ -554,13 +542,13 @@ async function boot(): Promise<void> {
       store.set({ activeView: s.activeView === "multiview" ? "live" : "multiview", drawerOpen: false });
     } else if (e.code === kb.vod) {
       e.preventDefault();
-      store.set({ activeView: s.activeView === "vod" ? "live" : "vod", drawerOpen: false });
+      void navigateToView(s.activeView === "vod" ? "live" : "vod");
     } else if (e.code === kb.search) {
       e.preventDefault();
       store.set({ activeView: "search", drawerOpen: false });
     } else if (e.code === kb.settings) {
       e.preventDefault();
-      store.set({ drawerOpen: !s.drawerOpen });
+      toggleSettingsDrawer();
     } else if (e.code === kb.lastChannel) {
       e.preventDefault();
       if (s.prevChannelId) void tuneChannel(s.prevChannelId);
@@ -585,14 +573,7 @@ async function boot(): Promise<void> {
         store.patchChannelEdit(ch.channelRef, { isFavorite: nextFav });
         void api.saveChannelEdit({ channelRef: ch.channelRef, isFavorite: nextFav });
       }
-    } else if (
-      e.code === "KeyS" &&
-      !e.ctrlKey &&
-      !e.altKey &&
-      !e.metaKey &&
-      s.activeView === "live" &&
-      vodContinuity.isActive()
-    ) {
+    } else if (e.code === kb.stopVod && s.activeView === "live" && vodContinuity.isActive()) {
       e.preventDefault();
       void stopVodAndReturnToDetail();
       return;
@@ -634,7 +615,6 @@ async function boot(): Promise<void> {
 
     const bar = el("div", "countdown-modal-bar");
     const fill = el("div", "countdown-modal-fill");
-    fill.style.width = "100%";
     bar.appendChild(fill);
 
     const row = el("div", "transport-controls");
@@ -671,7 +651,7 @@ async function boot(): Promise<void> {
         return;
       }
       countdownLabel.textContent = `Auto-tuning in ${remainingSec}s...`;
-      fill.style.width = `${(remainingSec / TOTAL_SEC) * 100}%`;
+      fill.style.transform = `scaleX(${remainingSec / TOTAL_SEC})`;
     }, 1000);
   };
 
@@ -699,7 +679,6 @@ async function boot(): Promise<void> {
 
     const bar = el("div", "countdown-modal-bar");
     const fill = el("div", "countdown-modal-fill");
-    fill.style.width = "100%";
     bar.appendChild(fill);
 
     const row = el("div", "transport-controls");
@@ -768,7 +747,7 @@ async function boot(): Promise<void> {
         return;
       }
       countdownLabel.textContent = `Stopping playback in ${remainingSec}s...`;
-      fill.style.width = `${Math.min(100, (remainingSec / totalSec) * 100)}%`;
+      fill.style.transform = `scaleX(${Math.min(1, remainingSec / totalSec)})`;
     }, 1000);
   };
 
@@ -826,4 +805,42 @@ async function boot(): Promise<void> {
   }, 1000);
 }
 
-void boot();
+function removeBootSplash(): void {
+  document.querySelector(".boot-splash")?.remove();
+}
+
+/**
+ * Replaces the page with an error screen when start-up fails (P3-17), instead of leaving a blank
+ * window. Retry reloads the page; the title bar stays so the window can still be moved and closed.
+ */
+function renderBootError(err: unknown): void {
+  const message = errorMessage(err);
+  console.error("EchoStreamTV failed to start:", message);
+  removeBootSplash();
+  document.body.classList.remove("starting-up");
+  const root = document.getElementById("app")!;
+  const titleBar = root.querySelector(".titlebar");
+  clear(root);
+  if (titleBar) root.appendChild(titleBar);
+  const screen = el("div", "startup-screen boot-error");
+  screen.setAttribute("role", "alert");
+  const card = el("div", "startup-card");
+  const retry = el("button", "btn-primary", "Retry") as HTMLButtonElement;
+  retry.onclick = () => window.location.reload();
+  card.append(
+    el("h1", "startup-title", "EchoStreamTV could not start"),
+    el("p", "startup-detail", message),
+    el("p", "startup-note", "Try again. If this keeps happening, restart EchoStreamTV."),
+    retry
+  );
+  screen.appendChild(card);
+  root.appendChild(screen);
+  window.setTimeout(() => retry.focus(), 0);
+}
+
+// Promise rejections nobody handled: logged (scrubbed) instead of vanishing (P3-17).
+window.addEventListener("unhandledrejection", (e) => {
+  console.error("Unhandled rejection:", errorMessage(e.reason));
+});
+
+boot().catch(renderBootError);

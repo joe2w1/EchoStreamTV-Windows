@@ -3,13 +3,108 @@ use parking_lot::Mutex;
 
 pub const MAX_MULTIVIEW_TILES: usize = 9;
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+/// A Multi-View tile's area in CSS pixels (DIPs) of the window's client area, unrounded (P3-11).
+/// It is converted to physical pixels with the window's DPI each time the video windows are
+/// placed, so a move to a display with another scale keeps tiles on their cutouts.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VideoRect {
-    pub x: i32,
-    pub y: i32,
-    pub width: i32,
-    pub height: i32,
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+impl VideoRect {
+    /// Physical `(x, y, width, height)` at `scale` (DPI / 96). Edges are scaled and rounded
+    /// once, then the size is taken from them, so tiles that share a CSS edge share a pixel
+    /// edge (IPTVnator `toNativeViewBounds`).
+    pub fn to_physical(&self, scale: f64) -> (i32, i32, i32, i32) {
+        let scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
+        let fin = |v: f64| if v.is_finite() { v } else { 0.0 };
+        let (x, y) = (fin(self.x), fin(self.y));
+        let (w, h) = (fin(self.width).max(0.0), fin(self.height).max(0.0));
+        let left = (x * scale).round() as i32;
+        let top = (y * scale).round() as i32;
+        let right = ((x + w) * scale).round() as i32;
+        let bottom = ((y + h) * scale).round() as i32;
+        (left, top, (right - left).max(1), (bottom - top).max(1))
+    }
+}
+
+/// Where a video window is on screen (debug test hook, `debug_video_windows`).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostWindowInfo {
+    /// Tile index, or -1 for the primary player's window.
+    pub index: i32,
+    pub visible: bool,
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostSnapshot {
+    /// The main window's handle, so a test can restore it the way the taskbar does.
+    pub main_hwnd: i64,
+    pub dpi: u32,
+    pub client_left: i32,
+    pub client_top: i32,
+    pub windows: Vec<HostWindowInfo>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::VideoRect;
+
+    fn r(x: f64, y: f64, width: f64, height: f64) -> VideoRect {
+        VideoRect { x, y, width, height }
+    }
+
+    #[test]
+    fn to_physical_at_100_percent_rounds_edges() {
+        assert_eq!(r(10.0, 20.0, 300.0, 200.0).to_physical(1.0), (10, 20, 300, 200));
+        assert_eq!(r(10.4, 20.6, 300.3, 199.8).to_physical(1.0), (10, 21, 301, 199));
+    }
+
+    #[test]
+    fn to_physical_scales_edges_not_sizes() {
+        // 150%: 10.5 → 15.75 → 16; right edge (10.5 + 101.25) * 1.5 = 167.625 → 168.
+        assert_eq!(r(10.5, 0.0, 101.25, 50.0).to_physical(1.5), (16, 0, 152, 75));
+        assert_eq!(r(0.0, 0.0, 640.0, 360.0).to_physical(1.25), (0, 0, 800, 450));
+        assert_eq!(r(0.0, 0.0, 640.0, 360.0).to_physical(1.75), (0, 0, 1120, 630));
+    }
+
+    #[test]
+    fn every_edge_lands_on_its_scaled_css_edge() {
+        // Each physical edge is the rounded scaled CSS edge, the same place the WebView draws
+        // the tile's cutout edge, so neighbours never open a seam or overlap by a pixel.
+        // Rounding x and width separately (the old JS path) misses in some of these cases.
+        let mut per_field_misses = 0;
+        for &scale in &[1.0, 1.25, 1.5, 1.75, 2.0, 2.25] {
+            for k in 0..60 {
+                let x = 20.2 + k as f64 * 0.29;
+                let w = 333.333 + k as f64 * 0.37;
+                let (px, _, pw, _) = r(x, 40.0, w, 187.5).to_physical(scale);
+                assert_eq!(px, (x * scale).round() as i32, "left, scale {scale}, k {k}");
+                assert_eq!(px + pw, ((x + w) * scale).round() as i32, "right, scale {scale}, k {k}");
+                let per_field_right = (x * scale).round() as i32 + (w * scale).round() as i32;
+                if per_field_right != px + pw {
+                    per_field_misses += 1;
+                }
+            }
+        }
+        assert!(per_field_misses > 0, "the cases should include ones that per-field rounding gets wrong");
+    }
+
+    #[test]
+    fn to_physical_guards_bad_input() {
+        assert_eq!(r(f64::NAN, 5.0, -3.0, 0.0).to_physical(0.0), (0, 5, 1, 1));
+        assert_eq!(r(0.0, 0.0, 100.0, 100.0).to_physical(f64::INFINITY), (0, 0, 100, 100));
+    }
 }
 
 #[cfg(windows)]
@@ -203,6 +298,27 @@ mod win_impl {
         );
     }
 
+    /// Where the primary video window belongs: the client area below the 36 px title bar, or
+    /// all of it in fullscreen. None while the main window is minimized or hidden.
+    unsafe fn primary_target_rect(main: HWND, state: &HostSyncState) -> Option<(i32, i32, i32, i32)> {
+        if IsIconic(main).as_bool() || !IsWindowVisible(main).as_bool() {
+            return None;
+        }
+        let mut rc = RECT::default();
+        GetClientRect(main, &mut rc).ok()?;
+        let mut pt = POINT { x: 0, y: 0 };
+        let _ = ClientToScreen(main, &mut pt);
+        let w = (rc.right - rc.left).max(1);
+        let h = (rc.bottom - rc.top).max(1);
+        Some(if is_window_fullscreen(main, state) {
+            (pt.x, pt.y, w, h)
+        } else {
+            let dpi = GetDpiForWindow(main).max(96);
+            let titlebar_px = ((36 * dpi + 48) / 96) as i32;
+            (pt.x, pt.y + titlebar_px, w, (h - titlebar_px).max(1))
+        })
+    }
+
     fn sync_all_on_ui_thread(state: &HostSyncState) {
         if state
             .syncing
@@ -245,13 +361,7 @@ mod win_impl {
             if let Some(p) = primary_opt {
                 let p_hwnd = HWND(p as *mut _);
                 if state.primary_visible.load(Ordering::SeqCst) {
-                    let (px, py, pw, ph) = if is_window_fullscreen(main, state) {
-                        (pt.x, pt.y, w, h)
-                    } else {
-                        let dpi = GetDpiForWindow(main).max(96);
-                        let titlebar_px = ((36 * dpi + 48) / 96) as i32;
-                        (pt.x, pt.y + titlebar_px, w, (h - titlebar_px).max(1))
-                    };
+                    let (px, py, pw, ph) = primary_target_rect(main, state).unwrap_or((pt.x, pt.y, w, h));
                     position_underlay_behind_main(p_hwnd, main, main_topmost, px, py, pw, ph);
                 } else {
                     let _ = ShowWindow(p_hwnd, SW_HIDE);
@@ -259,19 +369,22 @@ mod win_impl {
             }
 
             let rects = *state.tile_rects.lock();
+            // P3-11: tile rects are DIPs; scale with the window's DPI now, so a sync after
+            // WM_DPICHANGED places the tiles for the new display before the page resyncs.
+            let tile_scale = GetDpiForWindow(main).max(1) as f64 / 96.0;
             for (i, h_opt) in tiles_copy.iter().enumerate() {
                 if let Some(t) = *h_opt {
                     let t_hwnd = HWND(t as *mut _);
                     if state.tile_visible[i].load(Ordering::SeqCst) {
-                        let rect = rects[i];
+                        let (rx, ry, rw, rh) = rects[i].to_physical(tile_scale);
                         position_underlay_behind_main(
                             t_hwnd,
                             main,
                             main_topmost,
-                            pt.x + rect.x,
-                            pt.y + rect.y,
-                            rect.width.max(1),
-                            rect.height.max(1),
+                            pt.x + rx,
+                            pt.y + ry,
+                            rw,
+                            rh,
                         );
                     } else {
                         let _ = ShowWindow(t_hwnd, SW_HIDE);
@@ -370,10 +483,10 @@ mod win_impl {
             };
 
             let default_rect = VideoRect {
-                x: 0,
-                y: 0,
-                width: 320,
-                height: 180,
+                x: 0.0,
+                y: 0.0,
+                width: 320.0,
+                height: 180.0,
             };
 
             let state = Arc::new(HostSyncState {
@@ -464,6 +577,37 @@ mod win_impl {
             }
         }
 
+        /// Places the primary video window for a new stream (P3-23). A zap while the window is
+        /// already shown where it belongs needs nothing; if only its place changed, the
+        /// asynchronous sync is enough. Only the first show waits for the UI thread, which can
+        /// be busy for hundreds of ms (large IPC replies during a catalog refresh). Returns how
+        /// it was done: "skip", "post" or "wait".
+        pub fn sync_primary_for_play(&self) -> &'static str {
+            if self.state.main_hwnd == 0 {
+                return "none";
+            }
+            let main = HWND(self.state.main_hwnd as *mut _);
+            if let Some(p) = *self.state.primary_hwnd.lock() {
+                let p_hwnd = HWND(p as *mut _);
+                unsafe {
+                    if IsWindowVisible(p_hwnd).as_bool() {
+                        if let Some((x, y, w, h)) = primary_target_rect(main, &self.state) {
+                            let mut rc = RECT::default();
+                            if GetWindowRect(p_hwnd, &mut rc).is_ok()
+                                && (rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top) == (x, y, w, h)
+                            {
+                                return "skip";
+                            }
+                        }
+                        self.post_sync();
+                        return "post";
+                    }
+                }
+            }
+            self.sync_primary_now();
+            "wait"
+        }
+
         pub fn set_fullscreen(&self, fullscreen: bool) {
             self.state.is_fullscreen.store(fullscreen, Ordering::SeqCst);
             self.post_sync();
@@ -491,6 +635,10 @@ mod win_impl {
                 rects[index] = rect;
             }
             self.post_sync();
+        }
+
+        pub fn tile_visible(&self, index: usize) -> bool {
+            index < MAX_MULTIVIEW_TILES && self.state.tile_visible[index].load(Ordering::SeqCst)
         }
 
         pub fn hide_tile(&self, index: usize) {
@@ -550,6 +698,47 @@ mod win_impl {
                 for h in primary.into_iter().chain(tiles.into_iter().flatten()) {
                     let _ = ShowWindow(HWND(h as *mut _), SW_HIDE);
                 }
+            }
+        }
+
+        /// Debug test hook: each video window's visibility and screen rect, with the main
+        /// window's DPI and client origin.
+        pub fn debug_snapshot(&self) -> super::HostSnapshot {
+            let main = HWND(self.state.main_hwnd as *mut _);
+            let primary = *self.state.primary_hwnd.lock();
+            let tiles = *self.state.tile_hwnds.lock();
+            let info = |index: i32, h: isize| unsafe {
+                let hwnd = HWND(h as *mut _);
+                let mut rc = RECT::default();
+                let _ = GetWindowRect(hwnd, &mut rc);
+                super::HostWindowInfo {
+                    index,
+                    visible: IsWindowVisible(hwnd).as_bool(),
+                    left: rc.left,
+                    top: rc.top,
+                    right: rc.right,
+                    bottom: rc.bottom,
+                }
+            };
+            let mut windows = Vec::new();
+            if let Some(p) = primary {
+                windows.push(info(-1, p));
+            }
+            for (i, h) in tiles.iter().enumerate() {
+                if let Some(h) = *h {
+                    windows.push(info(i as i32, h));
+                }
+            }
+            let mut pt = POINT { x: 0, y: 0 };
+            unsafe {
+                let _ = ClientToScreen(main, &mut pt);
+            }
+            super::HostSnapshot {
+                main_hwnd: self.state.main_hwnd as i64,
+                dpi: unsafe { GetDpiForWindow(main) },
+                client_left: pt.x,
+                client_top: pt.y,
+                windows,
             }
         }
 

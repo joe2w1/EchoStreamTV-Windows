@@ -71,7 +71,13 @@ export function createTopHud(onToggleFullscreen: () => void): HTMLElement {
   };
 
   const fsBtn = el("button", "hud-btn", "Fullscreen (F)");
+  fsBtn.setAttribute("aria-pressed", "false");
   fsBtn.onclick = onToggleFullscreen;
+  store.subscribe((s) => {
+    const label = s.fullscreen ? "Exit Fullscreen (F)" : "Fullscreen (F)";
+    if (fsBtn.textContent !== label) fsBtn.textContent = label;
+    fsBtn.setAttribute("aria-pressed", String(s.fullscreen));
+  }, ["fullscreen"]);
 
   const bug = el("div", "corner-bug glass-pill");
   const bugNum = el("strong", "hud-bug-num", "—");
@@ -82,21 +88,29 @@ export function createTopHud(onToggleFullscreen: () => void): HTMLElement {
   right.append(safeBtn, fsBtn, bug);
   hud.append(left, right);
 
+  // P3-12: telemetry arrives several times a second; write the DOM only when a value changes.
+  const setText = (node: HTMLElement, text: string) => {
+    if (node.textContent !== text) node.textContent = text;
+  };
+
   store.subscribe((s) => {
     const t = s.telemetry;
-    dot.className = "live-dot";
-    if (t.state === "reconnecting" || t.state === "slot-wait" || t.state === "loading") {
-      dot.classList.add("reconnecting");
-    } else if (t.state === "error") {
-      dot.classList.add("error");
-    }
+    const dotClass =
+      t.state === "reconnecting" || t.state === "slot-wait" || t.state === "loading"
+        ? "live-dot reconnecting"
+        : t.state === "error"
+          ? "live-dot error"
+          : "live-dot";
+    if (dot.className !== dotClass) dot.className = dotClass;
 
-    statusText.textContent =
+    setText(
+      statusText,
       t.state === "reconnecting" && t.reconnectAttempt > 0
         ? `RECONNECTING… ATTEMPT ${t.reconnectAttempt} OF ${t.reconnectMax}`
-        : t.state.toUpperCase();
+        : t.state.toUpperCase()
+    );
     if (t.state === "error" && t.problemHintShort) {
-      codecText.textContent = t.problemHintShort;
+      setText(codecText, t.problemHintShort);
     } else {
       const parts: string[] = [];
       if (t.formatLabel) parts.push(t.formatLabel);
@@ -107,12 +121,12 @@ export function createTopHud(onToggleFullscreen: () => void): HTMLElement {
       }
       if (t.hwdec) parts.push(`HW:${t.hwdec}`);
       if (t.activeVo) parts.push(`VO:${t.activeVo}`);
-      codecText.textContent = parts.length ? parts.join(" · ") : "D3D11 · WASAPI";
+      setText(codecText, parts.length ? parts.join(" · ") : "D3D11 · WASAPI");
     }
 
     const ch = store.getChannelById(s.currentChannelId);
-    bugNum.textContent = ch && ch.channelNumber > 0 ? String(ch.channelNumber) : "•";
-    bugName.textContent = t.title || ch?.displayName || "Ready";
+    setText(bugNum, ch && ch.channelNumber > 0 ? String(ch.channelNumber) : "•");
+    setText(bugName, t.title || ch?.displayName || "Ready");
   }, ["telemetry", "currentChannelId", "channels"]);
 
   return hud;
