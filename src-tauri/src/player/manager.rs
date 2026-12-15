@@ -14,7 +14,10 @@ use crate::error::{AppError, AppResult};
 use crate::models::{
     AudioDeviceInfo, MultiViewSlotStatusInfo, PlaybackSettings, SourceCredentials,
 };
-use crate::parsers::catchup::{align_catchup_target_abs_ms, build_m3u_catchup_url_with_offset, build_xtream_catchup_url};
+use crate::parsers::catchup::{
+    align_catchup_target_abs_ms, build_m3u_catchup_url_with_offset, build_xtream_catchup_url_variant,
+    XtreamCatchupVariant,
+};
 use crate::parsers::xtream::check_provider_status;
 use crate::player::mpv_ffi::{
     parse_end_file, parse_log_message, parse_property_change, MpvInstance, PropertyChangeValue,
@@ -204,6 +207,8 @@ pub struct CatchupContext {
     pub prog_start_sec: i64,
     pub prog_stop_sec: i64,
     pub current_base_sec: i64,
+    /// The archive URL form `play_catchup` chose for an Xtream source; seeks keep it (P4-02).
+    pub xtream_variant: XtreamCatchupVariant,
 }
 
 #[derive(Debug, Clone)]
@@ -2498,15 +2503,15 @@ impl PlayerManager {
             cu.prog_stop_sec * 1000,
         ) / 1000;
         let new_url = if cu.catchup_type == "xc" {
-            build_xtream_catchup_url(
+            build_xtream_catchup_url_variant(
                 &cu.xtream_server,
                 &cu.xtream_user,
                 &cu.xtream_pass,
-                &cu.live_url,
                 &cu.stream_id,
                 new_start_sec,
                 cu.prog_stop_sec,
                 cu.server_offset_sec,
+                cu.xtream_variant,
             )
         } else {
             build_m3u_catchup_url_with_offset(
