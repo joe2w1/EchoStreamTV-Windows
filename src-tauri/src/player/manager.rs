@@ -236,6 +236,18 @@ pub struct PlayTarget {
     pub is_recording_channel: bool,
 }
 
+/// See `report_snapshot`.
+pub struct ReportSnapshot {
+    pub telemetry: PlayerTelemetry,
+    pub http_status: Option<u16>,
+    pub url: String,
+    pub source_id: Option<String>,
+    pub is_live: Option<bool>,
+    pub vo_fallback_level: u32,
+    pub mpv_version: String,
+    pub logs: Vec<String>,
+}
+
 struct ActiveStreamState {
     target: Option<PlayTarget>,
     active_url: String,
@@ -263,6 +275,8 @@ struct ActiveStreamState {
     vo_error_seen: bool,
     /// The stream failed certificate verification (P1-31).
     tls_cert_error: bool,
+    /// mpv's connection never reached the server (P4-13).
+    host_down: bool,
 }
 
 impl Default for ActiveStreamState {
@@ -289,6 +303,7 @@ impl Default for ActiveStreamState {
             last_http_status: None,
             vo_error_seen: false,
             tls_cert_error: false,
+            host_down: false,
         }
     }
 }
@@ -666,6 +681,36 @@ impl PlayerManager {
 
     pub fn log_file_path(&self) -> String {
         self.logs.path().to_string_lossy().into_owned()
+    }
+
+    /// What the playback report needs from the player (P4-13): telemetry, the last HTTP status,
+    /// the stream's URL and source, and the log.
+    pub fn report_snapshot(&self) -> ReportSnapshot {
+        let (http_status, url, source_id, is_live) = {
+            let st = self.state.lock();
+            let url = if st.active_url.is_empty() {
+                st.target.as_ref().map(|t| t.url.clone()).unwrap_or_default()
+            } else {
+                st.active_url.clone()
+            };
+            (
+                st.last_http_status,
+                url,
+                st.target.as_ref().and_then(|t| t.source_id.clone()),
+                st.target.as_ref().map(|t| t.is_live),
+            )
+        };
+        let mpv_opt = self.primary_mpv.lock().as_ref().map(Arc::clone);
+        ReportSnapshot {
+            telemetry: self.get_telemetry(),
+            http_status,
+            url,
+            source_id,
+            is_live,
+            vo_fallback_level: self.vo_fallback_level.load(Ordering::SeqCst),
+            mpv_version: mpv_opt.and_then(|m| m.get_property_string("mpv-version")).unwrap_or_default(),
+            logs: self.get_logs(),
+        }
     }
 
     pub fn current_channel_id(&self) -> Option<String> {
@@ -1083,6 +1128,7 @@ impl PlayerManager {
             st.last_http_status = None;
             st.vo_error_seen = false;
             st.tls_cert_error = false;
+            st.host_down = false;
             gap_ms
         };
         perf.record("state_ms", ms(t_state));
@@ -1282,6 +1328,7 @@ impl PlayerManager {
             st.last_http_status = None;
             st.vo_error_seen = false;
             st.tls_cert_error = false;
+            st.host_down = false;
         }
         {
             let mut tel = self.telemetry.lock();
@@ -1373,6 +1420,9 @@ impl PlayerManager {
                             }
                             if is_tls_cert_error(&info.text) {
                                 mgr.state.lock().tls_cert_error = true;
+                            }
+                            if crate::player::resilience::is_host_down_log(&info.text) {
+                                mgr.state.lock().host_down = true;
                             }
 
                             let lower = info.text.to_ascii_lowercase();
@@ -1515,6 +1565,7 @@ impl PlayerManager {
             "time-pos" => {
                 if let PropertyChangeValue::Double(pos) = value {
                     let now = Instant::now();
+                    let mut answered_url = None;
                     {
                         let mut st = self.state.lock();
                         if (pos - st.last_time_pos).abs() > 0.01 {
@@ -1522,12 +1573,17 @@ impl PlayerManager {
                             st.last_progress_at = Some(now);
                             if st.progress_since.is_none() {
                                 st.progress_since = Some(now);
+                                answered_url = Some(st.active_url.clone());
                             }
                             if pos > 0.5 {
                                 st.has_played_this_session = true;
                                 st.resume_pos = Some(pos);
                             }
                         }
+                    }
+                    // The stream's server answered: clear its connection-failure record (P4-13).
+                    if let Some(url) = answered_url {
+                        crate::net::host_guard::record_for_url(&url, crate::net::host_guard::Outcome::Answered);
                     }
                     let base_offset_sec = {
                         let st = self.state.lock();
@@ -2036,7 +2092,16 @@ impl PlayerManager {
     fn handle_stream_failure(self: &Arc<Self>, reason: &str, _err_code: i32) {
         let gen = self.generation.load(Ordering::SeqCst);
         let (target_opt, http_status, vo_err, has_played, refused_count, slot_retry, slot_elapsed, tls_cert_error) = {
-            let st = self.state.lock();
+            let mut st = self.state.lock();
+            // The connection never reached the server: one failure for its breaker (P4-13).
+            if std::mem::take(&mut st.host_down) {
+                let url = if st.active_url.is_empty() {
+                    st.target.as_ref().map(|t| t.url.clone()).unwrap_or_default()
+                } else {
+                    st.active_url.clone()
+                };
+                crate::net::host_guard::record_for_url(&url, crate::net::host_guard::Outcome::HostDown);
+            }
             let Some(t) = st.target.clone() else {
                 return;
             };
@@ -2250,7 +2315,7 @@ impl PlayerManager {
         } else {
             "streamDropped"
         };
-        let (target, attempt, delay_sec) = {
+        let (target, attempt, delay_sec, held) = {
             let mut st = self.state.lock();
             let Some(mut t) = st.target.clone() else {
                 return;
@@ -2273,8 +2338,16 @@ impl PlayerManager {
             if !t.is_live {
                 t.start_position_sec = st.resume_pos.or(t.start_position_sec);
             }
-            (t, attempt, delay)
+            // While the server's breaker is open, wait it out: the attempt after it is the trial
+            // (P4-13). Without this, attempts 1-4 all land inside the 30 s it stays open.
+            let host_url = if st.active_url.is_empty() { t.url.clone() } else { st.active_url.clone() };
+            let held = crate::net::host_guard::open_for_url(&host_url).map(|w| w.as_secs_f64().ceil() as u64);
+            let delay = held.map_or(delay, |w| delay.max(w));
+            (t, attempt, delay, held.is_some_and(|w| w >= delay))
         };
+        if held {
+            self.push_log(&format!("The server is not answering; waiting {delay_sec}s before trying it again"));
+        }
 
         self.push_log(&format!(
             "{reason}; reconnect attempt {attempt} of {RECONNECT_MAX_ATTEMPTS} in {delay_sec}s{}",
@@ -2442,6 +2515,7 @@ impl PlayerManager {
             st.frozen_since = None;
             st.last_http_status = None;
             st.tls_cert_error = false;
+            st.host_down = false;
         }
 
         let mpv_opt = self.primary_mpv.lock().as_ref().map(Arc::clone);

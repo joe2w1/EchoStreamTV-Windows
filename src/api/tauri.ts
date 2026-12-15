@@ -175,6 +175,8 @@ export const api = {
   selectTrack: (kind: "audio" | "sub", id: number) => invoke<void>("select_track", { kind, id }),
   getTelemetry: () => invoke<PlayerTelemetry>("get_telemetry"),
   getPlayerLogs: () => invoke<string[]>("get_player_logs"),
+  /** Copyable playback report without credentials (P4-13). */
+  getPlaybackReport: () => invoke<string>("get_playback_report"),
   getPlaybackLogPath: () => invoke<string>("get_playback_log_path"),
   listAudioDevices: () => invoke<AudioDeviceInfo[]>("list_audio_devices"),
   syncVideoBounds: () => invoke<void>("sync_video_bounds"),
