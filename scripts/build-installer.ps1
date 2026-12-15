@@ -16,7 +16,35 @@ if (-not $AppVersion) {
 }
 
 Set-Location $Root
-& npx.cmd tauri build --bundles nsis
+
+# P4-19: an installer is built only from code that passes its checks. A failing step stops the
+# script (non-zero exit) before anything is bundled.
+Write-Output "Checking the frontend (tsc and vite build)..."
+& npm.cmd run build
+if ($LASTEXITCODE -ne 0) { throw "npm run build failed (exit $LASTEXITCODE); the installer was not built." }
+Write-Output "Running the Rust tests in release mode..."
+& cargo test --release --manifest-path (Join-Path $Root "src-tauri\Cargo.toml")
+if ($LASTEXITCODE -ne 0) { throw "cargo test --release failed (exit $LASTEXITCODE); the installer was not built." }
+
+# Signing (P4-19): with ECHO_SIGN_CERT set, Tauri signs the app exe before bundling, and the
+# uninstaller and the installer, through scripts\sign-file.ps1 (see that file for the settings).
+$BuildArgs = @("tauri", "build", "--bundles", "nsis")
+$Signing = [bool]$env:ECHO_SIGN_CERT
+if ($Signing) {
+  $SignScript = Join-Path $PSScriptRoot "sign-file.ps1"
+  $SignConfig = @{ bundle = @{ windows = @{ signCommand = @{
+    cmd = "powershell.exe"
+    args = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $SignScript, "%1")
+  } } } } | ConvertTo-Json -Depth 8
+  $SignConfigPath = Join-Path $Root "src-tauri\target\sign-config.json"
+  New-Item -ItemType Directory -Force -Path (Split-Path -Parent $SignConfigPath) | Out-Null
+  [System.IO.File]::WriteAllText($SignConfigPath, $SignConfig, (New-Object System.Text.UTF8Encoding $false))
+  $BuildArgs += @("--config", $SignConfigPath)
+  Write-Output "Signing with ECHO_SIGN_CERT."
+} else {
+  Write-Output "ECHO_SIGN_CERT is not set: the installer will not be signed."
+}
+& npx.cmd @BuildArgs
 if ($LASTEXITCODE -ne 0) { throw "Tauri NSIS build failed" }
 
 $NsisOut = Join-Path $Root "src-tauri\target\release\bundle\nsis"
@@ -40,3 +68,13 @@ if (-not $SetupExe) {
 $Dest = Join-Path $InstallerDir $SetupExe.Name
 Copy-Item -Path $SetupExe.FullName -Destination $Dest -Force
 Write-Output "Installer copied to: $Dest"
+
+if ($Signing) {
+  $AppExe = Join-Path $Root "src-tauri\target\release\echostream-tv.exe"
+  foreach ($File in @($AppExe, $Dest)) {
+    $Sig = Get-AuthenticodeSignature -FilePath $File
+    if (-not $Sig.SignerCertificate) { throw "$File is not signed." }
+    $Stamp = if ($Sig.TimeStamperCertificate) { "timestamped" } else { "no timestamp" }
+    Write-Output ("Signature of {0}: {1}, signed by {2}, {3}" -f (Split-Path -Leaf $File), $Sig.Status, $Sig.SignerCertificate.Subject, $Stamp)
+  }
+}
