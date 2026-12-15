@@ -11,6 +11,23 @@ pub const BUSY_SLOT_DELAYS_SEC: [u64; 4] = [3, 6, 10, 15];
 pub const RECONNECT_MAX_ATTEMPTS: u32 = 6;
 pub const RECONNECT_DELAYS_SEC: [u64; RECONNECT_MAX_ATTEMPTS as usize] = [2, 4, 8, 16, 30, 30];
 
+/// The mpv log line of a connection that never reached the server: refused, unreachable or no
+/// DNS answer (P4-13). The bundled libmpv fetches HTTP through libcurl, which logs
+/// `curl_easy_strerror`: "Could not connect to server" (CURLE_COULDNT_CONNECT) and "Could not
+/// resolve hostname" (older curl: "Couldn't ..."). FFmpeg's own tcp protocol, used by builds
+/// without curl, logs "Connection to tcp://host:port failed: ..." and "Failed to resolve
+/// hostname ...". curl's "Timeout was reached" is left out: it is the same text after the
+/// connection as before it.
+pub fn is_host_down_log(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("could not connect to server")
+        || lower.contains("couldn't connect to server")
+        || lower.contains("could not resolve host")
+        || lower.contains("couldn't resolve host")
+        || (lower.contains("connection to tcp://") && lower.contains("failed"))
+        || lower.contains("failed to resolve hostname")
+}
+
 /// Delay before reconnect attempt `attempt` (1-based), or `None` once the budget is spent.
 pub fn reconnect_delay_sec(attempt: u32) -> Option<u64> {
     if attempt == 0 || attempt > RECONNECT_MAX_ATTEMPTS {
@@ -460,6 +477,30 @@ pub fn resolve_auto_format_url(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn host_down_log_lines_are_only_failed_connections() {
+        for line in [
+            "error: Could not connect to server",
+            "error: Couldn't connect to server",
+            "error: Could not resolve hostname",
+            "error: Couldn't resolve host name",
+            "tcp: Connection to tcp://127.0.0.1:8799 failed: Connection refused",
+            "tcp: Failed to resolve hostname dead.invalid: No such host is known.",
+        ] {
+            assert!(is_host_down_log(line), "{line}");
+        }
+        for line in [
+            "error: Timeout was reached",
+            "hls: Failed to reload playlist 0",
+            "Failed to open http://127.0.0.1:8799/hls/live.m3u8",
+            "HTTP error 404 Not Found",
+            "error: SSL peer certificate or SSH remote key was not OK",
+            "error: Recv failure: Connection was reset",
+        ] {
+            assert!(!is_host_down_log(line), "{line}");
+        }
+    }
 
     #[test]
     fn certificate_failures_are_recognised() {

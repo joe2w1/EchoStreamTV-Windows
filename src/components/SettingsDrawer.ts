@@ -198,10 +198,11 @@ export function createSettingsDrawer(): HTMLElement {
   };
 
   const buildDiagnosticsText = async (): Promise<string> => {
-    const [lines, stats, logPath] = await Promise.all([
+    const [lines, stats, logPath, report] = await Promise.all([
       api.getPlayerLogs().catch(() => [] as string[]),
       api.getCatalogStats().catch(() => null),
       api.getPlaybackLogPath().catch(() => ""),
+      api.getPlaybackReport().catch(() => ""),
     ]);
     const headerLines = [
       "=== EchoStreamTV Diagnostics ===",
@@ -215,6 +216,7 @@ export function createSettingsDrawer(): HTMLElement {
         `Data Directory: ${stats.dataDir}`
       );
     }
+    if (report) headerLines.push("", "=== Playback Report ===", report);
     headerLines.push("", "=== Scrubbed Playback Logs ===", lines.length ? lines.join("\n") : "No logs recorded yet.");
     return headerLines.join("\n");
   };

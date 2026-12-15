@@ -2886,6 +2886,38 @@ pub async fn get_telemetry(state: State<'_, AppState>) -> AppResult<PlayerTeleme
     run_blocking_infallible(move || player.get_telemetry()).await
 }
 
+/// The copyable playback report (P4-13): what is playing or failed, the HTTP status, codecs,
+/// decoder, dropped frames, the server's state, a recommendation and the last 50 log lines, with
+/// every credential of the stream's source removed.
+#[tauri::command]
+pub async fn get_playback_report(state: State<'_, AppState>, app: tauri::AppHandle) -> AppResult<String> {
+    let player = Arc::clone(&state.player);
+    let snap = run_blocking_infallible(move || player.report_snapshot()).await?;
+    let secrets = match snap.source_id.as_deref() {
+        Some(id) => state
+            .get_credentials_async(id)
+            .await
+            .map(|c| crate::player::report::source_secrets(&c))
+            .unwrap_or_default(),
+        None => Vec::new(),
+    };
+    // The stream's own URL can carry a token the source's credentials don't (an M3U entry).
+    let mut secrets = secrets;
+    secrets.extend(crate::player::report::url_secrets(&snap.url));
+    let version = app.package_info().version.to_string();
+    Ok(crate::player::report::build_report(&crate::player::report::ReportInput {
+        app_version: &version,
+        mpv_version: &snap.mpv_version,
+        telemetry: &snap.telemetry,
+        http_status: snap.http_status,
+        is_live: snap.is_live,
+        vo_fallback_level: snap.vo_fallback_level,
+        host: crate::net::host_guard::status_for_url(&snap.url),
+        logs: &snap.logs,
+        secrets: &secrets,
+    }))
+}
+
 #[tauri::command]
 pub async fn get_player_logs(state: State<'_, AppState>) -> AppResult<Vec<String>> {
     let player = Arc::clone(&state.player);

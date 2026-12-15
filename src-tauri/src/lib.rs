@@ -6,6 +6,7 @@ pub mod epg_cache;
 pub mod error;
 pub mod jobs;
 pub mod models;
+pub mod net;
 pub mod parsers;
 pub mod perf;
 pub mod player;
@@ -386,6 +387,7 @@ pub fn run() {
             commands::select_track,
             commands::get_telemetry,
             commands::get_player_logs,
+            commands::get_playback_report,
             commands::debug_force_vo_fallback,
             commands::debug_video_windows,
             commands::debug_underlay_sync,

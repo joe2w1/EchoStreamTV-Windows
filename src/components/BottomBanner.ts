@@ -209,6 +209,21 @@ export function createBottomBanner(
       .finally(() => (retryBtn.disabled = false));
   };
 
+  // A playback report to paste into a support message, credentials removed (P4-13).
+  const reportBtn = el("button", "btn-glass hidden", "Copy report");
+  reportBtn.title = "Copy a playback report (no passwords) to paste into a support message";
+  reportBtn.onclick = async () => {
+    reportBtn.disabled = true;
+    try {
+      await navigator.clipboard.writeText(await api.getPlaybackReport());
+      showToast("Playback report copied", "ok");
+    } catch (e) {
+      showToast(`Could not copy the report: ${e}`, "error");
+    } finally {
+      reportBtn.disabled = false;
+    }
+  };
+
   // Untrusted certificate (P1-31): trust this provider only after a clear warning.
   const trustBtn = el("button", "btn-glass hidden", "Trust anyway…");
   trustBtn.title = "This provider's certificate is not trusted";
@@ -324,7 +339,7 @@ export function createBottomBanner(
     store.set({ activeView: cur === "quick-guide" ? "live" : "quick-guide", drawerOpen: false });
   };
 
-  controls.append(retryBtn, trustBtn, backToLiveBtn, stopVodBtn, nextEpBtn, rewBtn, playBtn, fwdBtn, muteBtn, volRange, tracksBtn, lastBtn, qgBtn);
+  controls.append(retryBtn, reportBtn, trustBtn, backToLiveBtn, stopVodBtn, nextEpBtn, rewBtn, playBtn, fwdBtn, muteBtn, volRange, tracksBtn, lastBtn, qgBtn);
   banner.append(infoCol, controls);
 
   let epgChannelId: string | null = null;
@@ -435,6 +450,7 @@ export function createBottomBanner(
     }
 
     retryBtn.classList.toggle("hidden", !(t.state === "error" && t.canRetry));
+    reportBtn.classList.toggle("hidden", !(t.state === "error" || t.state === "reconnecting"));
     trustSourceId = t.state === "error" && t.problemKind === "certUntrusted" ? t.problemSourceId : "";
     trustBtn.classList.toggle("hidden", !trustSourceId);
 
