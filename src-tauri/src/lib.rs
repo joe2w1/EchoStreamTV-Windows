@@ -102,6 +102,7 @@ fn finish_setup(app: &AppHandle, db: Arc<Database>, installer_setup_mode: bool) 
         eprintln!("DVR: {reconciled} interrupted recording(s) settled, {continued} continued");
     }
     dvr.spawn_scheduler();
+    dvr.spawn_progress_events(app.clone());
 
     let player = PlayerManager::new(
         app.clone(),
@@ -445,6 +446,7 @@ pub fn run() {
             commands::timeshift_back_to_live,
             commands::list_recordings,
             commands::schedule_recording,
+            commands::update_recording_schedule,
             commands::stop_recording,
             commands::delete_recording,
             commands::play_recording,

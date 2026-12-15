@@ -2,14 +2,67 @@ import logoHorizontal from "../assets/logo-horizontal.png";
 import { api } from "../api/tauri";
 import { defaultKeybindings, formatKeyCode, SHORTCUT_DEFS } from "../state/shortcuts";
 import { SettingsTab, store } from "../state/store";
-import type { CatalogStats, ChannelItem } from "../types";
+import type { CatalogStats, ChannelItem, RecordingItem, RepeatRule } from "../types";
 import { expiryBadgeText, shouldWarnExpiry } from "../utils/accountExpiry";
 import { clear, el, formatTime, showToast } from "../utils/dom";
 import { isCancelledError, renderJobsPanel } from "../state/jobs";
+import { latestRecordingProgress, recordingProgressText } from "../state/recordingProgress";
 import { openAddAccountModal, openEditSourceModal } from "./AccountModal";
 import { confirmDialog } from "./Dialog";
 import { promptParentalPin, promptPinEntryModal } from "./PinModal";
 import { openRemoteEditModal } from "./RemoteEditModal";
+
+/**
+ * P4-06: padding before and after (minutes) and the repeat rule of a scheduled recording; while
+ * it records, only the rule.
+ */
+function recordingRulesEditor(rec: RecordingItem): HTMLElement {
+  const box = el("div", "transport-controls");
+  box.style.flexBasis = "100%";
+  box.style.gap = "6px";
+  const minutes = (label: string, sec: number) => {
+    const input = el("input") as HTMLInputElement;
+    input.type = "number";
+    input.min = "0";
+    input.max = "60";
+    input.step = "0.5";
+    input.value = String(sec / 60);
+    input.style.width = "64px";
+    input.disabled = rec.state !== "scheduled";
+    input.setAttribute("aria-label", label);
+    box.append(el("span", "panel-subtitle", label), input);
+    return input;
+  };
+  const pre = minutes("Start early (min)", rec.prePadSec);
+  const post = minutes("End late (min)", rec.postPadSec);
+  const repeat = el("select") as HTMLSelectElement;
+  repeat.setAttribute("aria-label", "Repeat");
+  for (const [value, label] of [["once", "Once"], ["daily", "Daily"], ["weekly", "Weekly"]] as const) {
+    const o = el("option", undefined, label) as HTMLOptionElement;
+    o.value = value;
+    o.selected = rec.repeatRule === value;
+    repeat.append(o);
+  }
+  const save = el("button", "btn-glass", "Save");
+  save.onclick = async () => {
+    const preSec = Math.round(Number(pre.value) * 60);
+    const postSec = Math.round(Number(post.value) * 60);
+    if (!Number.isFinite(preSec) || !Number.isFinite(postSec)) {
+      showToast("Enter the padding in minutes", "warn");
+      return;
+    }
+    try {
+      const updated = await api.updateRecordingSchedule(rec.id, preSec, postSec, repeat.value as RepeatRule);
+      store.upsertRecording(updated);
+      api.listRecordings().then((r) => store.set({ recordings: r })).catch(() => {});
+      showToast("Recording updated", "ok");
+    } catch (err) {
+      showToast(String(err).replace(/^Invalid input: /, ""), "warn");
+    }
+  };
+  box.append(el("span", "panel-subtitle", "Repeat"), repeat, save);
+  return box;
+}
 
 export function createSettingsDrawer(): HTMLElement {
   const drawer = el("aside", "settings-drawer glass-panel hidden");
@@ -1002,10 +1055,21 @@ export function createSettingsDrawer(): HTMLElement {
         info.style.gap = "8px";
         info.style.flexWrap = "wrap";
         const sizeMb = (rec.bytesWritten / (1024 * 1024)).toFixed(1);
-        info.append(
-          el("span", undefined, `${rec.title} · ${rec.channelName} (${sizeMb} MB)`),
-          el("span", "search-badge", rec.state)
-        );
+        if (rec.state === "recording") {
+          // Size and time recorded, updated once a second in place (P4-06).
+          const live = el("span", undefined, "");
+          live.dataset.recProgress = rec.id;
+          const p = latestRecordingProgress(rec.id);
+          live.textContent = p ? recordingProgressText(p) : `● REC · ${sizeMb} MB`;
+          info.append(el("span", undefined, `${rec.title} · ${rec.channelName}`), live);
+        } else {
+          info.append(el("span", undefined, `${rec.title} · ${rec.channelName} (${sizeMb} MB)`));
+        }
+        info.append(el("span", "search-badge", rec.state));
+        if (rec.repeatRule !== "once") info.append(el("span", "search-badge", `↻ ${rec.repeatRule}`));
+        if (rec.state === "scheduled") {
+          info.append(el("span", "panel-subtitle", `${formatTime(rec.startUtcMs)}–${formatTime(rec.stopUtcMs)}`));
+        }
 
         const actions = el("div", "transport-controls");
         const playBtn = el("button", "btn-glass", "▶ Play");
@@ -1051,6 +1115,7 @@ export function createSettingsDrawer(): HTMLElement {
 
         actions.append(playBtn, stopBtn, delBtn);
         row.append(info, actions);
+        if (rec.state === "scheduled" || rec.state === "recording") row.append(recordingRulesEditor(rec));
         recCard.appendChild(row);
       }
     }

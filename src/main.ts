@@ -9,6 +9,7 @@ import { promptParentalPin } from "./components/PinModal";
 import { createQuickGuide } from "./components/QuickGuide";
 import { createSearchView } from "./components/SearchView";
 import { createSettingsDrawer } from "./components/SettingsDrawer";
+import { startRecordingProgress } from "./state/recordingProgress";
 import { createSetupWizard } from "./components/SetupWizard";
 import { waitForStartup } from "./components/StartupScreen";
 import { createTitleBar } from "./components/TitleBar";
@@ -234,6 +235,8 @@ async function boot(): Promise<void> {
   await api.onSyncProblem((message) => showToast(message, "error"));
   // Job progress for the Settings drawer's status rows (P2-12).
   void startJobTracking();
+  // Running recordings' size and time, and their starts and ends (P4-06).
+  void startRecordingProgress();
 
   const maybeWarnAccountExpiry = () => {
     const expiring = earliestExpiringSource(store.get().sources);
