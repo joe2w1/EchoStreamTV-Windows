@@ -275,18 +275,25 @@ pub fn aligned_start_ms(catchup_type: &str, ms: i64) -> i64 {
     }
 }
 
-pub fn jump_target_ms(
-    position_ms: i64,
-    delta_ms: i64,
-    length_ms: i64,
+/// The archive start for a catch-up seek, in absolute Unix ms (P4-01). Archives start on whole
+/// minutes (`xc`) or seconds (other types), so the target is rounded to that step: up when seeking
+/// forward, so the stream never starts before the requested time; down when seeking back. The
+/// result is kept inside the programme, and at least 60 s before its end.
+pub fn align_catchup_target_abs_ms(
+    target_ms: i64,
+    current_ms: i64,
     minute_aligned: bool,
+    prog_start_ms: i64,
+    prog_end_ms: i64,
 ) -> i64 {
-    let mut target = position_ms + delta_ms;
-    if minute_aligned && delta_ms > 0 {
-        target = (target + 59_999) / 60_000 * 60_000;
-    }
-    let max_pos = (length_ms - 60_000).max(0);
-    target.clamp(0, max_pos)
+    let step = if minute_aligned { 60_000 } else { 1_000 };
+    let aligned = if target_ms > current_ms {
+        target_ms.div_euclid(step) * step + if target_ms.rem_euclid(step) > 0 { step } else { 0 }
+    } else {
+        target_ms.div_euclid(step) * step
+    };
+    let max_start = (prog_end_ms - 60_000).max(prog_start_ms);
+    aligned.clamp(prog_start_ms, max_start)
 }
 
 pub fn parse_gmt_offset_sec(tz: &str) -> Option<i32> {
@@ -490,11 +497,32 @@ mod tests {
         assert_eq!(aligned_start_ms("xc", 125_432), 120_000);
         assert_eq!(aligned_start_ms("shift", 125_432), 125_000);
 
-        // jump_target_ms
-        assert_eq!(jump_target_ms(5_000, 30_000, 600_000, true), 60_000);
-        assert_eq!(jump_target_ms(5_000, 30_000, 600_000, false), 35_000);
-        assert_eq!(jump_target_ms(500_000, 120_000, 600_000, false), 540_000);
-        assert_eq!(jump_target_ms(10_000, -30_000, 600_000, true), 0);
+        // align_catchup_target_abs_ms (P4-01): the spec's cases, on a 10:00-11:00 programme.
+        let t = |h: i64, m: i64, s: i64| ((h * 60 + m) * 60 + s) * 1000;
+        let (p0, p1) = (t(10, 0, 0), t(11, 0, 0));
+        // Forward +30 s from 10:00:10 -> 10:01:00 (never before the requested 10:00:40).
+        assert_eq!(align_catchup_target_abs_ms(t(10, 0, 40), t(10, 0, 10), true, p0, p1), t(10, 1, 0));
+        // Backward -30 s from 10:00:50 -> 10:00:00.
+        assert_eq!(align_catchup_target_abs_ms(t(10, 0, 20), t(10, 0, 50), true, p0, p1), t(10, 0, 0));
+        // Already on a minute: unchanged both ways.
+        assert_eq!(align_catchup_target_abs_ms(t(10, 5, 0), t(10, 4, 0), true, p0, p1), t(10, 5, 0));
+        assert_eq!(align_catchup_target_abs_ms(t(10, 5, 0), t(10, 6, 0), true, p0, p1), t(10, 5, 0));
+        // Second steps for other archive types.
+        assert_eq!(align_catchup_target_abs_ms(t(10, 0, 40) + 400, t(10, 0, 10), false, p0, p1), t(10, 0, 41));
+        assert_eq!(align_catchup_target_abs_ms(t(10, 0, 40) + 400, t(10, 0, 50), false, p0, p1), t(10, 0, 40));
+        // Clamped to the programme, and to 60 s before its end.
+        assert_eq!(align_catchup_target_abs_ms(t(9, 59, 0), t(10, 0, 30), true, p0, p1), p0);
+        assert_eq!(align_catchup_target_abs_ms(t(10, 59, 30), t(10, 50, 0), true, p0, p1), t(10, 59, 0));
+        // Any forward seek inside the programme starts at or after the requested time.
+        for cur in (0..3_000_000).step_by(37_123) {
+            for d in [1_000, 10_000, 30_000, 59_999, 60_000, 61_000, 300_000] {
+                let (c, want) = (p0 + cur, p0 + cur + d);
+                if want <= p1 - 120_000 {
+                    let got = align_catchup_target_abs_ms(want, c, true, p0, p1);
+                    assert!(got >= want && got - want < 60_000, "cur {cur} d {d}: {got} vs {want}");
+                }
+            }
+        }
 
         // in_archive & parse_gmt_offset_sec
         assert!(in_archive("xc", 0, now * 1000 - 2 * 86_400_000, now * 1000));

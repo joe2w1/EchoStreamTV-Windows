@@ -14,7 +14,7 @@ use crate::error::{AppError, AppResult};
 use crate::models::{
     AudioDeviceInfo, MultiViewSlotStatusInfo, PlaybackSettings, SourceCredentials,
 };
-use crate::parsers::catchup::{build_m3u_catchup_url_with_offset, build_xtream_catchup_url};
+use crate::parsers::catchup::{align_catchup_target_abs_ms, build_m3u_catchup_url_with_offset, build_xtream_catchup_url};
 use crate::parsers::xtream::check_provider_status;
 use crate::player::mpv_ffi::{
     parse_end_file, parse_log_message, parse_property_change, MpvInstance, PropertyChangeValue,
@@ -2487,15 +2487,16 @@ impl PlayerManager {
         } else {
             val_sec.clamp(0.0, prog_dur_sec)
         };
-        let jump_target_ms = cu.prog_start_sec * 1000 + (target_offset_ms_round(target_offset_sec));
-        let minute_aligned = cu.catchup_type == "xc";
-        let aligned_start_ms = if minute_aligned {
-            (jump_target_ms / 60_000) * 60_000
-        } else {
-            (jump_target_ms / 1_000) * 1_000
-        };
-        let max_start_sec = (cu.prog_stop_sec - 60).max(cu.prog_start_sec);
-        let new_start_sec = (aligned_start_ms / 1000).clamp(cu.prog_start_sec, max_start_sec);
+        // P4-01: forward seeks round up to the archive's step (a whole minute for `xc`), so they
+        // never start before the requested time; backward seeks round down.
+        let prog_start_ms = cu.prog_start_sec * 1000;
+        let new_start_sec = align_catchup_target_abs_ms(
+            prog_start_ms + target_offset_ms_round(target_offset_sec),
+            prog_start_ms + target_offset_ms_round(cur_offset_sec),
+            cu.catchup_type == "xc",
+            prog_start_ms,
+            cu.prog_stop_sec * 1000,
+        ) / 1000;
         let new_url = if cu.catchup_type == "xc" {
             build_xtream_catchup_url(
                 &cu.xtream_server,
