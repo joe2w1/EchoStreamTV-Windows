@@ -45,6 +45,8 @@ pub struct HlsPlaylist {
     pub media_sequence: u64,
     pub target_duration_s: u64,
     pub segments: Vec<String>,
+    /// Per segment: an #EXT-X-DISCONTINUITY comes before it.
+    pub discontinuity: Vec<bool>,
     pub ended: bool,
     pub unsupported: Option<String>,
 }
@@ -76,6 +78,8 @@ impl HlsPlaylist {
 
         let mut variants = Vec::new();
         let mut segments = Vec::new();
+        let mut discontinuity = Vec::new();
+        let mut discontinuity_next = false;
         let mut media_sequence = 0u64;
         let mut target_duration_s = 6u64;
         let mut ended = false;
@@ -108,6 +112,8 @@ impl HlsPlaylist {
                         .map(|v| (v as u64).max(1))
                         .unwrap_or(6);
                 }
+            } else if upper == "#EXT-X-DISCONTINUITY" {
+                discontinuity_next = true;
             } else if upper.starts_with("#EXT-X-ENDLIST") {
                 ended = true;
             } else if upper.starts_with("#EXT-X-MAP") {
@@ -122,6 +128,7 @@ impl HlsPlaylist {
                 variants.push((bw, Self::resolve(base_url, line)));
             } else {
                 segments.push(Self::resolve(base_url, line));
+                discontinuity.push(std::mem::take(&mut discontinuity_next));
             }
         }
 
@@ -130,6 +137,7 @@ impl HlsPlaylist {
             media_sequence,
             target_duration_s,
             segments,
+            discontinuity,
             ended,
             unsupported,
         }
@@ -560,6 +568,16 @@ mod tests {
         assert!(HlsPlaylist::parse(enc, "http://h/a.m3u8")
             .unsupported
             .is_some());
+    }
+
+    #[test]
+    fn hls_playlist_notes_discontinuities() {
+        let list = HlsPlaylist::parse(
+            "#EXTM3U\n#EXT-X-DISCONTINUITY-SEQUENCE:3\n#EXTINF:2,\na.ts\n#EXT-X-DISCONTINUITY\n#EXTINF:2,\nb.ts\n#EXTINF:2,\nc.ts\n",
+            "http://h/x/list.m3u8",
+        );
+        assert_eq!(list.segments.len(), 3);
+        assert_eq!(list.discontinuity, vec![false, true, false]);
     }
 
     #[test]
