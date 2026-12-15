@@ -1,6 +1,7 @@
 import { api } from "../api/tauri";
 import { formatKeyCode } from "../state/shortcuts";
 import { cachedFallback, onFallback, wantFallbacks } from "../state/epgFallbackQueue";
+import { externalPlayerName, handOffToExternal, onExternalPlayersChanged } from "../state/externalPlayer";
 import { guideKeys, programsByKey } from "../state/epgMappings";
 import { onGuideChanged } from "../state/guideChanges";
 import { store, type AppStoreState } from "../state/store";
@@ -226,6 +227,18 @@ export function createBottomBanner(
     }
   };
 
+  // Hand the stream to mpv or VLC (P4-10): offered while playing, and after a failure the app
+  // cannot play (another player may).
+  const externalBtn = el("button", "btn-glass hidden", "Open in player");
+  externalBtn.onclick = async () => {
+    externalBtn.disabled = true;
+    try {
+      await handOffToExternal();
+    } finally {
+      externalBtn.disabled = false;
+    }
+  };
+
   // Untrusted certificate (P1-31): trust this provider only after a clear warning.
   const trustBtn = el("button", "btn-glass hidden", "Trust anyway…");
   trustBtn.title = "This provider's certificate is not trusted";
@@ -341,7 +354,7 @@ export function createBottomBanner(
     store.set({ activeView: cur === "quick-guide" ? "live" : "quick-guide", drawerOpen: false });
   };
 
-  controls.append(retryBtn, reportBtn, trustBtn, backToLiveBtn, stopVodBtn, nextEpBtn, rewBtn, playBtn, fwdBtn, muteBtn, volRange, tracksBtn, lastBtn, qgBtn);
+  controls.append(retryBtn, reportBtn, externalBtn, trustBtn, backToLiveBtn, stopVodBtn, nextEpBtn, rewBtn, playBtn, fwdBtn, muteBtn, volRange, tracksBtn, lastBtn, qgBtn);
   banner.append(infoCol, controls);
 
   let epgChannelId: string | null = null;
@@ -455,6 +468,17 @@ export function createBottomBanner(
     reportBtn.classList.toggle("hidden", !(t.state === "error" || t.state === "reconnecting"));
     trustSourceId = t.state === "error" && t.problemKind === "certUntrusted" ? t.problemSourceId : "";
     trustBtn.classList.toggle("hidden", !trustSourceId);
+    const extName = externalPlayerName();
+    const handable =
+      !!extName &&
+      !t.timeshiftActive &&
+      (t.state === "playing" || t.state === "paused" || t.state === "error" || t.state === "reconnecting");
+    externalBtn.classList.toggle("hidden", !handable);
+    if (handable) {
+      setText(externalBtn, `⧉ Open in ${extName}`);
+      externalBtn.title =
+        t.state === "error" ? `This stream may still play in ${extName}` : `Continue in ${extName} from here`;
+    }
 
     let pct = 0;
     if (t.errorMessage) {
@@ -651,6 +675,7 @@ export function createBottomBanner(
   }, ["telemetry", "prevChannelId", "currentChannelId", "display", "activeView"]);
   vodContinuity.subscribe(() => syncLiveEpg(store.get(), false));
   // A guide import or a match change: the live channel's now and next again (P4-12).
+  onExternalPlayersChanged(() => renderBanner());
   onGuideChanged(() => {
     if (liveEpgWanted(store.get())) void refreshLiveChannelEpg();
   });

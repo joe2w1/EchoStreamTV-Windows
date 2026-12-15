@@ -145,6 +145,7 @@ fn finish_setup(app: &AppHandle, db: Arc<Database>, installer_setup_mode: bool) 
         relay_sessions: Arc::new(crate::relay::RelaySessions::default()),
         zap_book,
         jobs: Arc::clone(&jobs),
+        external: Arc::new(crate::player::external::ExternalPlayers::default()),
     });
 
     let player_for_events = Arc::clone(&player);
@@ -378,6 +379,13 @@ pub fn run() {
             commands::play_vod_movie,
             commands::play_vod_episode,
             commands::stop_playback,
+            commands::get_external_player_settings,
+            commands::save_external_player_settings,
+            commands::find_external_players,
+            commands::play_external,
+            commands::external_player_status,
+            commands::close_external_player,
+            commands::debug_external_seek,
             commands::retry_playback,
             commands::toggle_pause,
             commands::toggle_mute,

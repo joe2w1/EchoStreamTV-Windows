@@ -43,6 +43,10 @@ import type {
   VodTitle,
   VodTitlePage,
   VodWatchlistEntry,
+  ExternalEnded,
+  ExternalPlayerSettings,
+  ExternalPlayersFound,
+  ExternalStatus,
 } from "../types";
 
 export const api = {
@@ -337,6 +341,19 @@ export const api = {
     listen<MultiViewSlotStatusInfo[]>("multiview-status", (ev) => cb(ev.payload)),
   /** P3-09: the backend stopped every tile (leaving Multi-View, Stop All, or a minimize). */
   onMultiviewStopped: (cb: () => void): Promise<UnlistenFn> => listen("multiview-stopped", () => cb()),
+
+  // P4-10: external player handoff.
+  getExternalPlayerSettings: () => invoke<ExternalPlayerSettings>("get_external_player_settings"),
+  saveExternalPlayerSettings: (settings: ExternalPlayerSettings) =>
+    invoke<ExternalPlayerSettings>("save_external_player_settings", { settings }),
+  findExternalPlayers: () => invoke<ExternalPlayersFound>("find_external_players"),
+  /** Hands what plays (or failed) to mpv or VLC; `resume` keeps a VOD title's position saved. */
+  playExternal: (player: "mpv" | "vlc" | null, resume: VodResumeEntry | null) =>
+    invoke<ExternalStatus>("play_external", { player, resume }),
+  externalPlayerStatus: () => invoke<ExternalStatus>("external_player_status"),
+  closeExternalPlayer: () => invoke<ExternalStatus>("close_external_player"),
+  onExternalPlayerEnded: (cb: (ev: ExternalEnded) => void): Promise<UnlistenFn> =>
+    listen<ExternalEnded>("external-player-ended", (ev) => cb(ev.payload)),
 
   win: () => getCurrentWindow(),
 };

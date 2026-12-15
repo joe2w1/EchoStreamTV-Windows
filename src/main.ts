@@ -19,12 +19,13 @@ import { store } from "./state/store";
 import { vodContinuity } from "./state/vodContinuity";
 import type { ChannelItem, ReminderItem, VodTitle } from "./types";
 import { dayNumber, earliestExpiringSource } from "./utils/accountExpiry";
-import { clear, el, showToast } from "./utils/dom";
+import { clear, el, formatDurationSec, showToast } from "./utils/dom";
 import { errorMessage } from "./utils/scrub";
 import { installDialogA11y } from "./utils/focusTrap";
 import { startJobTracking } from "./state/jobs";
 import { loadEpgMappings } from "./state/epgMappings";
 import { guideChanged } from "./state/guideChanges";
+import { refreshExternalPlayers } from "./state/externalPlayer";
 import { navigateToView, openSettingsDrawer, toggleSettingsDrawer } from "./state/navigation";
 
 async function boot(): Promise<void> {
@@ -236,6 +237,14 @@ async function boot(): Promise<void> {
   });
   // A background guide or VOD sync that failed kept the previous data (P1-01).
   await api.onSyncProblem((message) => showToast(message, "error"));
+  // P4-10: which external players exist, and what a closed one saved.
+  void refreshExternalPlayers();
+  await api.onExternalPlayerEnded((ev) => {
+    if (ev.saved) {
+      const where = ev.finished ? "marked as watched" : `saved at ${formatDurationSec(ev.positionSec)}`;
+      showToast(`${ev.player} closed: ${ev.title} ${where}`, "ok");
+    }
+  });
   // Job progress for the Settings drawer's status rows (P2-12).
   void startJobTracking();
   // Running recordings' size and time, and their starts and ends (P4-06).

@@ -211,6 +211,24 @@ class VodContinuityManager {
     this.notify();
   }
 
+  /**
+   * The active title's resume entry at its current position, for a handoff to an external
+   * player (P4-10). Ends the session here: from now on the backend keeps the entry up to date
+   * from the external player's position.
+   */
+  handoffEntry(): VodResumeEntry | null {
+    this.cancelUpNext();
+    this.stopSaveTimer();
+    const active = this.session;
+    this.session = null;
+    this.notify();
+    if (!active) return null;
+    const t = store.get().telemetry;
+    const pos = t.timePos >= 1 ? t.timePos : Math.max(active.maxSeenPosSec, active.initialResumeSec);
+    const dur = t.duration > 0 ? t.duration : active.lastDurationSec;
+    return this.buildEntry(active, pos, dur, false);
+  }
+
   async flushAndClear(): Promise<void> {
     this.cancelUpNext();
     this.stopSaveTimer();
@@ -393,7 +411,20 @@ class VodContinuityManager {
     durationSec: number,
     finished: boolean,
   ): Promise<void> {
-    const entry: VodResumeEntry = {
+    try {
+      await api.saveVodResume(this.buildEntry(active, positionSec, durationSec, finished));
+    } catch {
+      // ignore background save errors
+    }
+  }
+
+  private buildEntry(
+    active: VodSession,
+    positionSec: number,
+    durationSec: number,
+    finished: boolean,
+  ): VodResumeEntry {
+    return {
       itemKey: active.itemKey,
       sourceId: active.sourceId,
       kind: active.kind,
@@ -410,11 +441,6 @@ class VodContinuityManager {
       episode: active.kind === "episode" ? active.episode.num : 0,
       updatedAtMs: Date.now(),
     };
-    try {
-      await api.saveVodResume(entry);
-    } catch {
-      // ignore background save errors
-    }
   }
 
   private async triggerUpNext(active: EpisodeSession): Promise<void> {

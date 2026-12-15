@@ -335,6 +335,40 @@ export interface JobEvent {
   message: string | null;
 }
 
+/** Settings › Playback › External Player (P4-10); kept apart from playback settings. */
+export interface ExternalPlayerSettings {
+  preferred: "auto" | "mpv" | "vlc";
+  mpvPath: string;
+  vlcPath: string;
+}
+
+/** The players found (configured path, PATH, install folders), with their paths. */
+export interface ExternalPlayersFound {
+  mpv: string | null;
+  vlc: string | null;
+  preferred: string;
+}
+
+export interface ExternalStatus {
+  running: boolean;
+  player: string;
+  pid: number;
+  title: string;
+  itemKey: string;
+  positionSec: number;
+  durationSec: number;
+}
+
+export interface ExternalEnded {
+  player: string;
+  title: string;
+  itemKey: string;
+  positionSec: number;
+  durationSec: number;
+  finished: boolean;
+  saved: boolean;
+}
+
 export interface VodResumeEntry {
   itemKey: string;
   sourceId: string;
