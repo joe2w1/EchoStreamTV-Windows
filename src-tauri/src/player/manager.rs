@@ -2378,6 +2378,18 @@ impl PlayerManager {
         st.active_url == url || st.target.as_ref().is_some_and(|t| t.url == url)
     }
 
+    /// What the primary player plays, or failed on, and its position: for a handoff to an
+    /// external player (P4-10). Not during timeshift, whose stream is a local buffer.
+    pub fn handoff_target(&self) -> AppResult<(PlayTarget, f64)> {
+        let tel = self.get_telemetry();
+        if tel.timeshift_active {
+            return Err(AppError::Invalid("Return to live before opening an external player".into()));
+        }
+        let target = self.state.lock().target.clone();
+        let target = target.ok_or_else(|| AppError::Invalid("Nothing is playing".into()))?;
+        Ok((target, tel.time_pos))
+    }
+
     pub fn stop_primary(&self) {
         self.generation.fetch_add(1, Ordering::SeqCst);
         self.stop_timeshift_internal(true);

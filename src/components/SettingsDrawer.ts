@@ -2,7 +2,15 @@ import logoHorizontal from "../assets/logo-horizontal.png";
 import { api } from "../api/tauri";
 import { defaultKeybindings, formatKeyCode, SHORTCUT_DEFS } from "../state/shortcuts";
 import { SettingsTab, store } from "../state/store";
-import type { CatalogStats, ChannelItem, RecordingItem, RepeatRule } from "../types";
+import type {
+  CatalogStats,
+  ChannelItem,
+  ExternalPlayerSettings,
+  ExternalPlayersFound,
+  RecordingItem,
+  RepeatRule,
+} from "../types";
+import { externalPlayersFound, refreshExternalPlayers } from "../state/externalPlayer";
 import { expiryBadgeText, shouldWarnExpiry } from "../utils/accountExpiry";
 import { clear, el, formatTime, showToast } from "../utils/dom";
 import { isCancelledError, renderJobsPanel } from "../state/jobs";
@@ -751,6 +759,65 @@ export function createSettingsDrawer(): HTMLElement {
     inactivityRow.appendChild(inactivitySel);
     sleepCard.appendChild(inactivityRow);
 
+    // External player (P4-10): where mpv and VLC are, and which one a handoff uses.
+    const extCard = el("div", "setting-card");
+    extCard.appendChild(el("h4", undefined, "External Player"));
+    const extNote = el("p", "panel-subtitle", "Looking for mpv and VLC…");
+    const extPref = el("select", "input-field") as HTMLSelectElement;
+    extPref.style.width = "210px";
+    for (const [v, l] of [
+      ["auto", "Auto (mpv, else VLC)"],
+      ["mpv", "mpv"],
+      ["vlc", "VLC"],
+    ]) {
+      const opt = el("option", undefined, l) as HTMLOptionElement;
+      opt.value = v;
+      extPref.appendChild(opt);
+    }
+    const prefRow = el("div", "setting-row");
+    prefRow.append(el("span", undefined, "Open Streams In"), extPref);
+    const pathInput = (placeholder: string) => {
+      const i = el("input", "input-field") as HTMLInputElement;
+      i.placeholder = placeholder;
+      i.spellcheck = false;
+      i.style.width = "100%";
+      return i;
+    };
+    const mpvPath = pathInput("Found automatically, or C:\\…\\mpv.exe");
+    const vlcPath = pathInput("Found automatically, or C:\\…\\vlc.exe");
+    const mpvRow = el("label", "setting-row");
+    mpvRow.append(el("span", undefined, "mpv Path"), mpvPath);
+    const vlcRow = el("label", "setting-row");
+    vlcRow.append(el("span", undefined, "VLC Path"), vlcPath);
+    const extSave = el("button", "btn-glass", "Save External Player");
+    extCard.append(prefRow, mpvRow, vlcRow, extNote, extSave);
+    const showFound = (f: ExternalPlayersFound) => {
+      extNote.textContent = `mpv: ${f.mpv ?? "not found"} · VLC: ${f.vlc ?? "not found"}`;
+    };
+    void api.getExternalPlayerSettings().then((s) => {
+      extPref.value = s.preferred;
+      mpvPath.value = s.mpvPath;
+      vlcPath.value = s.vlcPath;
+    });
+    showFound(externalPlayersFound());
+    void refreshExternalPlayers().then(showFound);
+    extSave.onclick = async () => {
+      extSave.disabled = true;
+      try {
+        await api.saveExternalPlayerSettings({
+          preferred: extPref.value as ExternalPlayerSettings["preferred"],
+          mpvPath: mpvPath.value.trim(),
+          vlcPath: vlcPath.value.trim(),
+        });
+        showFound(await refreshExternalPlayers());
+        showToast("External player saved", "ok");
+      } catch (err) {
+        showToast(`${err}`, "error");
+      } finally {
+        extSave.disabled = false;
+      }
+    };
+
     // Diagnostic Logs
     const logActions = el("div", "transport-controls");
     logActions.style.flexWrap = "wrap";
@@ -772,7 +839,7 @@ export function createSettingsDrawer(): HTMLElement {
     exportLogsBtn.onclick = () => void exportDiagnostics();
     logActions.append(logsBtn, copyLogsBtn, exportLogsBtn);
 
-    body.append(card, sleepCard, logActions, logBox);
+    body.append(card, extCard, sleepCard, logActions, logBox);
   };
 
   const renderGuideTab = () => {

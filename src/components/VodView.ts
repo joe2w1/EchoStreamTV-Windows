@@ -1680,6 +1680,13 @@ export function createVodView(): VodViewHandle {
     void loadWatchlistView();
   };
 
+  // P4-10: an external player closed; its last position is in the progress lists now.
+  void api.onExternalPlayerEnded((ev) => {
+    if (!ev.saved || store.get().activeView !== "vod") return;
+    if (mode === "continue") void loadProgressView(true);
+    else if (mode === "history") void loadProgressView(false);
+  });
+
   store.subscribe((s) => {
     const active = s.sources.filter((x) => x.isActive);
     const primary = active.find((x) => x.isPrimary) ?? active[0];

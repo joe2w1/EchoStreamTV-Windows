@@ -1,3 +1,4 @@
+pub mod external;
 pub mod manager;
 pub mod mpv_ffi;
 pub mod report;

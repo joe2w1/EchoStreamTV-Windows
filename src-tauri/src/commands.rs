@@ -58,6 +58,8 @@ pub struct AppState {
     pub zap_book: Arc<crate::bookkeeping::ZapBookkeeper>,
     /// Refreshes and syncs with progress and cancellation (P2-12).
     pub jobs: Arc<crate::jobs::JobManager>,
+    /// The mpv or VLC a stream was handed to (P4-10).
+    pub external: Arc<crate::player::external::ExternalPlayers>,
 }
 
 type CredentialsCache = RwLock<HashMap<String, ZeroizingSourceCredentials>>;
@@ -2977,6 +2979,145 @@ pub async fn retry_playback(state: State<'_, AppState>) -> AppResult<()> {
 pub async fn stop_playback(state: State<'_, AppState>) -> AppResult<()> {
     let player = Arc::clone(&state.player);
     run_blocking_infallible(move || player.stop_primary()).await
+}
+
+// --- External player handoff (P4-10) ---
+
+use crate::player::external::{
+    self, ExternalEnded, ExternalPlayerSettings, ExternalPlayersFound, ExternalSink, ExternalStatus, HandoffMedia,
+    PlayerKind,
+};
+
+const EXTERNAL_PLAYER_KEY: &str = "external_player";
+
+fn external_settings(db: &Database) -> ExternalPlayerSettings {
+    db.get_setting(EXTERNAL_PLAYER_KEY).ok().flatten().unwrap_or_default()
+}
+
+/// A session's saves go through the progress bookkeeping (P2-10); its last one is flushed
+/// before the UI hears that the player closed, so a reload of Continue Watching shows it.
+struct ExternalSessionSink {
+    app: tauri::AppHandle,
+    zap_book: Arc<crate::bookkeeping::ZapBookkeeper>,
+    player: Arc<PlayerManager>,
+}
+
+impl ExternalSink for ExternalSessionSink {
+    fn save_progress(&self, entry: VodResumeEntry) {
+        self.zap_book.note_progress(WatchProgressOp::Save(entry));
+    }
+
+    fn ended(&self, ended: ExternalEnded) {
+        let zap_book = Arc::clone(&self.zap_book);
+        let app = self.app.clone();
+        tauri::async_runtime::spawn(async move {
+            let _ = tokio::task::spawn_blocking(move || zap_book.flush()).await;
+            let _ = tauri::Emitter::emit(&app, "external-player-ended", ended);
+        });
+    }
+
+    fn log(&self, line: &str) {
+        self.player.push_log(line);
+    }
+}
+
+#[tauri::command]
+pub async fn get_external_player_settings(state: State<'_, AppState>) -> AppResult<ExternalPlayerSettings> {
+    let db = Arc::clone(&state.db);
+    run_blocking(move || Ok(external_settings(&db))).await
+}
+
+#[tauri::command]
+pub async fn save_external_player_settings(
+    state: State<'_, AppState>,
+    settings: ExternalPlayerSettings,
+) -> AppResult<ExternalPlayerSettings> {
+    require_settings_access_async(&state).await?;
+    let checked = settings.validated()?;
+    let db = Arc::clone(&state.db);
+    run_blocking(move || {
+        db.set_setting(EXTERNAL_PLAYER_KEY, &checked)?;
+        Ok(checked)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn find_external_players(state: State<'_, AppState>) -> AppResult<ExternalPlayersFound> {
+    let db = Arc::clone(&state.db);
+    run_blocking(move || Ok(external::find_players(&external_settings(&db)))).await
+}
+
+/// Hands what the primary player plays (or failed on) to mpv or VLC: stops it here first, so
+/// a single-connection source has its connection free, then starts the external player at
+/// the same position. `resume` is the VOD title's resume entry, kept up to date while the
+/// external player runs.
+#[tauri::command]
+pub async fn play_external(
+    state: State<'_, AppState>,
+    app: tauri::AppHandle,
+    player: Option<String>,
+    resume: Option<VodResumeEntry>,
+) -> AppResult<ExternalStatus> {
+    let asked = match player.as_deref().map(str::trim).filter(|p| !p.is_empty() && *p != "auto") {
+        Some(p) => Some(PlayerKind::parse(p).ok_or_else(|| AppError::Invalid(format!("Unknown external player '{p}'")))?),
+        None => None,
+    };
+    let db = Arc::clone(&state.db);
+    let pm = Arc::clone(&state.player);
+    let (kind, exe, target, pos) = run_blocking(move || {
+        let (kind, exe) = external::choose_player(&external_settings(&db), asked)?;
+        let (target, pos) = pm.handoff_target()?;
+        pm.stop_primary();
+        Ok((kind, exe, target, pos))
+    })
+    .await?;
+    let start_sec = if target.is_live {
+        None
+    } else if pos >= 1.0 {
+        Some(pos)
+    } else {
+        target.start_position_sec
+    };
+    let media = HandoffMedia {
+        url: target.url,
+        title: target.title,
+        user_agent: target.user_agent,
+        referrer: target.referrer,
+        extra_headers: target.extra_headers,
+        start_sec,
+    };
+    let resume = resume.filter(|_| !target.is_live);
+    let sink: Arc<dyn ExternalSink> = Arc::new(ExternalSessionSink {
+        app,
+        zap_book: Arc::clone(&state.zap_book),
+        player: Arc::clone(&state.player),
+    });
+    let res = state.external.launch(kind, &exe, media, resume, sink).await;
+    if let Err(ref e) = res {
+        state.player.push_log(&format!("External player: {} could not take the stream: {e}", kind.label()));
+    }
+    res
+}
+
+#[tauri::command]
+pub async fn external_player_status(state: State<'_, AppState>) -> AppResult<ExternalStatus> {
+    Ok(state.external.status())
+}
+
+#[tauri::command]
+pub async fn close_external_player(state: State<'_, AppState>) -> AppResult<ExternalStatus> {
+    state.external.close().await;
+    Ok(state.external.status())
+}
+
+/// Moves the external player, for the P4-10 app test. Debug builds only.
+#[tauri::command]
+pub async fn debug_external_seek(state: State<'_, AppState>, sec: f64) -> AppResult<()> {
+    if !cfg!(debug_assertions) {
+        return Err(AppError::Invalid("debug_external_seek is only available in debug builds".into()));
+    }
+    state.external.seek(sec)
 }
 
 #[tauri::command]
