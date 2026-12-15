@@ -2822,6 +2822,17 @@ pub async fn debug_video_windows(
     run_blocking_infallible(move || player.debug_host_snapshot()).await
 }
 
+/// Sprint 10 test hook (P4-05), debug builds only: a recording's LiveShare URL (with the
+/// process's token) and how many viewers it has.
+#[tauri::command]
+pub async fn debug_live_share(state: State<'_, AppState>, rec_id: String) -> AppResult<(String, usize)> {
+    if !cfg!(debug_assertions) {
+        return Err(AppError::Invalid("debug_live_share is only available in debug builds".into()));
+    }
+    let live_share = Arc::clone(&state.live_share);
+    Ok((live_share.url(&rec_id), live_share.viewer_count(&rec_id)))
+}
+
 /// Sprint 0 repro hook (P1-02). Debug builds only; returns immediately and runs
 /// the fallback on its own named thread, like the watchdog would.
 #[tauri::command]
