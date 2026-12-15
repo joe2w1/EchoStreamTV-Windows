@@ -4,6 +4,14 @@ pushd "%~dp0"
 
 set "PATH=%USERPROFILE%\.cargo\bin;C:\Program Files\nodejs;%~dp0src-tauri\resources;%PATH%"
 
+rem Options, in any order: --no-launch (build only), --skip-tests (skip the release-mode tests).
+set "NO_LAUNCH="
+set "SKIP_TESTS="
+for %%A in (%*) do (
+  if /I "%%~A"=="--no-launch" set "NO_LAUNCH=1"
+  if /I "%%~A"=="--skip-tests" set "SKIP_TESTS=1"
+)
+
 if not exist "%~dp0node_modules\.bin\vite.cmd" (
   echo node_modules\.bin\vite.cmd not found. Running npm install...
   call npm install
@@ -38,6 +46,17 @@ if not exist "%~dp0src-tauri\resources\libmpv-2.dll" (
   )
 )
 
+rem P4-19: the release build runs only after the Rust tests pass in release mode.
+if not defined SKIP_TESTS (
+  echo Running the Rust tests in release mode...
+  cargo test --release --manifest-path "%~dp0src-tauri\Cargo.toml"
+  if errorlevel 1 (
+    echo Tests failed: the release build was not started. Use --skip-tests to build anyway.
+    popd
+    exit /b 1
+  )
+)
+
 call npx tauri build --no-bundle
 if errorlevel 1 (
   echo Tauri release build failed.
@@ -58,7 +77,7 @@ if errorlevel 1 (
   exit /b 1
 )
 
-if /I "%~1"=="--no-launch" (
+if defined NO_LAUNCH (
   echo Release build and DLL verification passed [no-launch].
   popd
   exit /b 0
