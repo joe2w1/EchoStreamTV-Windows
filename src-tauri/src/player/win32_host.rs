@@ -298,6 +298,27 @@ mod win_impl {
         );
     }
 
+    /// Where the primary video window belongs: the client area below the 36 px title bar, or
+    /// all of it in fullscreen. None while the main window is minimized or hidden.
+    unsafe fn primary_target_rect(main: HWND, state: &HostSyncState) -> Option<(i32, i32, i32, i32)> {
+        if IsIconic(main).as_bool() || !IsWindowVisible(main).as_bool() {
+            return None;
+        }
+        let mut rc = RECT::default();
+        GetClientRect(main, &mut rc).ok()?;
+        let mut pt = POINT { x: 0, y: 0 };
+        let _ = ClientToScreen(main, &mut pt);
+        let w = (rc.right - rc.left).max(1);
+        let h = (rc.bottom - rc.top).max(1);
+        Some(if is_window_fullscreen(main, state) {
+            (pt.x, pt.y, w, h)
+        } else {
+            let dpi = GetDpiForWindow(main).max(96);
+            let titlebar_px = ((36 * dpi + 48) / 96) as i32;
+            (pt.x, pt.y + titlebar_px, w, (h - titlebar_px).max(1))
+        })
+    }
+
     fn sync_all_on_ui_thread(state: &HostSyncState) {
         if state
             .syncing
@@ -340,13 +361,7 @@ mod win_impl {
             if let Some(p) = primary_opt {
                 let p_hwnd = HWND(p as *mut _);
                 if state.primary_visible.load(Ordering::SeqCst) {
-                    let (px, py, pw, ph) = if is_window_fullscreen(main, state) {
-                        (pt.x, pt.y, w, h)
-                    } else {
-                        let dpi = GetDpiForWindow(main).max(96);
-                        let titlebar_px = ((36 * dpi + 48) / 96) as i32;
-                        (pt.x, pt.y + titlebar_px, w, (h - titlebar_px).max(1))
-                    };
+                    let (px, py, pw, ph) = primary_target_rect(main, state).unwrap_or((pt.x, pt.y, w, h));
                     position_underlay_behind_main(p_hwnd, main, main_topmost, px, py, pw, ph);
                 } else {
                     let _ = ShowWindow(p_hwnd, SW_HIDE);
@@ -560,6 +575,37 @@ mod win_impl {
                     );
                 }
             }
+        }
+
+        /// Places the primary video window for a new stream (P3-23). A zap while the window is
+        /// already shown where it belongs needs nothing; if only its place changed, the
+        /// asynchronous sync is enough. Only the first show waits for the UI thread, which can
+        /// be busy for hundreds of ms (large IPC replies during a catalog refresh). Returns how
+        /// it was done: "skip", "post" or "wait".
+        pub fn sync_primary_for_play(&self) -> &'static str {
+            if self.state.main_hwnd == 0 {
+                return "none";
+            }
+            let main = HWND(self.state.main_hwnd as *mut _);
+            if let Some(p) = *self.state.primary_hwnd.lock() {
+                let p_hwnd = HWND(p as *mut _);
+                unsafe {
+                    if IsWindowVisible(p_hwnd).as_bool() {
+                        if let Some((x, y, w, h)) = primary_target_rect(main, &self.state) {
+                            let mut rc = RECT::default();
+                            if GetWindowRect(p_hwnd, &mut rc).is_ok()
+                                && (rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top) == (x, y, w, h)
+                            {
+                                return "skip";
+                            }
+                        }
+                        self.post_sync();
+                        return "post";
+                    }
+                }
+            }
+            self.sync_primary_now();
+            "wait"
         }
 
         pub fn set_fullscreen(&self, fullscreen: bool) {
