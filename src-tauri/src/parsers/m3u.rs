@@ -1,10 +1,10 @@
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, Read};
 use std::sync::OnceLock;
 
 use regex::Regex;
 
-use crate::error::AppResult;
+use crate::error::{AppError, AppResult};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum M3uMediaKind {
@@ -581,6 +581,41 @@ pub fn classify_m3u_entry(url: &str, group: &str, title: &str) -> M3uMediaKind {
     M3uMediaKind::Live
 }
 
+/// The title of an `#EXTINF` line: what follows the first comma outside double quotes, so commas
+/// in attribute values and in the title itself are kept (P4-14). A line with an unclosed quote
+/// falls back to the text after the last comma.
+pub fn extinf_title(line: &str) -> &str {
+    let mut in_quotes = false;
+    for (i, c) in line.char_indices() {
+        match c {
+            '"' => in_quotes = !in_quotes,
+            ',' if !in_quotes => return line[i + 1..].trim(),
+            _ => {}
+        }
+    }
+    line.rsplit_once(',').map(|(_, n)| n.trim()).unwrap_or("")
+}
+
+/// The name the title rule before P4-14 gave an entry now titled `title`: the text after its
+/// last comma, when that differs (`carry_m3u_title_rule_tx`).
+pub fn legacy_extinf_title(title: &str) -> Option<&str> {
+    let (_, tail) = title.rsplit_once(',')?;
+    let tail = tail.trim();
+    (!tail.is_empty() && tail != title).then_some(tail)
+}
+
+/// A download that parsed to no channels and no videos is not taken as the new catalogue: a
+/// provider's "account expired" HTML page, or any other answer that isn't a playlist, would
+/// otherwise empty the source until the next good refresh.
+pub fn require_entries(parsed: &ParsedM3u) -> AppResult<()> {
+    if parsed.channels.is_empty() && parsed.vod_items.is_empty() {
+        return Err(AppError::Invalid(
+            "The playlist has no channels or videos (is the address a playlist?)".into(),
+        ));
+    }
+    Ok(())
+}
+
 pub fn parse_m3u(input: &str) -> ParsedM3u {
     parse_m3u_reader(input.as_bytes()).unwrap()
 }
@@ -671,7 +706,8 @@ pub fn parse_m3u_reader<R: Read>(reader: R) -> AppResult<ParsedM3u> {
     }
 
     let mut pending: Option<Pending> = None;
-    let mut buf_reader = BufReader::with_capacity(64 * 1024, reader);
+    // A playlist served as a plain .m3u.gz, .m3u.xz or .m3u.bz2 file (P4-14).
+    let mut buf_reader = crate::parsers::compression::decoded_reader(reader)?;
     let mut raw_line = String::new();
 
     loop {
@@ -763,7 +799,7 @@ pub fn parse_m3u_reader<R: Read>(reader: R) -> AppResult<ParsedM3u> {
                 parse_shift_minutes(&shift_str)
             };
 
-            let after_comma = line.rsplit_once(',').map(|(_, n)| n.trim()).unwrap_or("");
+            let after_comma = extinf_title(line);
             entry_count += 1;
             let name = if !after_comma.is_empty() {
                 after_comma.to_string()
@@ -1112,7 +1148,9 @@ mod tests {
         assert_eq!(parsed.channels[1].tvg_id, "Only Tvg Name");
         assert_eq!(parsed.channels[1].stream_id, "77");
 
-        assert_eq!(parsed.vod_items[0].title, "With Comma");
+        // The title is everything after the first comma outside quotes (P4-14; it was the text
+        // after the last comma).
+        assert_eq!(parsed.vod_items[0].title, "No Group, With Comma");
         assert_eq!(parsed.vod_items[0].group, "Movies");
         assert_eq!(parsed.vod_items[0].kind, M3uMediaKind::Movie);
         assert!(parsed.vod_items[0].stream_id.starts_with('h'));
@@ -1326,5 +1364,50 @@ mod tests {
         assert_eq!(parse_shift_minutes("25"), 0);
         assert_eq!(parse_shift_minutes("-25"), 0);
         assert_eq!(parse_shift_minutes("NaN"), 0);
+    }
+
+    #[test]
+    fn the_title_is_everything_after_the_first_comma_outside_quotes() {
+        assert_eq!(
+            extinf_title(r#"#EXTINF:-1 tvg-name="A, B",News, Weather & Sport"#),
+            "News, Weather & Sport"
+        );
+        assert_eq!(extinf_title(r#"#EXTINF:-1 group-title="News, Local",CNN"#), "CNN");
+        assert_eq!(extinf_title("#EXTINF:-1,Plain"), "Plain");
+        assert_eq!(extinf_title(r#"#EXTINF:-1 tvg-id="x",The "Best, Ever" Show"#), r#"The "Best, Ever" Show"#);
+        assert_eq!(extinf_title("#EXTINF:-1 tvg-id=\"x\""), "");
+        // An unclosed quote: the text after the last comma, as before.
+        assert_eq!(extinf_title(r#"#EXTINF:-1 tvg-name="Broken,Title"#), r#"Title"#);
+        let pl = "#EXTM3U\n#EXTINF:-1 tvg-name=\"A, B\" group-title=\"G\",News, Weather & Sport\nhttp://h/1.ts\n";
+        let parsed = parse_m3u(pl);
+        assert_eq!(parsed.channels[0].name, "News, Weather & Sport");
+        assert_eq!(parsed.channels[0].tvg_name, "A, B");
+    }
+
+    #[test]
+    fn a_download_with_no_entries_is_not_a_catalogue() {
+        let html = "<!DOCTYPE html>\n<html><body><h1>Your subscription has expired</h1></body></html>\n";
+        assert!(require_entries(&parse_m3u(html)).is_err());
+        assert!(require_entries(&parse_m3u("#EXTM3U\n")).is_err());
+        assert!(require_entries(&parse_m3u("#EXTM3U\n#EXTINF:-1,One\nhttp://h/1.ts\n")).is_ok());
+        assert!(require_entries(&parse_m3u("#EXTM3U\n#EXTINF:-1 group-title=\"Movies\",Film\nhttp://h/f.mkv\n")).is_ok());
+    }
+
+    #[test]
+    fn compressed_playlists_import_like_plain_ones() {
+        use std::io::Write;
+        let pl = "#EXTM3U url-tvg=\"http://h/guide.xml.xz\"\n#EXTINF:-1 tvg-id=\"a\",Alpha\nhttp://h/a.ts\n#EXTINF:-1,Beta, Two\nhttp://h/b.ts\n";
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        gz.write_all(pl.as_bytes()).unwrap();
+        let mut xz = xz2::write::XzEncoder::new(Vec::new(), 6);
+        xz.write_all(pl.as_bytes()).unwrap();
+        let mut bz = bzip2::write::BzEncoder::new(Vec::new(), bzip2::Compression::default());
+        bz.write_all(pl.as_bytes()).unwrap();
+        for bytes in [gz.finish().unwrap(), xz.finish().unwrap(), bz.finish().unwrap()] {
+            let parsed = parse_m3u_reader(std::io::Cursor::new(bytes)).unwrap();
+            let names: Vec<_> = parsed.channels.iter().map(|c| c.name.as_str()).collect();
+            assert_eq!(names, ["Alpha", "Beta, Two"]);
+            assert_eq!(parsed.guide_url, "http://h/guide.xml.xz");
+        }
     }
 }
