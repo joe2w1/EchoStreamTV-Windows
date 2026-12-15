@@ -24,6 +24,8 @@ import type {
   PlaybackSettings,
   PlayerTelemetry,
   RecordingItem,
+  RecordingProgress,
+  RepeatRule,
   ReminderItem,
   ScheduleRecordingInput,
   SettingsBundle,
@@ -183,6 +185,12 @@ export const api = {
   scheduleRecording: (input: ScheduleRecordingInput) =>
     invoke<RecordingItem>("schedule_recording", { input }),
   stopRecording: (id: string) => invoke<void>("stop_recording", { id }),
+  /** P4-06: padding moves a scheduled recording's window; the rule can change while it records. */
+  updateRecordingSchedule: (id: string, prePadSec: number, postPadSec: number, repeatRule: RepeatRule) =>
+    invoke<RecordingItem>("update_recording_schedule", { id, prePadSec, postPadSec, repeatRule }),
+  /** Once a second while recordings run, then once with an empty list (P4-06). */
+  onRecordingProgress: (cb: (p: RecordingProgress[]) => void): Promise<UnlistenFn> =>
+    listen<RecordingProgress[]>("recording-progress", (ev) => cb(ev.payload)),
   deleteRecording: (id: string) => invoke<void>("delete_recording", { id }),
   playRecording: (id: string) => invoke<void>("play_recording", { id }),
 

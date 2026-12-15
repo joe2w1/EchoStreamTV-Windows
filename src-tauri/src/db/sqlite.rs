@@ -4862,6 +4862,15 @@ impl Database {
     }
 
     pub fn upsert_recording(&self, item: &crate::recording::RecordingItem) -> AppResult<()> {
+        self.write_recording(item, true).map(|_| ())
+    }
+
+    /// Adds `item` unless a row with its id exists; whether it was added (P4-06).
+    pub fn insert_recording_if_absent(&self, item: &crate::recording::RecordingItem) -> AppResult<bool> {
+        self.write_recording(item, false)
+    }
+
+    fn write_recording(&self, item: &crate::recording::RecordingItem, overwrite: bool) -> AppResult<bool> {
         // Encrypted before taking the writer lock (P1-23); never stored in plain text.
         let stream_url_enc: Option<Vec<u8>> = if item.stream_url.is_empty() {
             None
@@ -4870,13 +4879,15 @@ impl Database {
         };
         let conn = self.write_interactive();
         let now_ms = chrono::Utc::now().timestamp_millis();
-        conn.execute(
-            r#"
+        const INSERT: &str = r#"
             INSERT INTO recordings (
                 id, channel_id, channel_ref, channel_name, source_id, title,
                 start_utc_ms, stop_utc_ms, status, file_path, bytes_written, note,
-                created_at_ms, position_ms, stream_url, user_agent, referrer, stream_url_enc
-            ) VALUES (?1, ?2, '', ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, '', ?15, ?16, ?14)
+                created_at_ms, position_ms, stream_url, user_agent, referrer, stream_url_enc,
+                pre_pad_sec, post_pad_sec, repeat_rule
+            ) VALUES (?1, ?2, '', ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, '', ?15, ?16, ?14, ?17, ?18, ?19)
+            "#;
+        const UPDATE: &str = r#"
             ON CONFLICT(id) DO UPDATE SET
                 channel_id = excluded.channel_id,
                 channel_name = excluded.channel_name,
@@ -4893,8 +4904,14 @@ impl Database {
                 -- An item whose address could not be decrypted must not erase the stored one.
                 stream_url_enc = COALESCE(excluded.stream_url_enc, recordings.stream_url_enc),
                 user_agent = excluded.user_agent,
-                referrer = excluded.referrer
-            "#,
+                referrer = excluded.referrer,
+                pre_pad_sec = excluded.pre_pad_sec,
+                post_pad_sec = excluded.post_pad_sec,
+                repeat_rule = excluded.repeat_rule
+            "#;
+        let sql = format!("{INSERT}{}", if overwrite { UPDATE } else { "ON CONFLICT(id) DO NOTHING" });
+        let changed = conn.execute(
+            &sql,
             params![
                 item.id,
                 item.channel_id,
@@ -4912,9 +4929,12 @@ impl Database {
                 stream_url_enc,
                 item.user_agent,
                 item.referrer,
+                item.pre_pad_sec,
+                item.post_pad_sec,
+                item.repeat_rule,
             ],
         )?;
-        Ok(())
+        Ok(changed > 0)
     }
 
     pub fn list_recordings(&self) -> AppResult<Vec<crate::recording::RecordingItem>> {
@@ -4923,7 +4943,7 @@ impl Database {
         let mut stmt = conn.prepare_cached(
             "SELECT id, channel_id, source_id, channel_name, title, start_utc_ms, stop_utc_ms,
                     status, file_path, bytes_written, note, position_ms, stream_url, user_agent, referrer,
-                    stream_url_enc
+                    stream_url_enc, pre_pad_sec, post_pad_sec, repeat_rule
              FROM recordings
              ORDER BY start_utc_ms DESC",
         )?;
@@ -4941,7 +4961,7 @@ impl Database {
             .query_row(
                 "SELECT id, channel_id, source_id, channel_name, title, start_utc_ms, stop_utc_ms,
                         status, file_path, bytes_written, note, position_ms, stream_url, user_agent, referrer,
-                        stream_url_enc
+                        stream_url_enc, pre_pad_sec, post_pad_sec, repeat_rule
                  FROM recordings
                  WHERE id = ?1",
                 params![id],
@@ -6085,6 +6105,9 @@ fn map_recording_row(r: &rusqlite::Row) -> rusqlite::Result<crate::recording::Re
         has_stream,
         user_agent: r.get(13)?,
         referrer: r.get(14)?,
+        pre_pad_sec: r.get(16)?,
+        post_pad_sec: r.get(17)?,
+        repeat_rule: r.get(18)?,
     })
 }
 
@@ -10614,12 +10637,26 @@ mod tests {
             has_stream: true,
             user_agent: String::new(),
             referrer: String::new(),
+            pre_pad_sec: 30,
+            post_pad_sec: 300,
+            repeat_rule: "weekly".into(),
         };
         db.upsert_recording(&rec).unwrap();
 
         let list = db.list_recordings().unwrap();
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].state, "scheduled");
+        assert_eq!((list[0].pre_pad_sec, list[0].post_pad_sec, list[0].repeat_rule.as_str()), (30, 300, "weekly"));
+        // P4-06: an insert-if-absent never overwrites a row (a running occurrence stays running).
+        let mut again = rec.clone();
+        again.state = "failed".into();
+        assert!(!db.insert_recording_if_absent(&again).unwrap());
+        assert_eq!(db.get_recording("rec1").unwrap().unwrap().state, "scheduled");
+        let mut other = rec.clone();
+        other.id = "rec1@1700604800000".into();
+        assert!(db.insert_recording_if_absent(&other).unwrap());
+        assert_eq!(db.list_recordings().unwrap().len(), 2);
+        db.delete_recording("rec1@1700604800000").unwrap();
         // P1-23: the address is stored encrypted, read back for the recorder, and never serialized.
         assert_eq!(list[0].stream_url, "http://tv.test/live/alice/s3cr3t/1.ts");
         assert!(list[0].has_stream);

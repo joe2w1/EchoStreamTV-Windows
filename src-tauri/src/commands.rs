@@ -2637,10 +2637,12 @@ pub async fn schedule_recording(
         parental::require_channel_access(&ch.id, ch.is_locked)?;
         let resolved = resolve_channel_stream(&db, &creds_cache, &ch, "ts")?;
 
-        let pre_pad_ms = input.pre_pad_sec.unwrap_or(60).max(0) * 1000;
-        let post_pad_ms = input.post_pad_sec.unwrap_or(120).max(0) * 1000;
-        let start_ms = input.start_utc_ms.saturating_sub(pre_pad_ms);
-        let stop_ms = input.stop_utc_ms.saturating_add(post_pad_ms);
+        let pre_pad_sec = input.pre_pad_sec.unwrap_or(crate::recording::DEFAULT_PRE_PAD_SEC);
+        let post_pad_sec = input.post_pad_sec.unwrap_or(crate::recording::DEFAULT_POST_PAD_SEC);
+        let repeat_rule = input.repeat_rule.clone().unwrap_or_else(|| "once".into());
+        check_recording_rules(pre_pad_sec, post_pad_sec, &repeat_rule)?;
+        let start_ms = input.start_utc_ms.saturating_sub(pre_pad_sec * 1000);
+        let stop_ms = input.stop_utc_ms.saturating_add(post_pad_sec * 1000);
         if stop_ms <= start_ms {
             return Err(AppError::Invalid("Recording stop time must be after start time".into()));
         }
@@ -2663,12 +2665,92 @@ pub async fn schedule_recording(
             stream_url: m3u::with_header_suffix(&resolved.url, &m3u::header_suffix(&resolved.extra_headers)),
             user_agent: resolved.user_agent,
             referrer: resolved.referrer,
+            pre_pad_sec,
+            post_pad_sec,
+            repeat_rule,
         };
         db.upsert_recording(&item)?;
 
         let now_ms = Utc::now().timestamp_millis();
         if item.start_utc_ms <= now_ms && now_ms < item.stop_utc_ms {
             dvr.start_recording_job(item.clone());
+        } else {
+            dvr.schedule_changed();
+        }
+        Ok(item)
+    })
+    .await
+}
+
+/// Padding on each side within 0..=1 h; a known repeat rule (P4-06).
+fn check_recording_rules(pre_pad_sec: i64, post_pad_sec: i64, repeat_rule: &str) -> AppResult<()> {
+    let max = crate::recording::MAX_PAD_SEC;
+    if !(0..=max).contains(&pre_pad_sec) || !(0..=max).contains(&post_pad_sec) {
+        return Err(AppError::Invalid(format!("Padding must be between 0 and {} minutes", max / 60)));
+    }
+    if !crate::recording::REPEAT_RULES.contains(&repeat_rule) {
+        return Err(AppError::Invalid(format!("Unknown repeat rule \"{repeat_rule}\"")));
+    }
+    Ok(())
+}
+
+/// The window `item` would have with new padding: the programme's own times are the stored ones
+/// less the padding they carry (P4-06).
+fn repadded_window(item: &RecordingItem, pre_pad_sec: i64, post_pad_sec: i64) -> (i64, i64) {
+    let programme_start = item.start_utc_ms + item.pre_pad_sec * 1000;
+    let programme_stop = item.stop_utc_ms - item.post_pad_sec * 1000;
+    (programme_start - pre_pad_sec * 1000, programme_stop + post_pad_sec * 1000)
+}
+
+/// Changes a recording's padding and repeat rule (P4-06). Padding moves its window and can only
+/// change before it starts; the rule can change while it records too.
+#[tauri::command]
+pub async fn update_recording_schedule(
+    state: State<'_, AppState>,
+    id: String,
+    pre_pad_sec: i64,
+    post_pad_sec: i64,
+    repeat_rule: String,
+) -> AppResult<RecordingItem> {
+    let db = Arc::clone(&state.db);
+    let dvr = Arc::clone(&state.dvr);
+    run_blocking(move || {
+        check_recording_rules(pre_pad_sec, post_pad_sec, &repeat_rule)?;
+        let mut item = db.get_recording(&id)?.ok_or_else(|| AppError::Invalid("Recording not found".into()))?;
+        let now_ms = Utc::now().timestamp_millis();
+        match item.state.as_str() {
+            "scheduled" => {
+                let (start, stop) = repadded_window(&item, pre_pad_sec, post_pad_sec);
+                if stop <= start || stop <= now_ms {
+                    return Err(AppError::Invalid("With that padding the recording would already be over".into()));
+                }
+                item.start_utc_ms = start;
+                item.stop_utc_ms = stop;
+                item.pre_pad_sec = pre_pad_sec;
+                item.post_pad_sec = post_pad_sec;
+            }
+            "recording" => {
+                if pre_pad_sec != item.pre_pad_sec || post_pad_sec != item.post_pad_sec {
+                    return Err(AppError::Invalid("Padding can only be changed before the recording starts".into()));
+                }
+            }
+            _ => return Err(AppError::Invalid("Only scheduled or running recordings can be changed".into())),
+        }
+        let was_repeating = crate::recording::repeat_period_ms(&item.repeat_rule).is_some();
+        item.repeat_rule = repeat_rule;
+        db.upsert_recording(&item)?;
+        if item.state == "scheduled" {
+            if item.start_utc_ms <= now_ms {
+                dvr.start_recording_job(item.clone());
+            } else {
+                dvr.schedule_changed();
+            }
+        } else if !was_repeating {
+            // Already started: its next occurrence is scheduled now.
+            if let Some(next) = crate::recording::next_occurrence(&item, now_ms) {
+                db.insert_recording_if_absent(&next)?;
+                dvr.schedule_changed();
+            }
         }
         Ok(item)
     })
@@ -4383,5 +4465,44 @@ mod catchup_variant_tests {
         *mode.lock() = "m3u8";
         assert_eq!(resolve("p402e", "p402e:7:1"), (V::RestM3u8, "probed"));
         assert_eq!(remembered("p402e").as_deref(), Some("rest:m3u8"));
+    }
+}
+
+#[cfg(test)]
+mod recording_rule_tests {
+    use super::*;
+
+    /// P4-06: new padding moves the window around the programme's own times, which the stored
+    /// window and its old padding give.
+    #[test]
+    fn padding_changes_move_the_window_around_the_programme() {
+        let (prog_start, prog_stop) = (1_700_000_000_000i64, 1_700_003_600_000i64);
+        let item = RecordingItem {
+            id: "rec1".into(),
+            channel_id: "s1:1".into(),
+            source_id: "s1".into(),
+            channel_name: "CNN".into(),
+            title: "Morning Brief".into(),
+            start_utc_ms: prog_start - 60_000,
+            stop_utc_ms: prog_stop + 120_000,
+            state: "scheduled".into(),
+            file_path: String::new(),
+            bytes_written: 0,
+            note: String::new(),
+            position_ms: 0,
+            stream_url: String::new(),
+            has_stream: true,
+            user_agent: String::new(),
+            referrer: String::new(),
+            pre_pad_sec: 60,
+            post_pad_sec: 120,
+            repeat_rule: "once".into(),
+        };
+        assert_eq!(repadded_window(&item, 300, 0), (prog_start - 300_000, prog_stop));
+        assert_eq!(repadded_window(&item, 60, 120), (item.start_utc_ms, item.stop_utc_ms));
+        assert!(check_recording_rules(0, 3_600, "weekly").is_ok());
+        assert!(check_recording_rules(-1, 0, "once").is_err());
+        assert!(check_recording_rules(0, 3_601, "once").is_err());
+        assert!(check_recording_rules(60, 60, "hourly").is_err());
     }
 }

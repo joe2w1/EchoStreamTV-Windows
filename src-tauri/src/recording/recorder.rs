@@ -1,5 +1,5 @@
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -237,6 +237,14 @@ fn build_headers(
     headers
 }
 
+/// Shared with a running recording: `stop` ends it; `bytes` is what it has received so far,
+/// updated with every chunk, for the 1 Hz progress event (P4-06).
+#[derive(Clone, Default)]
+pub struct RecordingControl {
+    pub stop: Arc<AtomicBool>,
+    pub bytes: Arc<AtomicU64>,
+}
+
 pub async fn record_stream_to_file<P>(
     rec_id: String,
     url: String,
@@ -246,7 +254,7 @@ pub async fn record_stream_to_file<P>(
     file_path: &Path,
     stop_ms: i64,
     already_written: u64,
-    stop_flag: Arc<AtomicBool>,
+    ctl: RecordingControl,
     live_share: Arc<LiveShare>,
     on_progress: P,
 ) -> RecordResult
@@ -274,6 +282,9 @@ where
 
     live_share.open(&rec_id);
 
+    let stop_flag = ctl.stop;
+    let live_bytes = ctl.bytes;
+    live_bytes.store(already_written, Ordering::Relaxed);
     let mut bytes = already_written;
     let mut gap_ms = 0i64;
     let mut last_data_at = now_ms();
@@ -378,6 +389,7 @@ where
                                                         }
                                                         last_data_at = t;
                                                         bytes += len;
+                                                        live_bytes.store(bytes, Ordering::Relaxed);
                                                     }
                                                 }
                                             }
@@ -437,6 +449,7 @@ where
                                     }
                                     last_data_at = t;
                                     bytes += len;
+                                    live_bytes.store(bytes, Ordering::Relaxed);
                                 }
                                 Some(Ok(Some(_))) => {}
                                 _ => break,
@@ -635,7 +648,7 @@ mod tests {
             &file,
             now_ms() + 60_000,
             0,
-            Arc::new(AtomicBool::new(false)),
+            RecordingControl::default(),
             LiveShare::new(),
             |_| {},
         )
