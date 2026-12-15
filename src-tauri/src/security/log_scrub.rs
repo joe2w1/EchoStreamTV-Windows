@@ -31,6 +31,11 @@ pub fn scrub_sensitive(input: &str) -> String {
                 Regex::new(r"(?i)(https?://)[^:@/\s]+:[^@/\s]+@").unwrap(),
                 "${1}<redacted>@",
             ),
+            // LiveShare's per-process token (P4-05): `http://127.0.0.1:PORT/s/<token>/...`.
+            (
+                Regex::new(r"(?i)(/s/)[0-9a-f]{32}(/)").unwrap(),
+                "${1}<token>${2}",
+            ),
             (
                 Regex::new(r"(?i)(\bAuthorization\s*:\s*(?:(?:Bearer|Basic|Digest|Token)\s+)?)[^\s,;]+")
                     .unwrap(),
@@ -315,6 +320,12 @@ mod tests {
         ))
         .unwrap();
         assert!(!ipc.contains("s3cr3t"), "{ipc}");
+    }
+
+    #[test]
+    fn masks_the_live_share_token() {
+        let line = "Playing http://127.0.0.1:51234/s/0123456789abcdef0123456789abcdef/rec/rec_1";
+        assert_eq!(scrub_log_line(line), "Playing http://127.0.0.1:51234/s/<token>/rec/rec_1");
     }
 
     #[test]

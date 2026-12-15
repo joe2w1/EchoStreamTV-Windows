@@ -11,9 +11,16 @@ use crate::player::timeshift::TimeshiftBuffer;
 pub const BACKLOG_BYTES: usize = 1_500_000;
 pub const MAX_LAG_BYTES: usize = 16 * 1024 * 1024;
 pub const IDLE_END_MS: u64 = 20_000;
+/// A client that stops reading (or sends its request too slowly) is dropped after this (P4-05).
+pub const IO_TIMEOUT: Duration = Duration::from_secs(15);
+/// The most request head (request line and headers) read before the request is refused.
+const MAX_REQUEST_HEAD: usize = 16 * 1024;
+
+/// One published chunk, shared by the backlog and every viewer without copying (P4-05).
+pub type Chunk = Arc<[u8]>;
 
 struct ViewerQueue {
-    chunks: VecDeque<Option<Vec<u8>>>, // None = END sentinel
+    chunks: VecDeque<Option<Chunk>>, // None = END sentinel
     queued_bytes: usize,
     ended: bool,
 }
@@ -39,7 +46,7 @@ impl Viewer {
         }
     }
 
-    fn offer(&self, chunk: Vec<u8>) -> bool {
+    fn offer(&self, chunk: Chunk) -> bool {
         let mut g = self.state.lock();
         if g.ended {
             return false;
@@ -69,7 +76,7 @@ impl Viewer {
     }
 
     /// Returns `Ok(Some(bytes))` for a chunk, `Ok(None)` on stream END, or `Err(())` on timeout.
-    pub fn next(&self, wait: Duration) -> Result<Option<Vec<u8>>, ()> {
+    pub fn next(&self, wait: Duration) -> Result<Option<Chunk>, ()> {
         let mut g = self.state.lock();
         let deadline = Instant::now() + wait;
         while g.chunks.is_empty() {
@@ -93,7 +100,7 @@ impl Viewer {
 }
 
 struct FeedInner {
-    backlog: VecDeque<Vec<u8>>,
+    backlog: VecDeque<Chunk>,
     backlog_size: usize,
     viewers: Vec<Arc<Viewer>>,
     ended: bool,
@@ -106,7 +113,11 @@ struct Feed {
 
 /// Loopback-only HTTP media broadcaster for sharing active recordings (`/rec/<id>`),
 /// live streams (`/live/<id>`), and timeshift HLS (`/ts/index.m3u8`, `/ts/seg<N>.ts`).
+/// Every path starts with `/s/<token>`, a random token of this process (P4-05): a web page or
+/// another program that finds the port gets 403.
 pub struct LiveShare {
+    token: String,
+    io_timeout: Duration,
     backlog_bytes: usize,
     max_lag_bytes: usize,
     feeds: RwLock<HashMap<String, Arc<Feed>>>,
@@ -121,7 +132,13 @@ impl LiveShare {
     }
 
     pub fn with_limits(backlog_bytes: usize, max_lag_bytes: usize) -> Arc<Self> {
+        Self::build(backlog_bytes, max_lag_bytes, IO_TIMEOUT)
+    }
+
+    fn build(backlog_bytes: usize, max_lag_bytes: usize, io_timeout: Duration) -> Arc<Self> {
         Arc::new(Self {
+            token: uuid::Uuid::new_v4().simple().to_string(),
+            io_timeout,
             backlog_bytes,
             max_lag_bytes,
             feeds: RwLock::new(HashMap::new()),
@@ -168,13 +185,13 @@ impl LiveShare {
             return;
         };
 
-        let chunk = data.to_vec();
+        let chunk: Chunk = Arc::from(data);
         let mut inner = feed.inner.lock();
         if inner.ended {
             return;
         }
         inner.backlog_size += chunk.len();
-        inner.backlog.push_back(chunk.clone());
+        inner.backlog.push_back(Arc::clone(&chunk));
         while inner.backlog_size > feed.backlog_limit && inner.backlog.len() > 1 {
             if let Some(old) = inner.backlog.pop_front() {
                 inner.backlog_size = inner.backlog_size.saturating_sub(old.len());
@@ -183,7 +200,7 @@ impl LiveShare {
 
         let mut i = 0;
         while i < inner.viewers.len() {
-            if !inner.viewers[i].offer(chunk.clone()) {
+            if !inner.viewers[i].offer(Arc::clone(&chunk)) {
                 let v = inner.viewers.remove(i);
                 v.dropped.store(true, Ordering::Relaxed);
                 v.end(true);
@@ -212,7 +229,7 @@ impl LiveShare {
         }
         let viewer = Arc::new(Viewer::new(self.max_lag_bytes));
         for chunk in &inner.backlog {
-            let _ = viewer.offer(chunk.clone());
+            let _ = viewer.offer(Arc::clone(chunk));
         }
         inner.viewers.push(Arc::clone(&viewer));
         Some(viewer)
@@ -269,19 +286,31 @@ impl LiveShare {
     }
 
     pub fn url(self: &Arc<Self>, id: &str) -> String {
-        format!("http://127.0.0.1:{}/rec/{id}", self.port())
+        format!("http://127.0.0.1:{}/s/{}/rec/{id}", self.port(), self.token)
     }
 
     pub fn live_url(self: &Arc<Self>, id: &str) -> String {
-        format!("http://127.0.0.1:{}/live/{id}", self.port())
+        format!("http://127.0.0.1:{}/s/{}/live/{id}", self.port(), self.token)
     }
 
     pub fn timeshift_url(self: &Arc<Self>) -> String {
-        format!("http://127.0.0.1:{}/ts/index.m3u8", self.port())
+        format!("http://127.0.0.1:{}/s/{}/ts/index.m3u8", self.port(), self.token)
+    }
+
+    /// The request's path without its `/s/<token>` prefix, if the token is this process's.
+    fn authorized_path<'a>(&self, path: &'a str) -> Option<&'a str> {
+        let rest = path.strip_prefix("/s/")?;
+        let (token, tail) = rest.split_once('/')?;
+        // Compare every byte, so the time taken says nothing about how much matched.
+        let same = token.len() == self.token.len()
+            && token.bytes().zip(self.token.bytes()).fold(0u8, |d, (a, b)| d | (a ^ b)) == 0;
+        same.then(|| &rest[token.len()..]).filter(|_| !tail.is_empty())
     }
 
     fn serve(&self, mut stream: TcpStream) {
         let _ = stream.set_nodelay(true);
+        let _ = stream.set_read_timeout(Some(self.io_timeout));
+        let _ = stream.set_write_timeout(Some(self.io_timeout));
         let mut reader = BufReader::new(match stream.try_clone() {
             Ok(s) => s,
             Err(_) => return,
@@ -290,13 +319,41 @@ impl LiveShare {
         if reader.read_line(&mut request_line).is_err() {
             return;
         }
-        let path = request_line
+        // Read the rest of the request head before answering (P4-05): a socket closed with
+        // unread data makes Windows send RST, which can destroy the response.
+        let mut head = request_line.len();
+        loop {
+            let mut line = String::new();
+            match reader.read_line(&mut line) {
+                Ok(0) => break,
+                Ok(n) => {
+                    head += n;
+                    if line == "\r\n" || line == "\n" {
+                        break;
+                    }
+                    if head > MAX_REQUEST_HEAD {
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                        return;
+                    }
+                }
+                Err(_) => return,
+            }
+        }
+        let raw_path = request_line
             .split_whitespace()
             .nth(1)
             .unwrap_or("")
             .split('?')
             .next()
             .unwrap_or("");
+        let Some(path) = self.authorized_path(raw_path) else {
+            let _ = stream.write_all(
+                b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+            return;
+        };
 
         if path.starts_with("/ts/") {
             self.serve_timeshift(path, &mut stream);
@@ -412,8 +469,8 @@ mod tests {
 
         let c1 = viewer.next(Duration::from_millis(50)).unwrap().unwrap();
         let c2 = viewer.next(Duration::from_millis(50)).unwrap().unwrap();
-        assert_eq!(c1, b"bbbbbb");
-        assert_eq!(c2, b"cccccc");
+        assert_eq!(&*c1, b"bbbbbb");
+        assert_eq!(&*c2, b"cccccc");
 
         // Exceed max_lag (25 bytes)
         share.publish("rec1", &[1u8; 15]);
@@ -440,7 +497,7 @@ mod tests {
         share.publish("live1", b"HELLO_TS");
 
         let mut conn = TcpStream::connect(("127.0.0.1", port)).unwrap();
-        conn.write_all(b"GET /live/live1 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+        conn.write_all(format!("GET /s/{}/live/live1 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", share.token).as_bytes())
             .unwrap();
         // Wait until the server thread joins the feed before closing
         for _ in 0..100 {
@@ -460,10 +517,123 @@ mod tests {
         // 404 for unknown feed
         let mut conn404 = TcpStream::connect(("127.0.0.1", port)).unwrap();
         conn404
-            .write_all(b"GET /rec/missing HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            .write_all(format!("GET /s/{}/rec/missing HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", share.token).as_bytes())
             .unwrap();
         let mut resp404 = String::new();
         conn404.read_to_string(&mut resp404).unwrap();
         assert!(resp404.starts_with("HTTP/1.1 404 Not Found"));
+    }
+
+    /// Sends `request` and returns the whole response, or the read error (a reset). With
+    /// `read_late`, reads only after the server has answered and closed, as a slow client would.
+    fn exchange_late(port: u16, request: &[u8], read_late: bool) -> std::io::Result<Vec<u8>> {
+        let mut conn = TcpStream::connect(("127.0.0.1", port))?;
+        conn.set_read_timeout(Some(Duration::from_secs(5)))?;
+        conn.write_all(request)?;
+        if read_late {
+            std::thread::sleep(Duration::from_millis(150));
+        }
+        let mut resp = Vec::new();
+        conn.read_to_end(&mut resp)?;
+        Ok(resp)
+    }
+
+    fn exchange(port: u16, request: &[u8]) -> std::io::Result<Vec<u8>> {
+        exchange_late(port, request, false)
+    }
+
+    #[test]
+    fn a_request_without_this_processes_token_gets_403() {
+        let share = LiveShare::new();
+        let port = share.port();
+        share.open("rec9");
+        share.publish("rec9", b"SECRET_TS");
+        let wrong = "0".repeat(share.token.len());
+        for path in [
+            "/rec/rec9".to_string(),
+            "/live/rec9".into(),
+            "/ts/index.m3u8".into(),
+            format!("/s/{wrong}/rec/rec9"),
+            format!("/s/{}x/rec/rec9", share.token),
+            format!("/s/{}", share.token),
+            format!("/s//rec/rec9"),
+        ] {
+            let resp = exchange(port, format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").as_bytes()).unwrap();
+            let text = String::from_utf8_lossy(&resp);
+            assert!(text.starts_with("HTTP/1.1 403 Forbidden") && !text.contains("SECRET_TS"), "{path}: {text}");
+        }
+        assert!(share.url("rec9").contains(&format!("/s/{}/rec/rec9", share.token)));
+        assert!(share.timeshift_url().ends_with(&format!("/s/{}/ts/index.m3u8", share.token)));
+        share.close("rec9");
+    }
+
+    #[test]
+    fn the_request_head_is_read_before_answering_so_the_answer_is_not_reset() {
+        let share = LiveShare::new();
+        let port = share.port();
+        // 12 KiB of headers the server does not need (more than its 8 KiB read buffer): unread, closing would send RST.
+        let filler: String = (0..200).map(|i| format!("X-Filler-{i}: {}\r\n", "y".repeat(48))).collect();
+        for path in ["/rec/none".to_string(), format!("/s/{}/rec/none", share.token)] {
+            for _ in 0..10 {
+                let req = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n{filler}\r\n");
+                let resp = exchange_late(port, req.as_bytes(), true).expect("a clean end, not a reset");
+                assert!(resp.starts_with(b"HTTP/1.1 40"), "{}", String::from_utf8_lossy(&resp));
+            }
+        }
+        // A head over 16 KiB is refused.
+        let huge: String = (0..400).map(|i| format!("X-Big-{i}: {}\r\n", "z".repeat(48))).collect();
+        let resp = exchange(port, format!("GET /s/{}/rec/none HTTP/1.1\r\n{huge}\r\n", share.token).as_bytes());
+        assert!(resp.map(|r| r.starts_with(b"HTTP/1.1 431")).unwrap_or(true));
+    }
+
+    #[test]
+    fn a_stalled_viewer_is_dropped_without_affecting_others() {
+        // A lag limit no test reaches, so only the write timeout can drop the stalled viewer.
+        let share = LiveShare::build(BACKLOG_BYTES, 1 << 30, Duration::from_secs(1));
+        let port = share.port();
+        share.open("live7");
+        let req = format!("GET /s/{}/live/live7 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", share.token);
+        let mut stalled = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stalled.write_all(req.as_bytes()).unwrap();
+        let mut healthy = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        healthy.write_all(req.as_bytes()).unwrap();
+        let got = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let g = Arc::clone(&got);
+        let reader = std::thread::spawn(move || {
+            let mut buf = vec![0u8; 256 * 1024];
+            while let Ok(n) = healthy.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                g.fetch_add(n, Ordering::Relaxed);
+            }
+        });
+        for _ in 0..200 {
+            if share.viewer_count("live7") == 2 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(share.viewer_count("live7"), 2);
+        let chunk = vec![0x47u8; 64 * 1024];
+        let t0 = Instant::now();
+        let mut dropped_after = None;
+        let mut published = 0usize;
+        while t0.elapsed() < Duration::from_secs(8) {
+            share.publish("live7", &chunk);
+            published += chunk.len();
+            if dropped_after.is_none() && share.viewer_count("live7") == 1 {
+                dropped_after = Some(t0.elapsed());
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let at_drop = dropped_after.expect("the stalled viewer was never dropped");
+        // Its socket buffers fill within a moment at ~12 MB/s, then the 1 s write timeout ends it.
+        assert!(at_drop < Duration::from_secs(5), "dropped after {at_drop:?}");
+        share.close("live7");
+        reader.join().unwrap();
+        let healthy_got = got.load(Ordering::Relaxed);
+        assert!(healthy_got * 10 >= published * 9, "healthy viewer got {healthy_got} of {published}");
+        drop(stalled);
     }
 }
