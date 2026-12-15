@@ -380,6 +380,7 @@ pub fn run() {
             commands::debug_force_vo_fallback,
             commands::debug_video_windows,
             commands::debug_live_share,
+            commands::debug_mpv_property,
             commands::debug_panic,
             commands::debug_dvr_shutdown,
             commands::sync_video_bounds,

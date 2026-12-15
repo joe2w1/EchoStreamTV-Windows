@@ -2561,6 +2561,15 @@ impl PlayerManager {
         Ok(())
     }
 
+    /// Test hook for debug builds: a property of the main player as text, set first if `value`.
+    pub fn debug_mpv_property(&self, name: &str, value: Option<&str>) -> Option<String> {
+        let mpv = self.primary_mpv.lock().as_ref().map(Arc::clone)?;
+        if let Some(v) = value {
+            let _ = mpv.set_property_string(name, v);
+        }
+        mpv.get_property_string(name)
+    }
+
     pub fn seek_absolute(&self, pos_sec: f64) -> AppResult<()> {
         let mpv_opt = self.primary_mpv.lock().as_ref().map(Arc::clone);
         if let Some(mpv) = mpv_opt {
