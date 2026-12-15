@@ -56,7 +56,9 @@ pub fn source_secrets(creds: &crate::models::SourceCredentials) -> Vec<String> {
         }
         SourceCredentials::M3u(m) => {
             out.extend(url_secrets(&m.playlist_url));
-            out.extend(url_secrets(&m.epg_url));
+            for url in crate::parsers::m3u::split_guide_urls(&m.epg_url) {
+                out.extend(url_secrets(&url));
+            }
         }
     }
     out.retain(|s| s.trim().chars().count() >= 3);

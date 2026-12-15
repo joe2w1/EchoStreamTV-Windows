@@ -1,6 +1,8 @@
 import { api } from "../api/tauri";
 import { formatKeyCode } from "../state/shortcuts";
 import { cachedFallback, onFallback, wantFallbacks } from "../state/epgFallbackQueue";
+import { guideKeys, programsByKey } from "../state/epgMappings";
+import { onGuideChanged } from "../state/guideChanges";
 import { store, type AppStoreState } from "../state/store";
 import { vodContinuity } from "../state/vodContinuity";
 import type { ChannelItem, EpgProgram } from "../types";
@@ -473,7 +475,9 @@ export function createBottomBanner(
       const posInBuf = Math.max(0, buf - t.timeshiftBehindLiveSec);
       setText(subEl, `Timeshift · Buffered ${formatDurationSec(buf)} (${formatDurationSec(t.timeshiftBehindLiveSec)} behind live)`);
       pct = buf > 0 ? Math.max(0, Math.min(100, (posInBuf / buf) * 100)) : 0;
-    } else if (t.duration > 0) {
+    } else if (t.duration > 0 && !liveNowProg && !liveNextProg) {
+      // A live HLS channel reports its sliding window as a duration: with a programme known
+      // it shows the programme, as any live channel does (found with P4-12).
       setText(subEl, `${formatDurationSec(t.timePos)} / ${formatDurationSec(t.duration)}`);
       pct = Math.min(100, (t.timePos / t.duration) * 100);
     } else if (t.state === "playing" || t.state === "paused") {
@@ -530,9 +534,7 @@ export function createBottomBanner(
     const seq = ++epgFetchSeq;
     const nowMs = Date.now();
     const offsetMs = getChannelOffsetMs(ch);
-    const tvgIds = Array.from(
-      new Set([ch.tvgId, ch.tvgName, ch.providerName, ch.displayName].map((v) => v.trim()).filter(Boolean))
-    );
+    const tvgIds = guideKeys(ch);
 
     let progs: EpgProgram[] = [];
     if (tvgIds.length > 0) {
@@ -548,6 +550,16 @@ export function createBottomBanner(
       }
     }
     if (seq !== epgFetchSeq) return;
+    // One guide channel's programmes: a guide channel matched by hand first (P4-12), then the
+    // channel's own keys in order, as the guide views pick them.
+    if (progs.length > 0) {
+      const byKey = new Map<string, EpgProgram[]>();
+      for (const p of progs) {
+        const key = p.channelTvgId.trim().toLowerCase();
+        byKey.set(key, [...(byKey.get(key) ?? []), p]);
+      }
+      progs = programsByKey(ch, byKey) ?? [];
+    }
 
     if (progs.length === 0) {
       const src = s.sources.find((x) => x.id === ch.sourceId);
@@ -638,6 +650,10 @@ export function createBottomBanner(
     renderBanner();
   }, ["telemetry", "prevChannelId", "currentChannelId", "display", "activeView"]);
   vodContinuity.subscribe(() => syncLiveEpg(store.get(), false));
+  // A guide import or a match change: the live channel's now and next again (P4-12).
+  onGuideChanged(() => {
+    if (liveEpgWanted(store.get())) void refreshLiveChannelEpg();
+  });
 
   return banner;
 }

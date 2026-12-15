@@ -61,6 +61,21 @@ export interface ChannelItem {
   listOrder: number;
 }
 
+/** A channel matched by hand to a guide channel (P4-12). */
+export interface EpgMapping {
+  channelRef: string;
+  epgSourceId: string;
+  epgChannelId: string;
+}
+
+/** A channel a source's guide lists (P4-12). */
+export interface EpgChannelHit {
+  sourceId: string;
+  sourceName: string;
+  xmltvId: string;
+  names: string[];
+}
+
 export interface EpgProgram {
   id: string;
   sourceId: string;

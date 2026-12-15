@@ -137,7 +137,10 @@ fn collect_secrets(creds: &[SourceCredentials]) -> Vec<String> {
             }
             SourceCredentials::M3u(m) => {
                 extract_url_params(&m.playlist_url, &mut push);
-                extract_url_params(&m.epg_url, &mut push);
+                // Several guide URLs, one per line (P4-12).
+                for url in crate::parsers::m3u::split_guide_urls(&m.epg_url) {
+                    extract_url_params(&url, &mut push);
+                }
             }
         }
     }

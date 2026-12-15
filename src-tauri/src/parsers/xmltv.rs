@@ -21,6 +21,18 @@ pub struct ChannelKeys {
     pub ids_by_key: HashMap<String, Vec<String>>,
 }
 
+/// A channel the guide lists, for the guide-channel search (P4-12): its id and up to
+/// `MAX_CHANNEL_NAMES` display names, as the guide writes them.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct XmltvChannel {
+    pub id: String,
+    pub names: Vec<String>,
+}
+
+/// Display names kept per guide channel, and guide channels kept per import (P4-12).
+pub const MAX_CHANNEL_NAMES: usize = 4;
+pub const MAX_GUIDE_CHANNELS: usize = 200_000;
+
 impl ChannelKeys {
     pub fn add_channel(&mut self, tvg_id: &str, tvg_name: &str, provider_name: &str) {
         let id_lower = tvg_id.trim().to_lowercase();
@@ -130,7 +142,7 @@ pub fn parse_xmltv_stream<R: Read, F: FnMut(&[EpgProgram]) -> AppResult<()>>(
     batch_size: usize,
     on_batch: F,
 ) -> AppResult<usize> {
-    parse_stream(source_id, reader, allowed_tvg_ids, &HashMap::new(), window_start_ms, window_end_ms, batch_size, on_batch)
+    parse_stream(source_id, "", reader, allowed_tvg_ids, &HashMap::new(), window_start_ms, window_end_ms, batch_size, None, on_batch)
 }
 
 /// The app's guide import: like `parse_xmltv_stream`, and a programme is stored under a
@@ -145,30 +157,63 @@ pub fn parse_xmltv_stream_keyed<R: Read, F: FnMut(&[EpgProgram]) -> AppResult<()
     batch_size: usize,
     on_batch: F,
 ) -> AppResult<usize> {
-    parse_stream(source_id, reader, &keys.allowed, &keys.ids_by_key, window_start_ms, window_end_ms, batch_size, on_batch)
+    parse_stream(source_id, "", reader, &keys.allowed, &keys.ids_by_key, window_start_ms, window_end_ms, batch_size, None, on_batch)
+}
+
+/// One guide URL of a source's import (P4-12): `parse_xmltv_stream_keyed`, with `id_tag` in
+/// every programme id, so two guide URLs of one source never give two programmes the same id,
+/// and the guide's channels collected into `channels` for the guide-channel search.
+#[allow(clippy::too_many_arguments)]
+pub fn parse_xmltv_feed<R: Read, F: FnMut(&[EpgProgram]) -> AppResult<()>>(
+    source_id: &str,
+    id_tag: &str,
+    reader: R,
+    keys: &ChannelKeys,
+    window_start_ms: i64,
+    window_end_ms: i64,
+    batch_size: usize,
+    channels: &mut Vec<XmltvChannel>,
+    on_batch: F,
+) -> AppResult<usize> {
+    parse_stream(
+        source_id,
+        id_tag,
+        reader,
+        &keys.allowed,
+        &keys.ids_by_key,
+        window_start_ms,
+        window_end_ms,
+        batch_size,
+        Some(channels),
+        on_batch,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
 fn parse_stream<R: Read, F: FnMut(&[EpgProgram]) -> AppResult<()>>(
     source_id: &str,
+    id_tag: &str,
     reader: R,
     allowed_tvg_ids: &HashSet<String>,
     ids_by_key: &HashMap<String, Vec<String>>,
     window_start_ms: i64,
     window_end_ms: i64,
     batch_size: usize,
+    channels_out: Option<&mut Vec<XmltvChannel>>,
     on_batch: F,
 ) -> AppResult<usize> {
     // A guide served as a plain .xml.gz, .xml.xz or .xml.bz2 file (P4-14).
     let decoded = crate::parsers::compression::decoded_reader(reader)?;
     parse_xmltv_inner(
         source_id,
+        id_tag,
         decoded,
         allowed_tvg_ids,
         ids_by_key,
         window_start_ms,
         window_end_ms,
         batch_size,
+        channels_out,
         on_batch,
     )
 }
@@ -176,12 +221,14 @@ fn parse_stream<R: Read, F: FnMut(&[EpgProgram]) -> AppResult<()>>(
 #[allow(clippy::too_many_arguments)]
 fn parse_xmltv_inner<B: BufRead, F: FnMut(&[EpgProgram]) -> AppResult<()>>(
     source_id: &str,
+    id_tag: &str,
     buf_reader: B,
     allowed_tvg_ids: &HashSet<String>,
     ids_by_key: &HashMap<String, Vec<String>>,
     window_start_ms: i64,
     window_end_ms: i64,
     batch_size: usize,
+    mut channels_out: Option<&mut Vec<XmltvChannel>>,
     mut on_batch: F,
 ) -> AppResult<usize> {
     let mut xml = Reader::from_reader(buf_reader);
@@ -236,6 +283,8 @@ fn parse_xmltv_inner<B: BufRead, F: FnMut(&[EpgProgram]) -> AppResult<()>>(
 
     let mut cur: Option<ProgBuilder> = None;
     let mut cur_channel_id: Option<String> = None;
+    // The current `<channel>` was added to `channels_out` (its display names go there too).
+    let mut collecting_channel = false;
     let mut channel_display_names: HashMap<String, Vec<String>> = HashMap::new();
     // Each programme's `channel` attribute resolved once: whether the source has that channel,
     // and the ids its programmes are stored under. Programmes come grouped by channel, and
@@ -253,11 +302,19 @@ fn parse_xmltv_inner<B: BufRead, F: FnMut(&[EpgProgram]) -> AppResult<()>>(
                 let name = String::from_utf8_lossy(e.name().as_ref()).to_string();
                 if name == "channel" {
                     cur_channel_id = None;
+                    collecting_channel = false;
                     for attr in e.attributes().flatten() {
                         if attr.key.as_ref() == b"id" {
-                            let id = String::from_utf8_lossy(&attr.value).trim().to_lowercase();
+                            let raw_id = String::from_utf8_lossy(&attr.value);
+                            let id = raw_id.trim().to_lowercase();
                             if !id.is_empty() {
                                 cur_channel_id = Some(id);
+                                if let Some(out) = channels_out.as_deref_mut() {
+                                    if out.len() < MAX_GUIDE_CHANNELS {
+                                        out.push(XmltvChannel { id: raw_id.trim().to_string(), names: Vec::new() });
+                                        collecting_channel = true;
+                                    }
+                                }
                             }
                         }
                     }
@@ -328,6 +385,9 @@ fn parse_xmltv_inner<B: BufRead, F: FnMut(&[EpgProgram]) -> AppResult<()>>(
                         let entry = channel_display_names.entry(cid.clone()).or_default();
                         push_display_name_variants(entry, &txt);
                         channel_cache.clear();
+                        if collecting_channel {
+                            push_listed_name(channels_out.as_deref_mut(), &txt);
+                        }
                     }
                 }
                 if let Some(ref mut pb) = cur {
@@ -348,6 +408,9 @@ fn parse_xmltv_inner<B: BufRead, F: FnMut(&[EpgProgram]) -> AppResult<()>>(
                         let entry = channel_display_names.entry(cid.clone()).or_default();
                         push_display_name_variants(entry, &txt);
                         channel_cache.clear();
+                        if collecting_channel {
+                            push_listed_name(channels_out.as_deref_mut(), &txt);
+                        }
                     }
                 }
                 if let Some(ref mut pb) = cur {
@@ -365,13 +428,14 @@ fn parse_xmltv_inner<B: BufRead, F: FnMut(&[EpgProgram]) -> AppResult<()>>(
                 let name = String::from_utf8_lossy(e.name().as_ref()).to_string();
                 if name == "channel" {
                     cur_channel_id = None;
+                    collecting_channel = false;
                 } else if name == "programme" {
                     if let Some(pb) = cur.take() {
                         if !pb.title.is_empty() {
                             for target_id in pb.targets.iter() {
                                 seq += 1;
                                 batch.push(EpgProgram {
-                                    id: format!("{source_id}:{target_id}:{}:{seq}", pb.start_ms),
+                                    id: format!("{source_id}:{target_id}:{}:{id_tag}{seq}", pb.start_ms),
                                     source_id: source_id.to_string(),
                                     channel_tvg_id: target_id.clone(),
                                     title: pb.title.clone(),
@@ -416,6 +480,19 @@ fn parse_xmltv_inner<B: BufRead, F: FnMut(&[EpgProgram]) -> AppResult<()>>(
     }
 
     Ok(total)
+}
+
+/// Adds a display name to the channel `parse_xmltv_inner` is reading (the last one listed).
+fn push_listed_name(out: Option<&mut Vec<XmltvChannel>>, raw: &str) {
+    let name = raw.trim();
+    if name.is_empty() {
+        return;
+    }
+    if let Some(ch) = out.and_then(|o| o.last_mut()) {
+        if ch.names.len() < MAX_CHANNEL_NAMES && !ch.names.iter().any(|n| n == name) {
+            ch.names.push(name.to_string());
+        }
+    }
 }
 
 fn collapse_ws_lower(s: &str) -> String {
@@ -852,5 +929,60 @@ mod tests {
                 ("n1.tv".into(), "Headlines".into()),
             ]
         );
+    }
+
+    #[test]
+    fn a_feed_lists_the_guide_channels_and_tags_its_programme_ids() {
+        // P4-12: the guide-channel search needs every channel the guide lists, matched or not,
+        // with its names as written; a second guide URL tags its programme ids.
+        let xml = r#"<tv>
+          <channel id="Sky.Cinema.UK"><display-name>Sky Cinema Premiere</display-name>
+            <display-name lang="de">Sky Cinema Premiere</display-name><display-name>SKY CIN 1</display-name></channel>
+          <channel id="mapped.one"><display-name><![CDATA[Mapped One]]></display-name></channel>
+          <channel id=""><display-name>No id</display-name></channel>
+          <programme start="20261203120000 +0000" stop="20261203130000 +0000" channel="mapped.one"><title>Kept</title></programme>
+          <programme start="20261203120000 +0000" stop="20261203130000 +0000" channel="Sky.Cinema.UK"><title>Not asked for</title></programme>
+        </tv>"#;
+        let mut keys = ChannelKeys::default();
+        keys.add_channel("Mapped.One", "", "");
+        let start = parse_xmltv_time("20261203110000 +0000").unwrap();
+        let stop = parse_xmltv_time("20261203140000 +0000").unwrap();
+        let mut channels = Vec::new();
+        let mut progs = Vec::new();
+        let n = parse_xmltv_feed("s1", "f1-", xml.as_bytes(), &keys, start, stop, 100, &mut channels, |b| {
+            progs.extend_from_slice(b);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(n, 1);
+        assert_eq!(progs[0].title, "Kept");
+        // Stored under the guide's spelling of the id; lookups ignore case.
+        assert_eq!(progs[0].channel_tvg_id, "mapped.one");
+        assert!(progs[0].id.ends_with(":f1-1"), "{}", progs[0].id);
+        assert_eq!(
+            channels,
+            vec![
+                XmltvChannel {
+                    id: "Sky.Cinema.UK".into(),
+                    names: vec!["Sky Cinema Premiere".into(), "SKY CIN 1".into()],
+                },
+                XmltvChannel { id: "mapped.one".into(), names: vec!["Mapped One".into()] },
+            ]
+        );
+
+        // The first guide URL keeps the ids an import has always written.
+        let mut untagged = Vec::new();
+        parse_xmltv_feed("s1", "", xml.as_bytes(), &keys, start, stop, 100, &mut Vec::new(), |b| {
+            untagged.extend_from_slice(b);
+            Ok(())
+        })
+        .unwrap();
+        let mut plain = Vec::new();
+        parse_xmltv_stream_keyed("s1", xml.as_bytes(), &keys, start, stop, 100, |b| {
+            plain.extend_from_slice(b);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(untagged[0].id, plain[0].id);
     }
 }

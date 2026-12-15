@@ -635,6 +635,7 @@ impl Database {
         }
         unindex_epg_source_tx(&tx, source_id)?;
         tx.execute("DELETE FROM epg_programs WHERE source_id = ?1", params![source_id])?;
+        tx.execute("DELETE FROM epg_channels WHERE source_id = ?1", params![source_id])?;
         tx.execute(
             "DELETE FROM app_settings WHERE key = ?1",
             params![crate::parsers::catchup::catchup_variant_setting_key(source_id)],
@@ -2326,7 +2327,7 @@ impl Database {
             tx.query_row("SELECT active_epg_gen FROM sources WHERE id = ?1", params![source_id], |r| r.get(0))?;
         unindex_epg_source_tx(&tx, source_id)?;
         tx.execute("DELETE FROM epg_programs WHERE source_id = ?1", params![source_id])?;
-        insert_epg_programs_tx(&tx, gen, programs)?;
+        insert_epg_programs_tx(&tx, gen, 0, programs)?;
         tx.commit()?;
         Ok(())
     }
@@ -2359,13 +2360,201 @@ impl Database {
 
     /// Writes one batch of the import begun by `begin_epg_stage` (one transaction, P2-10).
     pub fn stage_epg_batch(&self, gen: i64, programs: &[EpgProgram]) -> AppResult<()> {
+        self.stage_epg_feed_batch(gen, 0, programs)
+    }
+
+    /// `stage_epg_batch` for one guide URL of the source, `feed` (P4-12).
+    pub fn stage_epg_feed_batch(&self, gen: i64, feed: i64, programs: &[EpgProgram]) -> AppResult<()> {
         for chunk in programs.chunks(EPG_WRITE_CHUNK) {
             let mut conn = self.write_bulk()?;
             let tx = conn.transaction()?;
-            insert_epg_programs_tx(&tx, gen, chunk)?;
+            insert_epg_programs_tx(&tx, gen, feed, chunk)?;
             tx.commit()?;
         }
         Ok(())
+    }
+
+    /// For guide URLs whose download failed in this import (P4-12): drops what they had staged
+    /// in `to_gen` and copies their programmes from the guide shown now, so they keep their
+    /// previous programmes while the source's other URLs update. Rows from before P4-12 (feed
+    /// 0) belong to the source's first URL: they are copied, as `legacy_as`, when that one
+    /// failed. Returns the programmes copied.
+    pub fn carry_epg_feeds(&self, source_id: &str, to_gen: i64, feeds: &[i64], legacy_as: Option<i64>) -> AppResult<usize> {
+        let from_gen: i64 = self
+            .read_conn()
+            .query_row("SELECT active_epg_gen FROM sources WHERE id = ?1", params![source_id], |r| r.get(0))?;
+        let mut plan: Vec<(i64, i64)> = Vec::new();
+        for f in feeds {
+            self.delete_epg_rows(source_id, to_gen, Some(*f))?;
+            plan.push((*f, *f));
+        }
+        if let Some(f) = legacy_as {
+            plan.push((0, f));
+        }
+        if from_gen == to_gen {
+            return Ok(0);
+        }
+        let mut copied = 0;
+        for (from_feed, to_feed) in plan {
+            let mut after = i64::MIN;
+            loop {
+                let rows: Vec<(i64, EpgProgram)> = {
+                    let conn = self.read_conn();
+                    let mut stmt = conn.prepare_cached(
+                        "SELECT rowid, id, source_id, channel_tvg_id, title, description, start_utc_ms, stop_utc_ms,
+                                category, episode, poster_url
+                         FROM epg_programs
+                         WHERE source_id = ?1 AND gen = ?2 AND feed = ?3 AND rowid > ?4
+                         ORDER BY rowid LIMIT ?5",
+                    )?;
+                    let rows = stmt.query_map(params![source_id, from_gen, from_feed, after, EPG_WRITE_CHUNK as i64], |r| {
+                        Ok((
+                            r.get(0)?,
+                            EpgProgram {
+                                id: r.get(1)?,
+                                source_id: r.get(2)?,
+                                channel_tvg_id: r.get(3)?,
+                                title: r.get(4)?,
+                                description: r.get(5)?,
+                                start_utc_ms: r.get(6)?,
+                                stop_utc_ms: r.get(7)?,
+                                category: r.get(8)?,
+                                episode: r.get(9)?,
+                                poster_url: r.get(10)?,
+                            },
+                        ))
+                    })?;
+                    rows.collect::<Result<_, _>>()?
+                };
+                let Some(last) = rows.last() else { break };
+                after = last.0;
+                let progs: Vec<EpgProgram> = rows.into_iter().map(|(_, p)| p).collect();
+                self.stage_epg_feed_batch(to_gen, to_feed, &progs)?;
+                copied += progs.len();
+                crate::jobs::check()?;
+            }
+        }
+        Ok(copied)
+    }
+
+    /// The channels a source's guide lists, after an import (P4-12): the rows of the guide URLs
+    /// in `kept_feeds` (failed this time) stay; every other row of the source is replaced by
+    /// `channels` (guide URL, channel).
+    pub fn replace_epg_channels(
+        &self,
+        source_id: &str,
+        kept_feeds: &[i64],
+        channels: &[(i64, crate::parsers::xmltv::XmltvChannel)],
+    ) -> AppResult<()> {
+        {
+            let mut conn = self.write_bulk()?;
+            let tx = conn.transaction()?;
+            let feeds: Vec<i64> = tx
+                .prepare("SELECT DISTINCT feed FROM epg_channels WHERE source_id = ?1")?
+                .query_map(params![source_id], |r| r.get(0))?
+                .collect::<Result<_, _>>()?;
+            for f in feeds.into_iter().filter(|f| !kept_feeds.contains(f)) {
+                tx.execute("DELETE FROM epg_channels WHERE source_id = ?1 AND feed = ?2", params![source_id, f])?;
+            }
+            tx.commit()?;
+        }
+        // In chunks, so interactive writes get the writer between them (P2-11).
+        for chunk in channels.chunks(EPG_WRITE_CHUNK) {
+            let mut conn = self.write_bulk()?;
+            let tx = conn.transaction()?;
+            {
+                let mut ins = tx.prepare_cached(
+                    "INSERT OR REPLACE INTO epg_channels (source_id, feed, xmltv_id, names, search_text)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                )?;
+                for (feed, ch) in chunk {
+                    let search_text = search::normalize(&format!("{} {}", ch.id, ch.names.join(" ")));
+                    ins.execute(params![source_id, feed, ch.id, ch.names.join("\n"), search_text.trim()])?;
+                }
+            }
+            tx.commit()?;
+        }
+        Ok(())
+    }
+
+    /// Guide channels whose id or names contain every word of `query` (accents and case
+    /// ignored), exact and prefix matches first (P4-12).
+    pub fn search_epg_channels(&self, query: &str, limit: usize) -> AppResult<Vec<crate::models::EpgChannelHit>> {
+        let q = search::normalize(query);
+        let q = q.trim();
+        let terms: Vec<&str> = q.split_whitespace().take(6).collect();
+        let mut sql = String::from(
+            "SELECT c.source_id, s.name, c.xmltv_id, c.names FROM epg_channels c JOIN sources s ON s.id = c.source_id",
+        );
+        let mut vals: Vec<rusqlite::types::Value> = Vec::new();
+        for (i, t) in terms.iter().enumerate() {
+            sql.push_str(if i == 0 { " WHERE " } else { " AND " });
+            sql.push_str("c.search_text LIKE ? ESCAPE '\\'");
+            let escaped = t.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
+            vals.push(rusqlite::types::Value::Text(format!("%{escaped}%")));
+        }
+        sql.push_str(" LIMIT 2000");
+        let conn = self.read_conn_interactive();
+        let mut stmt = conn.prepare_cached(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(vals), |r| {
+            Ok(crate::models::EpgChannelHit {
+                source_id: r.get(0)?,
+                source_name: r.get(1)?,
+                xmltv_id: r.get(2)?,
+                names: r.get::<_, String>(3)?.split('\n').filter(|n| !n.is_empty()).map(str::to_string).collect(),
+            })
+        })?;
+        let mut hits: Vec<(u8, crate::models::EpgChannelHit)> = Vec::new();
+        for r in rows {
+            let h = r?;
+            let forms: Vec<String> =
+                std::iter::once(&h.xmltv_id).chain(h.names.iter()).map(|n| search::normalize(n).trim().to_string()).collect();
+            let rank = if q.is_empty() {
+                2
+            } else if forms.iter().any(|f| f == q) {
+                0
+            } else if forms.iter().any(|f| f.starts_with(q)) {
+                1
+            } else {
+                2
+            };
+            hits.push((rank, h));
+        }
+        hits.sort_by(|(ra, a), (rb, b)| {
+            let na = a.names.first().unwrap_or(&a.xmltv_id);
+            let nb = b.names.first().unwrap_or(&b.xmltv_id);
+            ra.cmp(rb).then(na.len().cmp(&nb.len())).then_with(|| na.cmp(nb)).then_with(|| a.source_name.cmp(&b.source_name))
+        });
+        Ok(hits.into_iter().take(limit.clamp(1, 200)).map(|(_, h)| h).collect())
+    }
+
+    /// The channels matched by hand to a guide channel (P4-12).
+    pub fn list_epg_mappings(&self) -> AppResult<Vec<crate::models::EpgMapping>> {
+        let conn = self.read_conn_interactive();
+        let mut stmt = conn
+            .prepare_cached("SELECT channel_ref, epg_source_id, epg_channel_id FROM epg_channel_mappings ORDER BY channel_ref")?;
+        let rows = stmt.query_map([], |r| {
+            Ok(crate::models::EpgMapping { channel_ref: r.get(0)?, epg_source_id: r.get(1)?, epg_channel_id: r.get(2)? })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    pub fn set_epg_mapping(&self, channel_ref: &str, epg_source_id: &str, epg_channel_id: &str, now_ms: i64) -> AppResult<()> {
+        let conn = self.write_interactive();
+        conn.execute(
+            "INSERT INTO epg_channel_mappings (channel_ref, epg_source_id, epg_channel_id, epg_key, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(channel_ref) DO UPDATE SET epg_source_id = excluded.epg_source_id,
+                 epg_channel_id = excluded.epg_channel_id, epg_key = excluded.epg_key, updated_at_ms = excluded.updated_at_ms",
+            params![channel_ref, epg_source_id, epg_channel_id.trim(), guide_key(epg_channel_id), now_ms],
+        )?;
+        Ok(())
+    }
+
+    /// Whether the channel had a match.
+    pub fn delete_epg_mapping(&self, channel_ref: &str) -> AppResult<bool> {
+        let conn = self.write_interactive();
+        Ok(conn.execute("DELETE FROM epg_channel_mappings WHERE channel_ref = ?1", params![channel_ref])? > 0)
     }
 
     /// `flip_epg_stage`, then `delete_epg_gen` of the previous generation. Returns the
@@ -2423,17 +2612,31 @@ impl Database {
     /// Deletes one guide generation of a source, `EPG_DELETE_CHUNK` rows per transaction, so
     /// interactive writes and other imports get the writer between chunks (P2-08, P2-11).
     pub fn delete_epg_gen(&self, source_id: &str, gen: i64) -> AppResult<usize> {
+        self.delete_epg_rows(source_id, gen, None)
+    }
+
+    /// `delete_epg_gen`, or with `feed` only that guide URL's rows of the generation (P4-12).
+    fn delete_epg_rows(&self, source_id: &str, gen: i64, feed: Option<i64>) -> AppResult<usize> {
         let mut total = 0;
         loop {
             let mut conn = self.write_bulk()?;
             let tx = conn.transaction()?;
             let pending = epg_index_pending_range(&tx)?;
-            let rows: Vec<(i64, String, String)> = tx
-                .prepare_cached(
-                    "SELECT rowid, title, category FROM epg_programs WHERE source_id = ?1 AND gen = ?2 LIMIT ?3",
-                )?
-                .query_map(params![source_id, gen, EPG_DELETE_CHUNK as i64], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
-                .collect::<Result<_, _>>()?;
+            let rows: Vec<(i64, String, String)> = match feed {
+                None => tx
+                    .prepare_cached(
+                        "SELECT rowid, title, category FROM epg_programs WHERE source_id = ?1 AND gen = ?2 LIMIT ?3",
+                    )?
+                    .query_map(params![source_id, gen, EPG_DELETE_CHUNK as i64], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                    .collect::<Result<_, _>>()?,
+                Some(f) => tx
+                    .prepare_cached(
+                        "SELECT rowid, title, category FROM epg_programs
+                         WHERE source_id = ?1 AND gen = ?2 AND feed = ?4 LIMIT ?3",
+                    )?
+                    .query_map(params![source_id, gen, EPG_DELETE_CHUNK as i64, f], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                    .collect::<Result<_, _>>()?,
+            };
             if rows.is_empty() {
                 drop(tx);
                 drop(conn);
@@ -2955,6 +3158,15 @@ impl Database {
         for r in rows {
             let (tid, tname, pname) = r?;
             keys.add_channel(&tid, &tname, &pname);
+        }
+        // Guide channels matched by hand to this source's guide (P4-12), and those of matches
+        // whose guide source is gone (re-added sources get new ids): a few extra channels kept.
+        let mut mapped = conn.prepare_cached(
+            "SELECT m.epg_channel_id FROM epg_channel_mappings m
+             WHERE m.epg_source_id = ?1 OR NOT EXISTS (SELECT 1 FROM sources s WHERE s.id = m.epg_source_id)",
+        )?;
+        for id in mapped.query_map(params![source_id], |r| r.get::<_, String>(0))? {
+            keys.add_channel(&id?, "", "");
         }
         Ok(keys)
     }
@@ -4497,7 +4709,17 @@ impl Database {
                  CROSS JOIN channel_rows c INDEXED BY idx_channel_rows_guide2 ON c.guide_key2 = k.value
                  JOIN sources s ON s.id = c.source_id AND s.active_catalog_gen = c.gen
                  LEFT JOIN group_rows g ON g.id = c.group_id AND g.gen = c.gen
-                 WHERE s.is_active = 1 AND c.guide_key2 != ''",
+                 WHERE s.is_active = 1 AND c.guide_key2 != ''
+                 UNION ALL
+                 SELECT c.id, c.provider_name, c.stream_id, c.logo_url, c.tvg_id, c.catchup_days,
+                        c.tvg_shift_minutes, s.source_type, s.display_host, s.epg_offset_minutes,
+                        COALESCE(g.is_hidden, 0), m.epg_key, ''
+                 FROM json_each(?1) k
+                 CROSS JOIN epg_channel_mappings m ON m.epg_key = k.value
+                 CROSS JOIN channel_rows c ON c.channel_ref = m.channel_ref
+                 JOIN sources s ON s.id = c.source_id AND s.active_catalog_gen = c.gen
+                 LEFT JOIN group_rows g ON g.id = c.group_id AND g.gen = c.gen
+                 WHERE s.is_active = 1",
             )?;
             let crows = cstmt.query_map(params![keys_json], |r| {
                 Ok((
@@ -5113,7 +5335,7 @@ pub fn make_m3u_vod_id(source_id: &str, stream_id: &str, url: &str) -> String {
 }
 
 /// The schema version `migrate_conn` leaves a database at. Raise it with each new migration step.
-pub const SCHEMA_VERSION: i64 = 15;
+pub const SCHEMA_VERSION: i64 = 16;
 
 /// What each migration step updates, for the start-up screen (P2-24).
 pub fn migration_name(version: i64) -> &'static str {
@@ -5133,6 +5355,7 @@ pub fn migration_name(version: i64) -> &'static str {
         13 => "VOD sorting",
         14 => "Search",
         15 => "Search lookups",
+        16 => "Guide channel matching",
         _ => "Library",
     }
 }
@@ -5222,7 +5445,28 @@ fn migrate_conn_with(conn: &mut Connection, progress: &mut dyn FnMut(i64, &'stat
             episode TEXT NOT NULL DEFAULT '',
             poster_url TEXT NOT NULL DEFAULT '',
             channel_key TEXT NOT NULL DEFAULT '',
+            feed INTEGER NOT NULL DEFAULT 0,
             PRIMARY KEY (id, gen)
+        );
+
+        -- P4-12: channels matched by hand to a guide channel, by the channel's reference (kept
+        -- across refreshes); `epg_key` is the guide key of `epg_channel_id`.
+        CREATE TABLE IF NOT EXISTS epg_channel_mappings (
+            channel_ref TEXT PRIMARY KEY,
+            epg_source_id TEXT NOT NULL DEFAULT '',
+            epg_channel_id TEXT NOT NULL,
+            epg_key TEXT NOT NULL DEFAULT '',
+            updated_at_ms INTEGER NOT NULL DEFAULT 0
+        );
+
+        -- P4-12: the channels each guide URL (`feed`) of a source lists, for the match dialog.
+        CREATE TABLE IF NOT EXISTS epg_channels (
+            source_id TEXT NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+            feed INTEGER NOT NULL DEFAULT 0,
+            xmltv_id TEXT NOT NULL,
+            names TEXT NOT NULL DEFAULT '',
+            search_text TEXT NOT NULL DEFAULT '',
+            PRIMARY KEY (source_id, feed, xmltv_id)
         );
 
         CREATE TABLE IF NOT EXISTS vod_locks (
@@ -5888,6 +6132,20 @@ fn migrate_conn_with(conn: &mut Connection, progress: &mut dyn FnMut(i64, &'stat
         fill_channel_search_cols_tx(&tx)?;
         tx.execute_batch(SEARCH_LOOKUP_INDEXES_DDL)?;
         tx.execute_batch("PRAGMA user_version = 15;")?;
+        tx.commit()?;
+    }
+    if user_version < 16 {
+        let _perf = tracing::info_span!("perf.migration", version = 16u64).entered();
+        progress(16, migration_name(16));
+        // P4-12: each programme records which of its source's guide URLs it came from (0: from
+        // before, the source's first). The match and guide-channel tables are created above.
+        // Adding a column with a constant default does not rewrite the table.
+        let tx = conn.transaction()?;
+        let has = tx.prepare("SELECT 1 FROM pragma_table_info('epg_programs') WHERE name = 'feed'")?.exists([])?;
+        if !has {
+            tx.execute_batch("ALTER TABLE epg_programs ADD COLUMN feed INTEGER NOT NULL DEFAULT 0;")?;
+        }
+        tx.execute_batch("PRAGMA user_version = 16;")?;
         tx.commit()?;
     }
     // Needs the vault key, so it is not part of a versioned step: a key that cannot be read
@@ -7476,6 +7734,11 @@ fn carry_m3u_title_rule_tx(
              WHERE channel_ref = ?1 AND NOT EXISTS (SELECT 1 FROM channel_edits WHERE channel_ref = ?2)",
             params![old_ref, new_ref],
         )?;
+        tx.execute(
+            "UPDATE epg_channel_mappings SET channel_ref = ?2
+             WHERE channel_ref = ?1 AND NOT EXISTS (SELECT 1 FROM epg_channel_mappings WHERE channel_ref = ?2)",
+            params![old_ref, new_ref],
+        )?;
         out.insert(old_ref, new_ref);
     }
     Ok(out)
@@ -7693,11 +7956,11 @@ const GUIDE_KEY_BUCKETS: [usize; 4] = [50, 100, 200, 400];
 
 /// Inserts programmes under generation `gen`, with their search rows (P2-13). The same
 /// programme twice in one import keeps the last copy, as `INSERT OR REPLACE` did.
-fn insert_epg_programs_tx(tx: &rusqlite::Transaction<'_>, gen: i64, programs: &[EpgProgram]) -> AppResult<()> {
+fn insert_epg_programs_tx(tx: &rusqlite::Transaction<'_>, gen: i64, feed: i64, programs: &[EpgProgram]) -> AppResult<()> {
     let mut ins = tx.prepare_cached(
         "INSERT OR IGNORE INTO epg_programs
-         (id, gen, source_id, channel_tvg_id, title, description, start_utc_ms, stop_utc_ms, category, episode, poster_url, channel_key)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+         (id, gen, source_id, channel_tvg_id, title, description, start_utc_ms, stop_utc_ms, category, episode, poster_url, channel_key, feed)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
     )?;
     let pending = epg_index_pending_range(tx)?;
     let mut fts_ins = tx.prepare_cached("INSERT INTO epg_fts (rowid, title, category) VALUES (?1, ?2, ?3)")?;
@@ -7706,13 +7969,13 @@ fn insert_epg_programs_tx(tx: &rusqlite::Transaction<'_>, gen: i64, programs: &[
     let mut find = tx.prepare_cached("SELECT rowid, title, category FROM epg_programs WHERE id = ?1 AND gen = ?2")?;
     let mut upd = tx.prepare_cached(
         "UPDATE epg_programs SET channel_tvg_id = ?2, title = ?3, description = ?4, start_utc_ms = ?5,
-         stop_utc_ms = ?6, category = ?7, episode = ?8, poster_url = ?9, channel_key = ?10 WHERE rowid = ?1",
+         stop_utc_ms = ?6, category = ?7, episode = ?8, poster_url = ?9, channel_key = ?10, feed = ?11 WHERE rowid = ?1",
     )?;
     for p in programs {
         let key = guide_key(&p.channel_tvg_id);
         let inserted = ins.execute(params![
             p.id, gen, p.source_id, p.channel_tvg_id, p.title, p.description,
-            p.start_utc_ms, p.stop_utc_ms, p.category, p.episode, p.poster_url, key,
+            p.start_utc_ms, p.stop_utc_ms, p.category, p.episode, p.poster_url, key, feed,
         ])?;
         if inserted == 1 {
             let rowid = tx.last_insert_rowid();
@@ -7724,7 +7987,7 @@ fn insert_epg_programs_tx(tx: &rusqlite::Transaction<'_>, gen: i64, programs: &[
                 find.query_row(params![p.id, gen], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
             upd.execute(params![
                 rowid, p.channel_tvg_id, p.title, p.description, p.start_utc_ms, p.stop_utc_ms,
-                p.category, p.episode, p.poster_url, key,
+                p.category, p.episode, p.poster_url, key, feed,
             ])?;
             if epg_row_indexed(pending, rowid) && (old_title != p.title || old_category != p.category) {
                 fts_del.execute(params![rowid, old_title, old_category])?;
@@ -7782,6 +8045,92 @@ mod tests {
         EpgProgram { title: title.into(), start_utc_ms: 1_000, stop_utc_ms: 2_000, ..program(id) }
     }
 
+    #[test]
+    fn a_guide_url_that_fails_keeps_its_programmes_while_the_others_update() {
+        // P4-12: one source with two guide URLs, stored as feeds 11 and 22.
+        let db = Database::open_in_memory().unwrap();
+        db.upsert_source(&make_test_source("s1")).unwrap();
+        let g1 = db.begin_epg_stage("s1").unwrap();
+        db.stage_epg_feed_batch(g1, 11, &[prog("a", "alpha")]).unwrap();
+        db.stage_epg_feed_batch(g1, 22, &[prog("b", "bravo")]).unwrap();
+        assert_eq!(db.commit_epg_stage("s1", g1).unwrap(), 2);
+
+        // URL 22 is cut off part-way: what it staged goes, and its shown programmes are copied.
+        let g2 = db.begin_epg_stage("s1").unwrap();
+        db.stage_epg_feed_batch(g2, 11, &[prog("a", "alpha two")]).unwrap();
+        db.stage_epg_feed_batch(g2, 22, &[prog("b2", "half of bravo")]).unwrap();
+        assert_eq!(db.carry_epg_feeds("s1", g2, &[22], None).unwrap(), 1);
+        assert_eq!(window_titles(&db), ["alpha", "bravo"], "nothing shows before the flip");
+        assert_eq!(db.commit_epg_stage("s1", g2).unwrap(), 2);
+        assert_eq!(window_titles(&db), ["alpha two", "bravo"]);
+        assert_eq!(fts_titles(&db, "bravo"), ["bravo"]);
+        assert_eq!(count(&db, "SELECT COUNT(*) FROM epg_programs WHERE feed = 22"), 1);
+        assert_epg_index_matches(&db);
+
+        // Rows from before P4-12 (feed 0) are the first URL's: copied under its key when it fails.
+        db.replace_epg_for_source("s1", &[prog("old", "legacy")]).unwrap();
+        let g3 = db.begin_epg_stage("s1").unwrap();
+        db.stage_epg_feed_batch(g3, 22, &[prog("b", "bravo three")]).unwrap();
+        assert_eq!(db.carry_epg_feeds("s1", g3, &[11], Some(11)).unwrap(), 1);
+        db.commit_epg_stage("s1", g3).unwrap();
+        assert_eq!(window_titles(&db), ["bravo three", "legacy"]);
+        assert_eq!(count(&db, "SELECT COUNT(*) FROM epg_programs WHERE feed = 11"), 1);
+        assert_eq!(count(&db, "SELECT COUNT(*) FROM epg_programs WHERE feed = 0"), 0);
+        assert_epg_index_matches(&db);
+    }
+
+    #[test]
+    fn guide_channels_are_listed_searched_and_matched_by_hand() {
+        use crate::parsers::xmltv::XmltvChannel;
+        let db = Database::open_in_memory().unwrap();
+        db.upsert_source(&make_test_source("s1")).unwrap();
+        db.upsert_source(&make_test_source("s2")).unwrap();
+        let ch = |id: &str, names: &[&str]| XmltvChannel { id: id.into(), names: names.iter().map(|n| n.to_string()).collect() };
+        db.replace_epg_channels(
+            "s1",
+            &[],
+            &[
+                (11, ch("ORF1.at", &["ORF 1", "ORF eins"])),
+                (11, ch("orf2.at", &["ORF 2"])),
+                (22, ch("Sky.Cinema", &["Sky Cinéma Premiere"])),
+            ],
+        )
+        .unwrap();
+        let ids = |q: &str| db.search_epg_channels(q, 10).unwrap().into_iter().map(|h| h.xmltv_id).collect::<Vec<_>>();
+        assert_eq!(ids("orf 1"), ["ORF1.at"]);
+        assert_eq!(ids("ORF"), ["ORF1.at", "orf2.at"]);
+        assert_eq!(ids("orf eins"), ["ORF1.at"]);
+        assert_eq!(ids("cinema PREMIÈRE"), ["Sky.Cinema"], "accents and case are ignored");
+        assert_eq!(ids("100%_"), Vec::<String>::new());
+        let hit = &db.search_epg_channels("sky", 10).unwrap()[0];
+        assert_eq!((hit.source_id.as_str(), hit.names.clone()), ("s1", vec!["Sky Cinéma Premiere".to_string()]));
+
+        // The next import's guide URL 22 failed: its channels stay, the others are replaced.
+        db.replace_epg_channels("s1", &[22], &[(11, ch("orf3.at", &["ORF III"]))]).unwrap();
+        assert_eq!(ids(""), ["orf3.at", "Sky.Cinema"]);
+
+        // A match makes that source's guide import keep the guide channel's programmes; so does
+        // a match whose guide source is gone, and another source's match does not.
+        assert!(!db.epg_channel_keys_for_source("s1").unwrap().allowed.contains("Sky.Cinema"));
+        db.set_epg_mapping("m:list.test|t:|Film One", "s1", " Sky.Cinema ", 1).unwrap();
+        db.set_epg_mapping("m:list.test|t:|Film Two", "gone", "Other.Gone", 1).unwrap();
+        db.set_epg_mapping("m:list.test|t:|Film Three", "s2", "Only.S2", 1).unwrap();
+        let keys = db.epg_channel_keys_for_source("s1").unwrap();
+        assert!(keys.allowed.contains("Sky.Cinema") && keys.allowed.contains("Other.Gone"));
+        assert!(!keys.allowed.contains("Only.S2"));
+        assert!(db.epg_channel_keys_for_source("s2").unwrap().allowed.contains("Only.S2"));
+        // Saving again replaces the match.
+        db.set_epg_mapping("m:list.test|t:|Film One", "s1", "orf3.at", 2).unwrap();
+        let maps = db.list_epg_mappings().unwrap();
+        assert_eq!(maps.len(), 3);
+        assert_eq!(maps[0].epg_channel_id, "orf3.at");
+        assert!(db.delete_epg_mapping("m:list.test|t:|Film One").unwrap());
+        assert!(!db.delete_epg_mapping("m:list.test|t:|Film One").unwrap());
+
+        db.delete_source("s1").unwrap();
+        assert_eq!(count(&db, "SELECT COUNT(*) FROM epg_channels"), 0);
+    }
+
     fn window_titles(db: &Database) -> Vec<String> {
         let mut v: Vec<String> =
             db.query_epg_window(&["ch".into()], 0, 10_000).unwrap().into_iter().map(|p| p.title).collect();
@@ -7828,7 +8177,7 @@ mod tests {
         assert_eq!(pending_migration(&path).unwrap(), Some(13), "the check does not migrate");
         let mut seen = Vec::new();
         drop(Database::open_with_progress(&path, &mut |v, name| seen.push((v, name))).unwrap());
-        assert_eq!(seen, vec![(14, "Search"), (15, "Search lookups")]);
+        assert_eq!(seen, vec![(14, "Search"), (15, "Search lookups"), (16, "Guide channel matching")]);
         assert_eq!(pending_migration(&path).unwrap(), None);
         let v: i64 = Connection::open(&path).unwrap().query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
         assert_eq!(v, SCHEMA_VERSION);
@@ -9324,6 +9673,53 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn guide_search_finds_a_programme_on_a_channel_matched_by_hand() {
+        // P4-12: "Lost News" airs on a guide channel no channel names; matched by hand to Sport
+        // Two, guide search shows it there.
+        let db = Database::open_in_memory().unwrap();
+        let now = 1_700_000_000_000_i64;
+        search_fixture(&db, now);
+        let lost = |db: &Database| -> Vec<String> {
+            db.unified_search("lost", &[], now, 20).unwrap().programs.into_iter().map(|h| h.channel_id).collect()
+        };
+        assert!(lost(&db).is_empty());
+        let sport = db.get_channel_by_id("s1:2").unwrap().unwrap();
+        db.set_epg_mapping(&sport.channel_ref, "s1", "OTHER.channel", 1).unwrap();
+        assert_eq!(lost(&db), ["s1:2"]);
+        // The match does not take Sport Two's own programmes away from search.
+        assert!(db.unified_search("extra", &[], now, 20).unwrap().programs.iter().any(|h| h.channel_id == "s1:2"));
+    }
+
+    #[test]
+    fn migration_16_adds_the_guide_url_of_each_programme() {
+        let dir = std::env::temp_dir().join(format!("echostream-p412-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("db.sqlite");
+        {
+            let db = Database::open(&path).unwrap();
+            db.upsert_source(&make_test_source("s1")).unwrap();
+            db.replace_epg_for_source("s1", &[prog("a", "alpha")]).unwrap();
+            db.writer
+                .lock()
+                .execute_batch(
+                    "ALTER TABLE epg_programs DROP COLUMN feed;
+                     DROP TABLE epg_channel_mappings; DROP TABLE epg_channels;
+                     PRAGMA user_version = 15;",
+                )
+                .unwrap();
+        }
+        let db = Database::open(&path).unwrap();
+        let v: i64 = db.writer.lock().query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(v, 16);
+        assert_eq!(count(&db, "SELECT COUNT(*) FROM epg_programs WHERE feed = 0"), 1);
+        assert_eq!(window_titles(&db), ["alpha"]);
+        db.set_epg_mapping("m:x|t:|y", "s1", "a", 1).unwrap();
+        assert_eq!(migration_name(16), "Guide channel matching");
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     fn channel_hits(db: &Database, q: &str) -> Vec<String> {
         let mut ids: Vec<String> =
             db.unified_search(q, &[], 0, 50).unwrap().channels.into_iter().map(|h| h.channel.id).collect();
@@ -10281,6 +10677,7 @@ mod tests {
             .unwrap();
             w.execute("INSERT INTO channel_edits (channel_ref, is_favorite) VALUES (?1, 1)", params![plain_ref]).unwrap();
         }
+        db.set_epg_mapping(&old_ref, "s1", "weather.tv", 1).unwrap();
         db.record_recent_channel(&old_ids[0], 5).unwrap();
         db.set_setting("last_channel_id", &old_ids[0]).unwrap();
 
@@ -10291,6 +10688,9 @@ mod tests {
         assert_eq!(db.get_channel_by_id(&new_ids[0]).unwrap().unwrap().provider_name, "News, Weather & Sport");
         assert_eq!(edits(&new_ref), Some((1, 1, Some("Mine".into()))), "favourite, lock and custom name follow");
         assert_eq!(edits(&old_ref), None);
+        let maps = db.list_epg_mappings().unwrap();
+        assert_eq!(maps.len(), 1);
+        assert_eq!(maps[0].channel_ref, new_ref, "a guide match follows too (P4-12)");
         assert_eq!(edits(&plain_ref), Some((1, 0, None)), "an unchanged channel keeps its edits");
         let recents: Vec<String> = db
             .writer

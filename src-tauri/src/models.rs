@@ -138,6 +138,25 @@ pub struct EpgProgram {
     pub poster_url: String,
 }
 
+/// A channel matched by hand to a channel of a guide (P4-12).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EpgMapping {
+    pub channel_ref: String,
+    pub epg_source_id: String,
+    pub epg_channel_id: String,
+}
+
+/// A channel a source's guide lists, for the match dialog (P4-12).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EpgChannelHit {
+    pub source_id: String,
+    pub source_name: String,
+    pub xmltv_id: String,
+    pub names: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReminderItem {
