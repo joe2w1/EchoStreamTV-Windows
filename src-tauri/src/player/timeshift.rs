@@ -8,9 +8,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use reqwest::header::{HeaderMap, HeaderName, HeaderValue, REFERER, USER_AGENT};
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue, CONTENT_TYPE, REFERER, USER_AGENT};
 
 use crate::recording::live_share::LiveShare;
+use crate::recording::recorder::HlsPlaylist;
 
 const TS_PACKET: usize = 188;
 const TS_SYNC: u8 = 0x47;
@@ -168,6 +169,8 @@ struct Shared {
     /// No more input: the feeder ended, the buffer was deleted, or a file could not be written.
     closed: AtomicBool,
     deleted: AtomicBool,
+    /// Why the stream cannot be buffered, for the user (P4-07).
+    failure: Mutex<Option<String>>,
 }
 
 /// Where the next segment cut falls: touched only by the feeder's `append`, `stream_restarted`
@@ -419,6 +422,7 @@ impl TimeshiftBuffer {
             }),
             closed: AtomicBool::new(false),
             deleted: AtomicBool::new(false),
+            failure: Mutex::new(None),
         });
         let (tx, rx) = tokio::sync::mpsc::channel(Self::QUEUE);
         let sh = Arc::clone(&shared);
@@ -440,6 +444,35 @@ impl TimeshiftBuffer {
 
     pub fn is_closed(&self) -> bool {
         self.shared.closed.load(Ordering::Acquire)
+    }
+
+    /// Ends input because the stream cannot be buffered; `failure` says why (P4-07).
+    pub fn fail(&self, why: &str) {
+        *self.shared.failure.lock() = Some(why.to_string());
+        self.shared.closed.store(true, Ordering::Release);
+    }
+
+    pub fn failure(&self) -> Option<String> {
+        self.shared.failure.lock().clone()
+    }
+
+    /// The source marks a discontinuity here (an HLS #EXT-X-DISCONTINUITY): the segment ends, and
+    /// the next starts at a keyframe and is marked as one (P4-07).
+    pub async fn discontinuity(&self) {
+        let mut cmds = Vec::new();
+        {
+            let mut g = self.parse.lock();
+            let last = g.last_pts;
+            g.finish_segment(&mut cmds, last);
+            g.pending = Bytes::new();
+            g.scanner = TsScanner::default();
+            g.discontinuity_next = g.next_index > 0;
+            g.skip_until_pts = -1;
+            g.waiting = true;
+            g.wait_since_pts = -1;
+            g.last_pts = -1;
+        }
+        self.send(cmds).await;
     }
 
     async fn send(&self, cmds: Vec<Cmd>) {
@@ -713,8 +746,119 @@ fn writer(shared: Arc<Shared>, mut rx: tokio::sync::mpsc::Receiver<Cmd>) {
     }
 }
 
-/// Streams a single upstream HTTP MPEG-TS URL with auto-reconnect into a `TimeshiftBuffer`
-/// (and optionally a `LiveShare` feed).
+/// How feeding an HLS stream ended.
+enum HlsEnd {
+    /// The connection or a playlist reload failed: reconnect.
+    Interrupted,
+    /// The list ended (#EXT-X-ENDLIST) and every segment was fed.
+    Ended,
+    /// The stream cannot be buffered: fMP4 or encrypted segments.
+    Unsupported(String),
+}
+
+/// Fetches a playlist; returns its text and the URL it came from after redirects, which its
+/// relative segment URLs are resolved against.
+async fn fetch_playlist(client: &reqwest::Client, url: &str, headers: &HeaderMap) -> Option<(String, String)> {
+    let resp = client.get(url).headers(headers.clone()).send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let base = resp.url().to_string();
+    Some((resp.text().await.ok()?, base))
+}
+
+/// Feeds an HLS stream's TS segments into `buffer` in order, reloading the list (P4-07). A live
+/// list starts three segments before its end, where a player joining live starts; a finished one
+/// at its first segment. After a reconnect it goes on at `next_seq` while that is still listed.
+#[allow(clippy::too_many_arguments)]
+async fn feed_hls(
+    client: &reqwest::Client,
+    headers: &HeaderMap,
+    url: &str,
+    first: (String, String),
+    buffer: &TimeshiftBuffer,
+    cancelled: &AtomicBool,
+    next_seq: &mut Option<u64>,
+    got_bytes: &mut bool,
+    live_share: &Option<(Arc<LiveShare>, String)>,
+) -> HlsEnd {
+    let mut playlist_url = url.to_string();
+    let mut list = HlsPlaylist::parse(&first.0, &first.1);
+    if let Some(best) = list.best_variant().map(str::to_string) {
+        playlist_url = best;
+        let Some((text, base)) = fetch_playlist(client, &playlist_url, headers).await else {
+            return HlsEnd::Interrupted;
+        };
+        list = HlsPlaylist::parse(&text, &base);
+    }
+    let mut fed = next_seq.is_some();
+    loop {
+        if cancelled.load(Ordering::Relaxed) || buffer.is_closed() {
+            return HlsEnd::Interrupted;
+        }
+        if let Some(why) = list.unsupported.take() {
+            return HlsEnd::Unsupported(if why.contains("encrypted") {
+                "the stream is encrypted".to_string()
+            } else {
+                "the stream's format (fMP4 HLS) cannot be buffered".to_string()
+            });
+        }
+        let count = list.segments.len() as u64;
+        if count > 0 {
+            let first_seq = list.media_sequence;
+            let last = first_seq + count - 1;
+            let restarted = next_seq.is_some_and(|n| n > last + 1); // the list's numbering went back
+            let mut cur = match *next_seq {
+                Some(n) if n >= first_seq && n <= last + 1 => n,
+                Some(n) if n < first_seq => first_seq, // fell behind the list: the time gap shows
+                _ if list.ended => first_seq,
+                _ => last.saturating_sub(2).max(first_seq),
+            };
+            if restarted && fed {
+                buffer.discontinuity().await;
+            }
+            while cur <= last {
+                if cancelled.load(Ordering::Relaxed) || buffer.is_closed() {
+                    *next_seq = Some(cur);
+                    return HlsEnd::Interrupted;
+                }
+                let idx = (cur - first_seq) as usize;
+                if fed && list.discontinuity.get(idx).copied().unwrap_or(false) {
+                    buffer.discontinuity().await;
+                }
+                if let Ok(mut seg) = client.get(&list.segments[idx]).headers(headers.clone()).send().await {
+                    if seg.status().is_success() {
+                        while let Ok(Some(chunk)) = seg.chunk().await {
+                            if chunk.is_empty() {
+                                continue;
+                            }
+                            *got_bytes = true;
+                            if let Some((share, id)) = live_share {
+                                share.publish(id, &chunk);
+                            }
+                            buffer.append(chunk).await;
+                        }
+                    }
+                }
+                fed = true;
+                cur += 1;
+            }
+            *next_seq = Some(cur);
+        }
+        if list.ended {
+            return HlsEnd::Ended;
+        }
+        let wait_ms = ((list.target_duration_s * 1000) / 2).clamp(1000, 5000);
+        tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+        let Some((text, base)) = fetch_playlist(client, &playlist_url, headers).await else {
+            return HlsEnd::Interrupted;
+        };
+        list = HlsPlaylist::parse(&text, &base);
+    }
+}
+
+/// Streams a live channel with auto-reconnect into a `TimeshiftBuffer` (and optionally a
+/// `LiveShare` feed): an MPEG-TS URL as it arrives, an HLS one segment by segment (P4-07).
 pub struct TimeshiftFeeder {
     cancelled: Arc<AtomicBool>,
     handle: Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -742,6 +886,7 @@ impl TimeshiftFeeder {
                 .unwrap_or_default();
 
             let mut failures = 0usize;
+            let mut hls_next_seq: Option<u64> = None;
             while !cancel_clone.load(Ordering::Relaxed) && !buffer.is_closed() {
                 buffer.stream_restarted().await;
 
@@ -769,8 +914,31 @@ impl TimeshiftFeeder {
                 }
 
                 let mut got_bytes = false;
-                if let Ok(mut resp) = client.get(&url).headers(headers).send().await {
-                    if resp.status().is_success() {
+                let mut finished = false;
+                if let Ok(mut resp) = client.get(&url).headers(headers.clone()).send().await {
+                    let content_type = resp
+                        .headers()
+                        .get(CONTENT_TYPE)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_string();
+                    if resp.status().is_success() && HlsPlaylist::looks_like_hls(&url, &content_type) {
+                        let base = resp.url().to_string();
+                        let end = match resp.text().await {
+                            Ok(text) => {
+                                feed_hls(&client, &headers, &url, (text, base), &buffer, &cancel_clone, &mut hls_next_seq, &mut got_bytes, &live_share).await
+                            }
+                            Err(_) => HlsEnd::Interrupted,
+                        };
+                        match end {
+                            HlsEnd::Interrupted => {}
+                            HlsEnd::Ended => finished = true,
+                            HlsEnd::Unsupported(why) => {
+                                buffer.fail(&why);
+                                finished = true;
+                            }
+                        }
+                    } else if resp.status().is_success() {
                         while !cancel_clone.load(Ordering::Relaxed) && !buffer.is_closed() {
                             match resp.chunk().await {
                                 Ok(Some(chunk)) if !chunk.is_empty() => {
@@ -793,7 +961,7 @@ impl TimeshiftFeeder {
                     failures += 1;
                 }
 
-                if cancel_clone.load(Ordering::Relaxed) || buffer.is_closed() {
+                if finished || cancel_clone.load(Ordering::Relaxed) || buffer.is_closed() {
                     break;
                 }
                 let delay = Self::RETRY_DELAYS_MS[failures.min(Self::RETRY_DELAYS_MS.len() - 1)];
@@ -905,13 +1073,17 @@ mod tests {
     /// every other frame, the tables every 10 frames. With `gop`, frames 6, 6+gop, ... are
     /// marked keyframes, so the stream does not start at one.
     fn sample_stream(frames: usize, gop: Option<usize>, streams: &[(u8, u16)]) -> Vec<u8> {
+        sample_stream_from(frames, gop, streams, 90_000)
+    }
+
+    fn sample_stream_from(frames: usize, gop: Option<usize>, streams: &[(u8, u16)], first_pts: i64) -> Vec<u8> {
         let mut out = Vec::new();
         let video = streams.iter().any(|&(_, pid)| pid == VIDEO);
         for k in 0..frames {
             if k % 10 == 0 {
                 out.extend_from_slice(&tables(streams));
             }
-            let pts = 90_000 + k as i64 * 3_600;
+            let pts = first_pts + k as i64 * 3_600;
             if video {
                 out.extend_from_slice(&pes_packet(VIDEO, 0xE0, pts, gop.is_some_and(|n| k % n == 6)));
                 for c in 0..3 {
@@ -1128,6 +1300,161 @@ mod tests {
         }
         assert!(!own.exists(), "delete removes the buffer's folder");
         assert!(buf.playlist().contains("#EXT-X-ENDLIST") && buf.is_closed());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    const HLS_TYPE: &str = "application/vnd.apple.mpegurl";
+    const AV: [(u8, u16); 2] = [(0x02, VIDEO), (0x03, AUDIO)];
+
+    /// A local HTTP server answering from `routes` (path: content type, body); counts requests.
+    fn panel(routes: std::collections::HashMap<String, (&'static str, Vec<u8>)>) -> (u16, Arc<Mutex<std::collections::HashMap<String, usize>>>) {
+        use std::io::Read;
+        let srv = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = srv.local_addr().unwrap().port();
+        let hits = Arc::new(Mutex::new(std::collections::HashMap::new()));
+        let seen = Arc::clone(&hits);
+        std::thread::spawn(move || {
+            for s in srv.incoming() {
+                let Ok(mut s) = s else { continue };
+                let mut buf = [0u8; 4096];
+                let n = s.read(&mut buf).unwrap_or(0);
+                let path = String::from_utf8_lossy(&buf[..n]).split(' ').nth(1).unwrap_or("").to_string();
+                *seen.lock().entry(path.clone()).or_insert(0) += 1;
+                match routes.get(&path) {
+                    Some((ct, body)) => {
+                        let head = format!("HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                        let _ = s.write_all(head.as_bytes());
+                        let _ = s.write_all(body);
+                    }
+                    None => {
+                        let _ = s.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                    }
+                }
+            }
+        });
+        (port, hits)
+    }
+
+    fn split_packets(data: &[u8], parts: usize) -> Vec<Vec<u8>> {
+        let per = (data.len() / 188).div_ceil(parts);
+        data.chunks(per * 188).map(|c| c.to_vec()).collect()
+    }
+
+    /// The PTS of the first marked keyframe in `data`.
+    fn first_keyframe_pts(data: &[u8]) -> i64 {
+        data.chunks(188)
+            .map(|p| (p, TsPacket::parse(p, 0)))
+            .find(|(_, pk)| pk.pid == VIDEO && pk.pusi && pk.rai)
+            .and_then(|(p, pk)| pes_pts(p, &pk))
+            .unwrap()
+    }
+
+    async fn wait_until(what: impl Fn() -> bool, secs: u64) {
+        let t0 = std::time::Instant::now();
+        while !what() && t0.elapsed() < Duration::from_secs(secs) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// P4-07: an HLS live channel is fed from its best variant, three segments before the end of
+    /// the list, segment after segment, and the list is reloaded.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_hls_live_channel_is_fed_from_three_segments_before_its_end() {
+        let pieces = split_packets(&sample_stream(300, Some(12), &AV), 6);
+        let mut routes = std::collections::HashMap::new();
+        routes.insert("/live/master.m3u8".to_string(), (HLS_TYPE, b"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=800000\nlow/index.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=2000000\nhigh/index.m3u8\n".to_vec()));
+        let mut list = "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:100\n".to_string();
+        for (i, p) in pieces.iter().enumerate() {
+            list += &format!("#EXTINF:2.0,\nseg{}.ts\n", 100 + i);
+            routes.insert(format!("/live/high/seg{}.ts", 100 + i), ("video/mp2t", p.clone()));
+        }
+        routes.insert("/live/high/index.m3u8".to_string(), (HLS_TYPE, list.into_bytes()));
+        let (port, hits) = panel(routes);
+        let dir = temp_dir();
+        let buf = Arc::new(TimeshiftBuffer::with_config(dir.clone(), 2_000, 600_000).unwrap());
+        let feeder = TimeshiftFeeder::start(Arc::clone(&buf), format!("http://127.0.0.1:{port}/live/master.m3u8"), String::new(), String::new(), Vec::new(), None);
+        wait_until(|| hits.lock().get("/live/high/index.m3u8").copied().unwrap_or(0) >= 2, 5).await;
+        feeder.stop();
+        buf.settle().await;
+
+        let h = hits.lock().clone();
+        for i in 100..103 {
+            assert_eq!(h.get(&format!("/live/high/seg{i}.ts")), None, "seg{i} is older than where live starts: {h:?}");
+        }
+        for i in 103..106 {
+            assert_eq!(h.get(&format!("/live/high/seg{i}.ts")), Some(&1), "seg{i}: {h:?}");
+        }
+        assert!(h.get("/live/high/index.m3u8").copied().unwrap_or(0) >= 2, "the list is reloaded: {h:?}");
+        assert_eq!(h.get("/live/low/index.m3u8"), None, "the best variant is used");
+        let segs = buf.segments_now();
+        assert!(!segs.is_empty(), "nothing buffered");
+        let pkts = packets_of(&segs[0].file);
+        assert_eq!((pkts[0].1.pid, pkts[1].1.pid), (0, PMT_PID));
+        let (p, pk) = pkts.iter().find(|(_, pk)| pk.pid == VIDEO && pk.pusi).unwrap();
+        assert!(pk.rai);
+        assert_eq!(pes_pts(p, pk), Some(first_keyframe_pts(&pieces[3..].concat())), "it starts at seg103's first keyframe");
+        buf.delete();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// P4-07: a finished list is fed whole and ends the buffer; an #EXT-X-DISCONTINUITY starts a
+    /// segment marked as one even where the clock runs on.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_finished_hls_list_is_fed_whole_and_its_discontinuity_is_kept() {
+        let a = sample_stream(150, Some(12), &AV);
+        let b = sample_stream_from(150, Some(12), &AV, 90_000 + 150 * 3_600);
+        let pieces: Vec<Vec<u8>> = split_packets(&a, 3).into_iter().chain(split_packets(&b, 3)).collect();
+        let mut routes = std::collections::HashMap::new();
+        let mut list = "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:7\n".to_string();
+        for (i, p) in pieces.iter().enumerate() {
+            if i == 3 {
+                list += "#EXT-X-DISCONTINUITY\n";
+            }
+            list += &format!("#EXTINF:2.0,\ns{i}.ts\n");
+            routes.insert(format!("/vod/s{i}.ts"), ("video/mp2t", p.clone()));
+        }
+        list += "#EXT-X-ENDLIST\n";
+        routes.insert("/vod/list.m3u8".to_string(), (HLS_TYPE, list.into_bytes()));
+        let (port, hits) = panel(routes);
+        let dir = temp_dir();
+        let buf = Arc::new(TimeshiftBuffer::with_config(dir.clone(), 2_000, 600_000).unwrap());
+        let _feeder = TimeshiftFeeder::start(Arc::clone(&buf), format!("http://127.0.0.1:{port}/vod/list.m3u8"), String::new(), String::new(), Vec::new(), None);
+        wait_until(|| buf.playlist().contains("#EXT-X-ENDLIST"), 5).await;
+
+        let m3u8 = buf.playlist();
+        assert!(m3u8.contains("#EXT-X-ENDLIST"), "the buffer ends with the list: {m3u8}");
+        assert_eq!(m3u8.matches("#EXT-X-DISCONTINUITY").count(), 1, "{m3u8}");
+        let h = hits.lock().clone();
+        for i in 0..6 {
+            assert_eq!(h.get(&format!("/vod/s{i}.ts")), Some(&1), "s{i}: {h:?}");
+        }
+        assert_eq!(h.get("/vod/list.m3u8"), Some(&1), "a finished list is not fetched again");
+        for s in buf.segments_now() {
+            let pkts = packets_of(&s.file);
+            assert!(pkts.iter().find(|(_, pk)| pk.pid == VIDEO && pk.pusi).unwrap().1.rai, "seg{} starts at a keyframe", s.index);
+        }
+        let first = packets_of(&buf.segments_now()[0].file);
+        let (p, pk) = first.iter().find(|(_, pk)| pk.pid == VIDEO && pk.pusi).unwrap();
+        assert_eq!(pes_pts(p, pk), Some(90_000 + 6 * 3_600), "a finished list starts at its first segment");
+        buf.delete();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// P4-07: an fMP4 HLS stream ends the buffer with a reason instead of buffering nothing.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_fmp4_hls_stream_fails_with_a_reason() {
+        let mut routes = std::collections::HashMap::new();
+        routes.insert("/f/index.m3u8".to_string(), (HLS_TYPE, b"#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:2.0,\nseg1.m4s\n".to_vec()));
+        let (port, hits) = panel(routes);
+        let dir = temp_dir();
+        let buf = Arc::new(TimeshiftBuffer::with_config(dir.clone(), 2_000, 600_000).unwrap());
+        let _feeder = TimeshiftFeeder::start(Arc::clone(&buf), format!("http://127.0.0.1:{port}/f/index.m3u8"), String::new(), String::new(), Vec::new(), None);
+        wait_until(|| buf.is_closed(), 5).await;
+        assert!(buf.failure().is_some_and(|w| w.contains("fMP4")), "{:?}", buf.failure());
+        assert!(buf.segments_now().is_empty());
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(hits.lock().get("/f/index.m3u8"), Some(&1), "no retry after a stream that cannot be buffered");
+        buf.delete();
         let _ = fs::remove_dir_all(&dir);
     }
 }

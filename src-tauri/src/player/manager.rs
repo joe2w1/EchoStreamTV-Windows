@@ -2389,6 +2389,16 @@ impl PlayerManager {
         if self.generation.load(Ordering::SeqCst) != gen || self.shutting_down.load(Ordering::SeqCst) {
             return Ok(());
         }
+        if buf.segments_now().is_empty() {
+            // Nothing to play from (an fMP4 or encrypted HLS stream, or no data): back to live,
+            // saying why, instead of loading an empty playlist (P4-07).
+            let why = buf
+                .failure()
+                .unwrap_or_else(|| "nothing that could be buffered arrived from the stream".to_string());
+            self.push_log(&format!("Timeshift could not start: {why}"));
+            self.timeshift_back_to_live()?;
+            return Err(AppError::Invalid(format!("Pausing live TV isn't available for this channel: {why}")));
+        }
 
         let ts_url = self.live_share.timeshift_url();
         {
