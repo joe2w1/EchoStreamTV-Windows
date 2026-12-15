@@ -5145,6 +5145,21 @@ pub fn pending_migration(path: &Path) -> AppResult<Option<i64>> {
     Ok((version < SCHEMA_VERSION).then_some(version))
 }
 
+/// Whether the library at `path` already has an account (P4-18). `--installer-setup` runs the
+/// account wizard; after an upgrade over a library with accounts there is nothing to set up. Read
+/// only, before any migration: the `sources` table exists in every schema version. Any error
+/// (no file, not a database, locked) counts as "no", so the wizard shows as before.
+pub fn library_has_sources(path: &Path) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    let Ok(conn) = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX) else {
+        return false;
+    };
+    let _ = conn.busy_timeout(std::time::Duration::from_secs(2));
+    conn.query_row("SELECT EXISTS (SELECT 1 FROM sources)", [], |r| r.get::<_, bool>(0)).unwrap_or(false)
+}
+
 fn migrate_conn(conn: &mut Connection) -> AppResult<()> {
     migrate_conn_with(conn, &mut |_, _| {})
 }
@@ -7756,6 +7771,27 @@ mod tests {
         assert_eq!(seen, (1..=SCHEMA_VERSION).collect::<Vec<_>>());
         let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
         assert_eq!(v, SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn installer_setup_sees_whether_the_library_has_an_account() {
+        let dir = std::env::temp_dir().join(format!("echostream-p418-{}-{}", std::process::id(), chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("echostream.db");
+        assert!(!library_has_sources(&path), "no library yet");
+        {
+            let _db = Database::open(&path).unwrap();
+        }
+        assert!(!library_has_sources(&path), "a library without accounts");
+        {
+            let db = Database::open(&path).unwrap();
+            db.upsert_source(&make_test_source("s1")).unwrap();
+        }
+        assert!(library_has_sources(&path), "a library with an account");
+        let junk = dir.join("junk.db");
+        std::fs::write(&junk, b"not a database").unwrap();
+        assert!(!library_has_sources(&junk), "a file that is not a database");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
