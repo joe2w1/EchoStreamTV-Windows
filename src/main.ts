@@ -26,6 +26,8 @@ import { startJobTracking } from "./state/jobs";
 import { loadEpgMappings } from "./state/epgMappings";
 import { guideChanged } from "./state/guideChanges";
 import { refreshExternalPlayers } from "./state/externalPlayer";
+import { initDownloads } from "./state/downloads";
+import { createDownloadsView } from "./components/DownloadsView";
 import { navigateToView, openSettingsDrawer, toggleSettingsDrawer } from "./state/navigation";
 
 async function boot(): Promise<void> {
@@ -172,6 +174,7 @@ async function boot(): Promise<void> {
   const epgGrid = createEpgGrid((id) => void tuneChannel(id));
   const multiview = createMultiView((id) => void tuneChannel(id));
   const vodView = createVodView();
+  const downloadsView = createDownloadsView();
   const searchView = createSearchView(
     (id) => void tuneChannel(id),
     (groupId) => store.set({ selectedGroupId: groupId, activeView: "quick-guide", drawerOpen: false }),
@@ -192,7 +195,7 @@ async function boot(): Promise<void> {
     }
   );
 
-  stage.append(quickGuide, epgGrid, multiview.element, vodView.element, searchView);
+  stage.append(quickGuide, epgGrid, multiview.element, vodView.element, searchView, downloadsView);
 
   const bottomBanner = createBottomBanner(
     (id) => void tuneChannel(id),
@@ -223,6 +226,7 @@ async function boot(): Promise<void> {
     multiview.element.classList.toggle("hidden", s.activeView !== "multiview");
     vodView.element.classList.toggle("hidden", s.activeView !== "vod");
     searchView.classList.toggle("hidden", s.activeView !== "search");
+    downloadsView.classList.toggle("hidden", s.activeView !== "downloads");
     safeZone.classList.toggle("hidden", !s.display.safeZoneOverlay);
   };
   store.subscribe(syncViewPanels, ["activeView", "drawerOpen", "display"]);
@@ -239,6 +243,7 @@ async function boot(): Promise<void> {
   await api.onSyncProblem((message) => showToast(message, "error"));
   // P4-10: which external players exist, and what a closed one saved.
   void refreshExternalPlayers();
+  void initDownloads();
   await api.onExternalPlayerEnded((ev) => {
     if (ev.saved) {
       const where = ev.finished ? "marked as watched" : `saved at ${formatDurationSec(ev.positionSec)}`;

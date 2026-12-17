@@ -14,7 +14,7 @@ import type {
 } from "../types";
 import { defaultKeybindings, ShortcutAction } from "./shortcuts";
 
-export type ActiveView = "live" | "quick-guide" | "epg" | "multiview" | "vod" | "search";
+export type ActiveView = "live" | "quick-guide" | "epg" | "multiview" | "vod" | "search" | "downloads";
 export type SettingsTab = "account" | "playback" | "guide" | "shortcuts" | "display" | "about";
 
 export interface AppStoreState {

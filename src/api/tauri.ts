@@ -3,6 +3,10 @@ import { listen, UnlistenFn } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import type {
   AudioDeviceInfo,
+  DownloadItem,
+  DownloadProgress,
+  EnqueueDownloadInput,
+  EnqueueDownloadResult,
   CatalogStats,
   ChannelGroup,
   ChannelItem,
@@ -352,6 +356,19 @@ export const api = {
     invoke<ExternalStatus>("play_external", { player, resume }),
   externalPlayerStatus: () => invoke<ExternalStatus>("external_player_status"),
   closeExternalPlayer: () => invoke<ExternalStatus>("close_external_player"),
+
+  // Downloads (P4-11)
+  listDownloads: () => invoke<DownloadItem[]>("list_downloads"),
+  enqueueDownload: (input: EnqueueDownloadInput) => invoke<EnqueueDownloadResult>("enqueue_download", { input }),
+  pauseDownload: (id: string) => invoke<void>("pause_download", { id }),
+  resumeDownload: (id: string) => invoke<void>("resume_download", { id }),
+  cancelDownload: (id: string) => invoke<void>("cancel_download", { id }),
+  removeDownload: (id: string, deleteFile: boolean) => invoke<void>("remove_download", { id, deleteFile }),
+  playDownload: (id: string, resumeSec: number | null) => invoke<void>("play_download", { id, resumeSec }),
+  showDownload: (id: string | null) => invoke<void>("show_download", { id }),
+  onDownloadsChanged: (cb: () => void): Promise<UnlistenFn> => listen("downloads-changed", () => cb()),
+  onDownloadProgress: (cb: (list: DownloadProgress[]) => void): Promise<UnlistenFn> =>
+    listen<DownloadProgress[]>("download-progress", (ev) => cb(ev.payload)),
   onExternalPlayerEnded: (cb: (ev: ExternalEnded) => void): Promise<UnlistenFn> =>
     listen<ExternalEnded>("external-player-ended", (ev) => cb(ev.payload)),
 

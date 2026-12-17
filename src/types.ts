@@ -359,6 +359,61 @@ export interface ExternalStatus {
   durationSec: number;
 }
 
+/** A movie, episode or catch-up programme in the download queue (P4-11). */
+export interface DownloadItem {
+  id: string;
+  sourceId: string;
+  kind: "movie" | "episode" | "catchup";
+  itemKey: string;
+  refId: string;
+  seriesId: string;
+  ext: string;
+  title: string;
+  subtitle: string;
+  posterUrl: string;
+  startUtcMs: number;
+  stopUtcMs: number;
+  filePath: string;
+  status: "queued" | "downloading" | "paused" | "completed" | "failed" | "canceled";
+  bytesDone: number;
+  totalBytes: number;
+  error: string;
+  createdAtMs: number;
+  updatedAtMs: number;
+  completedAtMs: number;
+  season: number;
+  episodeNum: number;
+  filePresent: boolean;
+}
+
+export interface DownloadProgress {
+  id: string;
+  bytesDone: number;
+  totalBytes: number;
+  bytesPerSec: number;
+  note: string;
+}
+
+export interface EnqueueDownloadInput {
+  kind: "movie" | "episode" | "catchup";
+  sourceId?: string;
+  refId: string;
+  seriesId?: string;
+  ext?: string;
+  title: string;
+  subtitle?: string;
+  posterUrl?: string;
+  startUtcMs?: number;
+  stopUtcMs?: number;
+  season?: number;
+  episodeNum?: number;
+}
+
+export interface EnqueueDownloadResult {
+  item: DownloadItem;
+  existing: boolean;
+}
+
 export interface ExternalEnded {
   player: string;
   title: string;

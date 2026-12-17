@@ -60,6 +60,7 @@ pub struct AppState {
     pub jobs: Arc<crate::jobs::JobManager>,
     /// The mpv or VLC a stream was handed to (P4-10).
     pub external: Arc<crate::player::external::ExternalPlayers>,
+    pub downloads: Arc<crate::downloads::DownloadManager>,
 }
 
 type CredentialsCache = RwLock<HashMap<String, ZeroizingSourceCredentials>>;
@@ -2348,6 +2349,171 @@ fn resolve_xtream_catchup_variant(
     }
 }
 
+/// The catch-up programme's archive stream as a play target, the channel's lock checked. Shared
+/// by playback and downloads (P4-11).
+fn catchup_target(
+    db: &Database,
+    player: &PlayerManager,
+    creds_cache: &CredentialsCache,
+    channel_id: String,
+    program_title: String,
+    start_utc_ms: i64,
+    stop_utc_ms: i64,
+) -> AppResult<PlayTarget> {
+    let ch = db
+        .get_channel_by_id(&channel_id)?
+        .ok_or_else(|| AppError::Invalid("Channel not found".into()))?;
+    parental::require_channel_access(&ch.id, ch.is_locked)?;
+    let src = db
+        .get_source_by_id(&ch.source_id)?
+        .ok_or_else(|| AppError::Invalid("Source missing".into()))?;
+    let creds = cached_or_load(creds_cache, &ch.source_id, || {
+        vault::load_source_credentials(&ch.source_id)
+    })?;
+
+    let global_min = db
+        .get_display_settings()
+        .map(|d| d.global_epg_offset_minutes)
+        .unwrap_or(0);
+    let shift_ms =
+        ((global_min as i64) + (src.epg_offset_minutes as i64) + (ch.tvg_shift_minutes as i64))
+            * 60_000;
+    let start_sec = (start_utc_ms - shift_ms) / 1000;
+    let stop_sec = (stop_utc_ms - shift_ms) / 1000;
+    let now_sec = Utc::now().timestamp();
+    // The live stream's playlist headers, for a catch-up URL on the same origin (P1-32).
+    let mut live_url_for_headers = String::new();
+    let mut live_headers: Vec<(String, String)> = Vec::new();
+
+    let (url, cu_ctx) = match creds {
+        SourceCredentials::Xtream(xc) => {
+            let live = xtream::build_live_stream_url(&xc, &ch.stream_id, "ts");
+            // The archive URL form this panel serves (P4-02), probed with the headers
+            // playback sends.
+            let (ch_ua, ch_ref) = db.get_channel_headers(&ch.id).unwrap_or_default();
+            let (probe_ua, probe_ref) =
+                merge_headers("", "", &ch_ua, &ch_ref, &src.user_agent, &src.referrer);
+            let build = |v| {
+                catchup::build_xtream_catchup_url_variant(
+                    &xc.server,
+                    &xc.username,
+                    &xc.password,
+                    &ch.stream_id,
+                    start_sec,
+                    stop_sec,
+                    src.server_offset_sec,
+                    v,
+                )
+            };
+            let (variant, how) = resolve_xtream_catchup_variant(
+                db,
+                &ch.source_id,
+                &xc.server,
+                &format!("{}:{}:{start_sec}", ch.source_id, ch.stream_id),
+                &build,
+                &probe_ua,
+                &probe_ref,
+                src.allow_insecure_tls,
+            );
+            player.push_log(&format!("Catch-up archive form: {} ({how})", variant.as_str()));
+            let built = build(variant);
+            let ctx = CatchupContext {
+                channel_id: ch.id.clone(),
+                catchup_type: "xc".into(),
+                live_url: live,
+                catchup_source: String::new(),
+                xtream_server: xc.server,
+                xtream_user: xc.username,
+                xtream_pass: xc.password,
+                stream_id: ch.stream_id.clone(),
+                server_offset_sec: src.server_offset_sec,
+                prog_start_sec: start_sec,
+                prog_stop_sec: stop_sec,
+                current_base_sec: start_sec,
+                xtream_variant: variant,
+            };
+            (built, ctx)
+        }
+        SourceCredentials::M3u(_) => {
+            let raw_live = db.get_channel_raw_m3u_url(&ch.id)?.unwrap_or_default();
+            let parsed_live = m3u::parse_pipe_headers(&raw_live);
+            let live = parsed_live.url;
+            live_url_for_headers = live.clone();
+            live_headers = parsed_live.extra_headers;
+            let cu_type = if ch.catchup_type.trim().is_empty()
+                && catchup::parse_xtream_live_url(&live).is_some()
+            {
+                "xc".to_string()
+            } else {
+                ch.catchup_type.clone()
+            };
+            let built = catchup::build_m3u_catchup_url_with_offset(
+                &cu_type,
+                &live,
+                &ch.catchup_source,
+                start_sec,
+                stop_sec,
+                now_sec,
+                src.server_offset_sec,
+            );
+            let ctx = CatchupContext {
+                channel_id: ch.id.clone(),
+                catchup_type: cu_type,
+                live_url: live,
+                catchup_source: ch.catchup_source.clone(),
+                xtream_server: String::new(),
+                xtream_user: String::new(),
+                xtream_pass: String::new(),
+                stream_id: ch.stream_id.clone(),
+                server_offset_sec: src.server_offset_sec,
+                prog_start_sec: start_sec,
+                prog_stop_sec: stop_sec,
+                current_base_sec: start_sec,
+                xtream_variant: catchup::XtreamCatchupVariant::RestTs,
+            };
+            (built, ctx)
+        }
+    };
+
+    if url.is_empty() {
+        return Err(AppError::Invalid(
+            "Catch-up URL could not be built for this channel.".into(),
+        ));
+    }
+
+    let (ch_ua, ch_ref) = db.get_channel_headers(&ch.id).unwrap_or_default();
+    let parsed = m3u::parse_pipe_headers(&url);
+    let (user_agent, referrer) = merge_headers(
+        &parsed.user_agent,
+        &parsed.referrer,
+        &ch_ua,
+        &ch_ref,
+        &src.user_agent,
+        &src.referrer,
+    );
+
+    Ok(PlayTarget {
+        channel_id: Some(ch.id),
+        channel_ref: Some(ch.channel_ref),
+        source_id: Some(ch.source_id),
+        title: format!("{} · {}", ch.display_name, program_title),
+        extra_headers: m3u::pinned_headers(&live_url_for_headers, live_headers, &parsed.url, parsed.extra_headers),
+        url: parsed.url,
+        fallback_hls_url: None,
+        fallback_ts_url: None,
+        default_format: "ts".into(),
+        hls_audio_fallback: false,
+        user_agent,
+        referrer,
+        is_single_connection_source: src.max_connections == Some(1),
+        is_live: false,
+        start_position_sec: None,
+        catchup: Some(cu_ctx),
+        is_recording_channel: false,
+        allow_insecure_tls: src.allow_insecure_tls,
+    })
+}
+
 #[tauri::command]
 pub async fn play_catchup(
     state: State<'_, AppState>,
@@ -2362,164 +2528,89 @@ pub async fn play_catchup(
     let creds_cache = Arc::clone(&state.creds_cache);
 
     let res = run_blocking(move || {
-        let ch = db
-            .get_channel_by_id(&channel_id)?
-            .ok_or_else(|| AppError::Invalid("Channel not found".into()))?;
-        parental::require_channel_access(&ch.id, ch.is_locked)?;
-        let src = db
-            .get_source_by_id(&ch.source_id)?
-            .ok_or_else(|| AppError::Invalid("Source missing".into()))?;
-        let creds = cached_or_load(&creds_cache, &ch.source_id, || {
-            vault::load_source_credentials(&ch.source_id)
-        })?;
-
-        let global_min = db
-            .get_display_settings()
-            .map(|d| d.global_epg_offset_minutes)
-            .unwrap_or(0);
-        let shift_ms =
-            ((global_min as i64) + (src.epg_offset_minutes as i64) + (ch.tvg_shift_minutes as i64))
-                * 60_000;
-        let start_sec = (start_utc_ms - shift_ms) / 1000;
-        let stop_sec = (stop_utc_ms - shift_ms) / 1000;
-        let now_sec = Utc::now().timestamp();
-        // The live stream's playlist headers, for a catch-up URL on the same origin (P1-32).
-        let mut live_url_for_headers = String::new();
-        let mut live_headers: Vec<(String, String)> = Vec::new();
-
-        let (url, cu_ctx) = match creds {
-            SourceCredentials::Xtream(xc) => {
-                let live = xtream::build_live_stream_url(&xc, &ch.stream_id, "ts");
-                // The archive URL form this panel serves (P4-02), probed with the headers
-                // playback sends.
-                let (ch_ua, ch_ref) = db.get_channel_headers(&ch.id).unwrap_or_default();
-                let (probe_ua, probe_ref) =
-                    merge_headers("", "", &ch_ua, &ch_ref, &src.user_agent, &src.referrer);
-                let build = |v| {
-                    catchup::build_xtream_catchup_url_variant(
-                        &xc.server,
-                        &xc.username,
-                        &xc.password,
-                        &ch.stream_id,
-                        start_sec,
-                        stop_sec,
-                        src.server_offset_sec,
-                        v,
-                    )
-                };
-                let (variant, how) = resolve_xtream_catchup_variant(
-                    &db,
-                    &ch.source_id,
-                    &xc.server,
-                    &format!("{}:{}:{start_sec}", ch.source_id, ch.stream_id),
-                    &build,
-                    &probe_ua,
-                    &probe_ref,
-                    src.allow_insecure_tls,
-                );
-                player.push_log(&format!("Catch-up archive form: {} ({how})", variant.as_str()));
-                let built = build(variant);
-                let ctx = CatchupContext {
-                    channel_id: ch.id.clone(),
-                    catchup_type: "xc".into(),
-                    live_url: live,
-                    catchup_source: String::new(),
-                    xtream_server: xc.server,
-                    xtream_user: xc.username,
-                    xtream_pass: xc.password,
-                    stream_id: ch.stream_id.clone(),
-                    server_offset_sec: src.server_offset_sec,
-                    prog_start_sec: start_sec,
-                    prog_stop_sec: stop_sec,
-                    current_base_sec: start_sec,
-                    xtream_variant: variant,
-                };
-                (built, ctx)
-            }
-            SourceCredentials::M3u(_) => {
-                let raw_live = db.get_channel_raw_m3u_url(&ch.id)?.unwrap_or_default();
-                let parsed_live = m3u::parse_pipe_headers(&raw_live);
-                let live = parsed_live.url;
-                live_url_for_headers = live.clone();
-                live_headers = parsed_live.extra_headers;
-                let cu_type = if ch.catchup_type.trim().is_empty()
-                    && catchup::parse_xtream_live_url(&live).is_some()
-                {
-                    "xc".to_string()
-                } else {
-                    ch.catchup_type.clone()
-                };
-                let built = catchup::build_m3u_catchup_url_with_offset(
-                    &cu_type,
-                    &live,
-                    &ch.catchup_source,
-                    start_sec,
-                    stop_sec,
-                    now_sec,
-                    src.server_offset_sec,
-                );
-                let ctx = CatchupContext {
-                    channel_id: ch.id.clone(),
-                    catchup_type: cu_type,
-                    live_url: live,
-                    catchup_source: ch.catchup_source.clone(),
-                    xtream_server: String::new(),
-                    xtream_user: String::new(),
-                    xtream_pass: String::new(),
-                    stream_id: ch.stream_id.clone(),
-                    server_offset_sec: src.server_offset_sec,
-                    prog_start_sec: start_sec,
-                    prog_stop_sec: stop_sec,
-                    current_base_sec: start_sec,
-                    xtream_variant: catchup::XtreamCatchupVariant::RestTs,
-                };
-                (built, ctx)
-            }
-        };
-
-        if url.is_empty() {
-            return Err(AppError::Invalid(
-                "Catch-up URL could not be built for this channel.".into(),
-            ));
-        }
-
-        let (ch_ua, ch_ref) = db.get_channel_headers(&ch.id).unwrap_or_default();
-        let parsed = m3u::parse_pipe_headers(&url);
-        let (user_agent, referrer) = merge_headers(
-            &parsed.user_agent,
-            &parsed.referrer,
-            &ch_ua,
-            &ch_ref,
-            &src.user_agent,
-            &src.referrer,
-        );
-
-        player.play_primary(PlayTarget {
-            channel_id: Some(ch.id),
-            channel_ref: Some(ch.channel_ref),
-            source_id: Some(ch.source_id),
-            title: format!("{} · {}", ch.display_name, program_title),
-            extra_headers: m3u::pinned_headers(&live_url_for_headers, live_headers, &parsed.url, parsed.extra_headers),
-            url: parsed.url,
-            fallback_hls_url: None,
-            fallback_ts_url: None,
-            default_format: "ts".into(),
-            hls_audio_fallback: false,
-            user_agent,
-            referrer,
-            is_single_connection_source: src.max_connections == Some(1),
-            is_live: false,
-            start_position_sec: None,
-            catchup: Some(cu_ctx),
-            is_recording_channel: false,
-            allow_insecure_tls: src.allow_insecure_tls,
-        })
+        let target = catchup_target(&db, &player, &creds_cache, channel_id, program_title, start_utc_ms, stop_utc_ms)?;
+        player.play_primary(target)
     })
     .await;
     if let Err(ref e) = res {
         player_log.push_log(&format!("play_catchup failed: {e}"));
     }
     res
+}
+
+/// The movie's stream as a play target: its locks checked, its URL and headers resolved. Shared
+/// by playback and downloads (P4-11).
+fn movie_target(
+    db: &Database,
+    creds: SourceCredentials,
+    source_id: String,
+    vod_id: String,
+    title: String,
+    ext: String,
+    resume_sec: Option<f64>,
+) -> AppResult<PlayTarget> {
+    if db.get_display_settings()?.parental_lock_vod {
+        parental::require_scope_access("vod")?;
+    }
+    let item_key = format!("movie:{source_id}:{vod_id}");
+    let is_locked = db.is_vod_locked(&item_key)?;
+    parental::require_vod_access(&item_key, is_locked)?;
+    let src = db
+        .get_source_by_id(&source_id)?
+        .ok_or_else(|| AppError::Invalid("Source missing".into()))?;
+    let (raw_url, item_ua, item_rf) = match creds {
+        SourceCredentials::Xtream(xc) => {
+            if vod_id.contains(":vod:") {
+                if let Some(m3u_row) = db.get_m3u_vod_stream_url(&vod_id)? {
+                    m3u_row
+                } else {
+                    (
+                        xtream::build_movie_url(&xc, &vod_id, &ext),
+                        String::new(),
+                        String::new(),
+                    )
+                }
+            } else {
+                (
+                    xtream::build_movie_url(&xc, &vod_id, &ext),
+                    String::new(),
+                    String::new(),
+                )
+            }
+        }
+        SourceCredentials::M3u(_) => db
+            .get_m3u_vod_stream_url(&vod_id)?
+            .ok_or_else(|| AppError::Invalid("Movie stream URL unavailable".into()))?,
+    };
+    let parsed = m3u::parse_pipe_headers(&raw_url);
+    let (user_agent, referrer) = merge_headers(
+        &parsed.user_agent,
+        &parsed.referrer,
+        &item_ua,
+        &item_rf,
+        &src.user_agent,
+        &src.referrer,
+    );
+    Ok(PlayTarget {
+        channel_id: None,
+        channel_ref: None,
+        source_id: Some(source_id),
+        title,
+        url: parsed.url,
+        fallback_hls_url: None,
+        fallback_ts_url: None,
+        default_format: ext,
+        hls_audio_fallback: false,
+        user_agent,
+        referrer,
+        extra_headers: parsed.extra_headers,
+        is_single_connection_source: src.max_connections == Some(1),
+        is_live: false,
+        start_position_sec: resume_sec,
+        catchup: None,
+        is_recording_channel: false,
+        allow_insecure_tls: src.allow_insecure_tls,
+    })
 }
 
 #[tauri::command]
@@ -2544,74 +2635,125 @@ pub async fn play_vod_movie(
 
     let res = run_blocking(move || {
         player.push_log(&format!("play_vod_movie requested: {} ({})", title, vod_id));
-        if db.get_display_settings()?.parental_lock_vod {
-            parental::require_scope_access("vod")?;
-        }
-        let item_key = format!("movie:{source_id}:{vod_id}");
-        let is_locked = db.is_vod_locked(&item_key)?;
-        parental::require_vod_access(&item_key, is_locked)?;
-        let src = db
-            .get_source_by_id(&source_id)?
-            .ok_or_else(|| AppError::Invalid("Source missing".into()))?;
-        let (raw_url, item_ua, item_rf) = match creds {
-            SourceCredentials::Xtream(xc) => {
-                if vod_id.contains(":vod:") {
-                    if let Some(m3u_row) = db.get_m3u_vod_stream_url(&vod_id)? {
-                        m3u_row
-                    } else {
-                        (
-                            xtream::build_movie_url(&xc, &vod_id, &ext),
-                            String::new(),
-                            String::new(),
-                        )
-                    }
-                } else {
-                    (
-                        xtream::build_movie_url(&xc, &vod_id, &ext),
-                        String::new(),
-                        String::new(),
-                    )
-                }
-            }
-            SourceCredentials::M3u(_) => db
-                .get_m3u_vod_stream_url(&vod_id)?
-                .ok_or_else(|| AppError::Invalid("Movie stream URL unavailable".into()))?,
-        };
-        let parsed = m3u::parse_pipe_headers(&raw_url);
-        let (user_agent, referrer) = merge_headers(
-            &parsed.user_agent,
-            &parsed.referrer,
-            &item_ua,
-            &item_rf,
-            &src.user_agent,
-            &src.referrer,
-        );
-        player.play_primary(PlayTarget {
-            channel_id: None,
-            channel_ref: None,
-            source_id: Some(source_id),
-            title,
-            url: parsed.url,
-            fallback_hls_url: None,
-            fallback_ts_url: None,
-            default_format: ext,
-            hls_audio_fallback: false,
-            user_agent,
-            referrer,
-            extra_headers: parsed.extra_headers,
-            is_single_connection_source: src.max_connections == Some(1),
-            is_live: false,
-            start_position_sec: resume_sec,
-            catchup: None,
-            is_recording_channel: false,
-            allow_insecure_tls: src.allow_insecure_tls,
-        })
+        let target = movie_target(&db, creds, source_id, vod_id, title, ext, resume_sec)?;
+        player.play_primary(target)
     })
     .await;
     if let Err(ref e) = res {
         player_log.push_log(&format!("play_vod_movie failed: {e}"));
     }
     res
+}
+
+/// The episode's stream as a play target, its own and its series' locks checked (P1-27).
+/// Shared by playback and downloads (P4-11).
+#[allow(clippy::too_many_arguments)]
+fn episode_target(
+    db: &Database,
+    book: &crate::bookkeeping::ZapBookkeeper,
+    creds: SourceCredentials,
+    source_id: String,
+    episode_id: String,
+    title: String,
+    ext: String,
+    resume_sec: Option<f64>,
+    series_id: Option<String>,
+) -> AppResult<PlayTarget> {
+    if db.get_display_settings()?.parental_lock_vod {
+        parental::require_scope_access("vod")?;
+    }
+    let ep_key = format!("episode:{source_id}:{episode_id}");
+    if db.is_vod_locked(&ep_key)? {
+        parental::require_vod_access(&ep_key, true)?;
+    }
+    // The owning series is looked up here, not taken from the caller (P1-27): leaving out
+    // series_id used to skip the series lock. The argument only adds a candidate.
+    let found = book.read_progress(|ops| -> AppResult<Vec<String>> {
+        let mut found = db.episode_series_candidates(&source_id, &episode_id)?;
+        // Unwritten progress names series too (P2-10): without them a just-saved episode
+        // would skip its series lock until the bookkeeper wrote it.
+        for key in progress_op_keys(ops) {
+            if let Some(e) = apply_watch_progress_ops(db.get_vod_resume(&key)?, &key, ops) {
+                let same_episode = e.item_key == ep_key || e.stream_id == episode_id;
+                if e.source_id == source_id && same_episode && !e.series_id.is_empty() && !found.contains(&e.series_id) {
+                    found.push(e.series_id);
+                }
+            }
+        }
+        Ok(found)
+    })?;
+    let mut candidates = found.clone();
+    if let Some(sid) = series_id.as_deref().filter(|s| !s.is_empty()) {
+        if !candidates.iter().any(|c| c == sid) {
+            candidates.push(sid.to_string());
+        }
+    }
+    for sid in &candidates {
+        let ser_key = format!("series:{source_id}:{sid}");
+        if db.is_vod_locked(&ser_key)? {
+            parental::require_vod_access(&ser_key, true)?;
+        }
+    }
+    // Owner unknown and something on this source is locked: fail closed.
+    if found.is_empty() && db.source_has_locked_series(&source_id)? {
+        parental::require_scope_access("vod")?;
+    }
+    let src = db
+        .get_source_by_id(&source_id)?
+        .ok_or_else(|| AppError::Invalid("Source missing".into()))?;
+    let (raw_url, item_ua, item_rf) = match creds {
+        SourceCredentials::Xtream(xc) => {
+            if episode_id.contains(":vod:") {
+                if let Some(m3u_row) = db.get_m3u_vod_stream_url(&episode_id)? {
+                    m3u_row
+                } else {
+                    (
+                        xtream::build_episode_url(&xc, &episode_id, &ext),
+                        String::new(),
+                        String::new(),
+                    )
+                }
+            } else {
+                (
+                    xtream::build_episode_url(&xc, &episode_id, &ext),
+                    String::new(),
+                    String::new(),
+                )
+            }
+        }
+        SourceCredentials::M3u(_) => db
+            .get_m3u_vod_stream_url(&episode_id)?
+            .ok_or_else(|| AppError::Invalid("Episode stream URL unavailable".into()))?,
+    };
+    let parsed = m3u::parse_pipe_headers(&raw_url);
+    let (user_agent, referrer) = merge_headers(
+        &parsed.user_agent,
+        &parsed.referrer,
+        &item_ua,
+        &item_rf,
+        &src.user_agent,
+        &src.referrer,
+    );
+    Ok(PlayTarget {
+        channel_id: None,
+        channel_ref: None,
+        source_id: Some(source_id),
+        title,
+        url: parsed.url,
+        fallback_hls_url: None,
+        fallback_ts_url: None,
+        default_format: ext,
+        hls_audio_fallback: false,
+        user_agent,
+        referrer,
+        extra_headers: parsed.extra_headers,
+        is_single_connection_source: src.max_connections == Some(1),
+        is_live: false,
+        start_position_sec: resume_sec,
+        catchup: None,
+        is_recording_channel: false,
+        allow_insecure_tls: src.allow_insecure_tls,
+    })
 }
 
 #[tauri::command]
@@ -2638,101 +2780,8 @@ pub async fn play_vod_episode(
 
     let res = run_blocking(move || {
         player.push_log(&format!("play_vod_episode requested: {} ({})", title, episode_id));
-        if db.get_display_settings()?.parental_lock_vod {
-            parental::require_scope_access("vod")?;
-        }
-        let ep_key = format!("episode:{source_id}:{episode_id}");
-        if db.is_vod_locked(&ep_key)? {
-            parental::require_vod_access(&ep_key, true)?;
-        }
-        // The owning series is looked up here, not taken from the caller (P1-27): leaving out
-        // series_id used to skip the series lock. The argument only adds a candidate.
-        let found = book.read_progress(|ops| -> AppResult<Vec<String>> {
-            let mut found = db.episode_series_candidates(&source_id, &episode_id)?;
-            // Unwritten progress names series too (P2-10): without them a just-saved episode
-            // would skip its series lock until the bookkeeper wrote it.
-            for key in progress_op_keys(ops) {
-                if let Some(e) = apply_watch_progress_ops(db.get_vod_resume(&key)?, &key, ops) {
-                    let same_episode = e.item_key == ep_key || e.stream_id == episode_id;
-                    if e.source_id == source_id && same_episode && !e.series_id.is_empty() && !found.contains(&e.series_id) {
-                        found.push(e.series_id);
-                    }
-                }
-            }
-            Ok(found)
-        })?;
-        let mut candidates = found.clone();
-        if let Some(sid) = series_id.as_deref().filter(|s| !s.is_empty()) {
-            if !candidates.iter().any(|c| c == sid) {
-                candidates.push(sid.to_string());
-            }
-        }
-        for sid in &candidates {
-            let ser_key = format!("series:{source_id}:{sid}");
-            if db.is_vod_locked(&ser_key)? {
-                parental::require_vod_access(&ser_key, true)?;
-            }
-        }
-        // Owner unknown and something on this source is locked: fail closed.
-        if found.is_empty() && db.source_has_locked_series(&source_id)? {
-            parental::require_scope_access("vod")?;
-        }
-        let src = db
-            .get_source_by_id(&source_id)?
-            .ok_or_else(|| AppError::Invalid("Source missing".into()))?;
-        let (raw_url, item_ua, item_rf) = match creds {
-            SourceCredentials::Xtream(xc) => {
-                if episode_id.contains(":vod:") {
-                    if let Some(m3u_row) = db.get_m3u_vod_stream_url(&episode_id)? {
-                        m3u_row
-                    } else {
-                        (
-                            xtream::build_episode_url(&xc, &episode_id, &ext),
-                            String::new(),
-                            String::new(),
-                        )
-                    }
-                } else {
-                    (
-                        xtream::build_episode_url(&xc, &episode_id, &ext),
-                        String::new(),
-                        String::new(),
-                    )
-                }
-            }
-            SourceCredentials::M3u(_) => db
-                .get_m3u_vod_stream_url(&episode_id)?
-                .ok_or_else(|| AppError::Invalid("Episode stream URL unavailable".into()))?,
-        };
-        let parsed = m3u::parse_pipe_headers(&raw_url);
-        let (user_agent, referrer) = merge_headers(
-            &parsed.user_agent,
-            &parsed.referrer,
-            &item_ua,
-            &item_rf,
-            &src.user_agent,
-            &src.referrer,
-        );
-        player.play_primary(PlayTarget {
-            channel_id: None,
-            channel_ref: None,
-            source_id: Some(source_id),
-            title,
-            url: parsed.url,
-            fallback_hls_url: None,
-            fallback_ts_url: None,
-            default_format: ext,
-            hls_audio_fallback: false,
-            user_agent,
-            referrer,
-            extra_headers: parsed.extra_headers,
-            is_single_connection_source: src.max_connections == Some(1),
-            is_live: false,
-            start_position_sec: resume_sec,
-            catchup: None,
-            is_recording_channel: false,
-            allow_insecure_tls: src.allow_insecure_tls,
-        })
+        let target = episode_target(&db, &book, creds, source_id, episode_id, title, ext, resume_sec, series_id)?;
+        player.play_primary(target)
     })
     .await;
     if let Err(ref e) = res {
@@ -3118,6 +3167,282 @@ pub async fn debug_external_seek(state: State<'_, AppState>, sec: f64) -> AppRes
         return Err(AppError::Invalid("debug_external_seek is only available in debug builds".into()));
     }
     state.external.seek(sec)
+}
+
+// ---- Downloads (P4-11) ----
+
+use crate::downloads::transfer::Resolved as DownloadSource;
+use crate::downloads::DownloadItem;
+
+/// Builds a download's URL and headers the way playback does (same locks, same headers), every
+/// time a transfer starts: credentials are never stored with a download.
+pub struct DownloadResolver {
+    pub db: Arc<Database>,
+    pub player: Arc<PlayerManager>,
+    pub zap_book: Arc<crate::bookkeeping::ZapBookkeeper>,
+    pub creds_cache: Arc<CredentialsCache>,
+}
+
+/// An HLS playlist is a list of segments, not one file to download.
+fn is_hls_url(url: &str) -> bool {
+    let path = url.split(['?', '#']).next().unwrap_or("").to_ascii_lowercase();
+    path.ends_with(".m3u8") || path.ends_with(".m3u")
+}
+
+impl crate::downloads::Resolve for DownloadResolver {
+    fn resolve(&self, item: &DownloadItem) -> AppResult<DownloadSource> {
+        let creds = || {
+            cached_or_load(&self.creds_cache, &item.source_id, || vault::load_source_credentials(&item.source_id))
+        };
+        let target = match item.kind.as_str() {
+            "movie" => movie_target(&self.db, creds()?, item.source_id.clone(), item.ref_id.clone(), item.title.clone(), item.ext.clone(), None)?,
+            "episode" => episode_target(
+                &self.db,
+                &self.zap_book,
+                creds()?,
+                item.source_id.clone(),
+                item.ref_id.clone(),
+                item.title.clone(),
+                item.ext.clone(),
+                None,
+                (!item.series_id.is_empty()).then(|| item.series_id.clone()),
+            )?,
+            "catchup" => catchup_target(&self.db, &self.player, &self.creds_cache, item.ref_id.clone(), item.title.clone(), item.start_utc_ms, item.stop_utc_ms)?,
+            k => return Err(AppError::Invalid(format!("Unknown download kind: {k}"))),
+        };
+        if is_hls_url(&target.url) {
+            return Err(AppError::Invalid("This stream is an HLS playlist, which can't be downloaded as one file".into()));
+        }
+        Ok(DownloadSource {
+            url: target.url,
+            user_agent: target.user_agent,
+            referrer: target.referrer,
+            extra_headers: target.extra_headers,
+            allow_insecure_tls: target.allow_insecure_tls,
+        })
+    }
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EnqueueDownloadInput {
+    pub kind: String,
+    #[serde(default)]
+    pub source_id: String,
+    /// The VOD or episode id, or the channel id for catch-up.
+    pub ref_id: String,
+    #[serde(default)]
+    pub series_id: String,
+    #[serde(default)]
+    pub ext: String,
+    pub title: String,
+    #[serde(default)]
+    pub subtitle: String,
+    #[serde(default)]
+    pub poster_url: String,
+    #[serde(default)]
+    pub start_utc_ms: i64,
+    #[serde(default)]
+    pub stop_utc_ms: i64,
+    #[serde(default)]
+    pub season: i64,
+    #[serde(default)]
+    pub episode_num: i64,
+}
+
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EnqueueDownloadResult {
+    pub item: DownloadItem,
+    /// The title was already downloaded or in the queue: nothing new was added.
+    pub existing: bool,
+}
+
+#[tauri::command]
+pub async fn list_downloads(state: State<'_, AppState>) -> AppResult<Vec<DownloadItem>> {
+    let dl = Arc::clone(&state.downloads);
+    run_blocking(move || dl.list()).await
+}
+
+#[tauri::command]
+pub async fn enqueue_download(state: State<'_, AppState>, input: EnqueueDownloadInput) -> AppResult<EnqueueDownloadResult> {
+    let dl = Arc::clone(&state.downloads);
+    let db = Arc::clone(&state.db);
+    let resolver = DownloadResolver {
+        db: Arc::clone(&state.db),
+        player: Arc::clone(&state.player),
+        zap_book: Arc::clone(&state.zap_book),
+        creds_cache: Arc::clone(&state.creds_cache),
+    };
+    run_blocking(move || {
+        let mut item = DownloadItem {
+            id: String::new(),
+            source_id: input.source_id.trim().to_string(),
+            kind: input.kind.trim().to_string(),
+            item_key: String::new(),
+            ref_id: input.ref_id.trim().to_string(),
+            series_id: input.series_id.trim().to_string(),
+            ext: input.ext,
+            title: input.title.trim().to_string(),
+            subtitle: input.subtitle,
+            poster_url: input.poster_url,
+            start_utc_ms: input.start_utc_ms,
+            stop_utc_ms: input.stop_utc_ms,
+            file_path: String::new(),
+            status: String::new(),
+            bytes_done: 0,
+            total_bytes: 0,
+            validator: String::new(),
+            error: String::new(),
+            created_at_ms: 0,
+            updated_at_ms: 0,
+            completed_at_ms: 0,
+            season: input.season,
+            episode_num: input.episode_num,
+            file_present: false,
+        };
+        if item.ref_id.is_empty() || item.title.is_empty() {
+            return Err(AppError::Invalid("A download needs a title and what to download".into()));
+        }
+        match item.kind.as_str() {
+            "movie" | "episode" => {
+                if item.source_id.is_empty() {
+                    return Err(AppError::Invalid("A download needs its source".into()));
+                }
+                item.item_key = format!("{}:{}:{}", item.kind, item.source_id, item.ref_id);
+            }
+            "catchup" => {
+                let ch = db
+                    .get_channel_by_id(&item.ref_id)?
+                    .ok_or_else(|| AppError::Invalid("Channel not found".into()))?;
+                if item.stop_utc_ms <= item.start_utc_ms || item.stop_utc_ms > chrono::Utc::now().timestamp_millis() {
+                    return Err(AppError::Invalid("Only a programme that has ended can be downloaded".into()));
+                }
+                item.source_id = ch.source_id;
+                item.ext = "ts".into();
+                item.item_key = format!("catchup:{}:{}", item.ref_id, item.start_utc_ms);
+            }
+            k => return Err(AppError::Invalid(format!("Unknown download kind: {k}"))),
+        }
+        // Checks the locks and that a URL can be built before anything is queued.
+        crate::downloads::Resolve::resolve(&resolver, &item)?;
+        let (item, existing) = dl.enqueue(item)?;
+        Ok(EnqueueDownloadResult { item, existing })
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn pause_download(state: State<'_, AppState>, id: String) -> AppResult<()> {
+    let dl = Arc::clone(&state.downloads);
+    run_blocking(move || dl.pause(&id)).await
+}
+
+#[tauri::command]
+pub async fn resume_download(state: State<'_, AppState>, id: String) -> AppResult<()> {
+    let dl = Arc::clone(&state.downloads);
+    run_blocking(move || dl.resume(&id)).await
+}
+
+#[tauri::command]
+pub async fn cancel_download(state: State<'_, AppState>, id: String) -> AppResult<()> {
+    state.downloads.cancel(&id).await
+}
+
+#[tauri::command]
+pub async fn remove_download(state: State<'_, AppState>, id: String, delete_file: bool) -> AppResult<()> {
+    state.downloads.remove(&id, delete_file).await
+}
+
+/// The locks a downloaded title had online, checked again before it plays offline.
+fn check_download_locks(db: &Database, book: &crate::bookkeeping::ZapBookkeeper, item: &DownloadItem) -> AppResult<()> {
+    match item.kind.as_str() {
+        "movie" | "episode" => {
+            if db.get_display_settings()?.parental_lock_vod {
+                parental::require_scope_access("vod")?;
+            }
+            if db.is_vod_locked(&item.item_key)? {
+                parental::require_vod_access(&item.item_key, true)?;
+            }
+            if item.kind == "episode" {
+                let mut series = book.read_progress(|_| db.episode_series_candidates(&item.source_id, &item.ref_id))?;
+                if !item.series_id.is_empty() && !series.contains(&item.series_id) {
+                    series.push(item.series_id.clone());
+                }
+                for sid in series {
+                    let key = format!("series:{}:{sid}", item.source_id);
+                    if db.is_vod_locked(&key)? {
+                        parental::require_vod_access(&key, true)?;
+                    }
+                }
+            }
+        }
+        _ => {
+            if let Some(ch) = db.get_channel_by_id(&item.ref_id)? {
+                parental::require_channel_access(&ch.id, ch.is_locked)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Plays a finished download from its file, from `resume_sec` when given.
+#[tauri::command]
+pub async fn play_download(state: State<'_, AppState>, id: String, resume_sec: Option<f64>) -> AppResult<()> {
+    let db = Arc::clone(&state.db);
+    let player = Arc::clone(&state.player);
+    let book = Arc::clone(&state.zap_book);
+    run_blocking(move || {
+        let item = db.get_download(&id)?.ok_or_else(|| AppError::Invalid("Download not found".into()))?;
+        if item.status != "completed" {
+            return Err(AppError::Invalid("This download hasn't finished".into()));
+        }
+        if !std::path::Path::new(&item.file_path).is_file() {
+            return Err(AppError::Invalid("The downloaded file is missing".into()));
+        }
+        check_download_locks(&db, &book, &item)?;
+        player.push_log(&format!("play_download requested: {} ({})", item.title, item.kind));
+        player.play_primary(PlayTarget {
+            channel_id: None,
+            channel_ref: None,
+            source_id: Some(item.source_id),
+            title: item.title,
+            url: item.file_path,
+            fallback_hls_url: None,
+            fallback_ts_url: None,
+            default_format: item.ext,
+            hls_audio_fallback: false,
+            user_agent: String::new(),
+            referrer: String::new(),
+            extra_headers: Vec::new(),
+            is_single_connection_source: false,
+            is_live: false,
+            start_position_sec: resume_sec.filter(|s| *s >= 1.0),
+            catchup: None,
+            is_recording_channel: false,
+            allow_insecure_tls: false,
+        })
+    })
+    .await
+}
+
+/// Shows a finished download in Explorer, or the downloads folder.
+#[tauri::command]
+pub async fn show_download(state: State<'_, AppState>, id: Option<String>) -> AppResult<()> {
+    let dl = Arc::clone(&state.downloads);
+    let db = Arc::clone(&state.db);
+    run_blocking(move || {
+        let file = match id {
+            Some(id) => db.get_download(&id)?.filter(|d| d.status == "completed").map(|d| std::path::PathBuf::from(d.file_path)),
+            None => None,
+        };
+        let res = match file.filter(|f| f.is_file()) {
+            Some(f) => tauri_plugin_opener::reveal_item_in_dir(f),
+            None => tauri_plugin_opener::open_path(dl.dir(), None::<&str>),
+        };
+        res.map_err(|e| AppError::Invalid(format!("Could not open the folder: {e}")))
+    })
+    .await
 }
 
 #[tauri::command]

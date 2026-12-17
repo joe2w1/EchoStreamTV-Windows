@@ -268,7 +268,12 @@ pub fn vlc_add_line(m: &HandoffMedia) -> AppResult<String> {
     if m.url.is_empty() || has_control_chars(&m.url) || m.url.contains('"') {
         return Err(AppError::Invalid("This stream's URL cannot be handed to VLC".into()));
     }
-    let url = m.url.replace(' ', "%20");
+    // A downloaded file (P4-11) is a Windows path: VLC takes a path as it is, so "%20" there
+    // would not be a space. A file:/// URL is percent-encoded, like a stream URL.
+    let url = match local_file_url(&m.url) {
+        Some(u) => u,
+        None => m.url.replace(' ', "%20"),
+    };
     let opt = |name: &str, v: &str| -> Option<String> {
         let v: String = v.chars().filter(|c| !c.is_control() && *c != '"').collect();
         let v = v.trim();
@@ -282,6 +287,18 @@ pub fn vlc_add_line(m: &HandoffMedia) -> AppResult<String> {
     line.extend(opt("http-referrer", &m.referrer));
     line.extend(opt("meta-title", &m.title));
     Ok(line)
+}
+
+/// `file:///` URL of an absolute Windows path (`C:\…`, `C:/…` or `\\server\share\…`).
+fn local_file_url(s: &str) -> Option<String> {
+    let b = s.as_bytes();
+    let drive = b.len() > 2 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/');
+    let unc = s.starts_with("\\\\");
+    if !drive && !unc {
+        return None;
+    }
+    let path = s.replace('/', "\\");
+    url::Url::from_file_path(&path).ok().map(String::from)
 }
 
 /// The last line of an rc answer that is a number (VLC prints status lines in between).
@@ -874,6 +891,13 @@ mod tests {
         let mut spaced = media();
         spaced.url = "http://h.example/a b.mkv".into();
         assert!(vlc_add_line(&spaced).unwrap().starts_with("add http://h.example/a%20b.mkv "));
+        // P4-11: a downloaded file
+        let mut local = media();
+        local.url = r"C:\Users\Me\EchoStreamTV\downloads\Mock Movie #2 (1).mkv".into();
+        assert!(vlc_add_line(&local)
+            .unwrap()
+            .starts_with("add file:///C:/Users/Me/EchoStreamTV/downloads/Mock%20Movie%20%232%20(1).mkv :start-time=600"));
+        assert_eq!(local_file_url("http://h.example/x"), None);
     }
 
     #[test]
