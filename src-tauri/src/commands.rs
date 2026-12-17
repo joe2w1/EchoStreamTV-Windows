@@ -19,10 +19,10 @@ use crate::models::{
     DisplaySettings, EpgChannelHit, EpgMapping, EpgProgram, M3uCredentials, MultiViewPersistedState, MultiViewSlotStatusInfo,
     NameCleanupConfig, PlaybackSettings, ReminderItem, ScheduleRecordingInput, SourceCredentials,
     SourceSummary, SourceType, UnifiedSearchResults, VodCategory, VodLanguageCount, VodMovieDetail,
-    VodResumeEntry, VodSeriesDetail, VodTitle, VodTitlePage, VodWatchlistEntry, XtreamCredentials,
+    VodCopy, VodResumeEntry, VodSeriesDetail, VodTitle, VodTitlePage, VodWatchlistEntry, XtreamCredentials,
 };
 use crate::parsers::{backup, catchup, cleanup, m3u, xmltv, xtream};
-use crate::player::manager::{CatchupContext, PlayTarget, PlayerManager, PlayerTelemetry};
+use crate::player::manager::{CatchupContext, PlayTarget, PlayerManager, PlayerTelemetry, SourceFallback};
 use crate::player::win32_host::VideoRect;
 use crate::recording::{live_share::LiveShare, DvrManager, RecordingItem};
 use crate::relay::{
@@ -2175,6 +2175,7 @@ pub async fn play_channel(state: State<'_, AppState>, channel_id: String) -> App
 
         drop(perf_zap);
         player.play_primary(PlayTarget {
+            fallback_sources: Vec::new(),
             channel_id: Some(ch.id),
             channel_ref: Some(ch.channel_ref),
             source_id: Some(ch.source_id),
@@ -2495,6 +2496,7 @@ fn catchup_target(
     );
 
     Ok(PlayTarget {
+        fallback_sources: Vec::new(),
         channel_id: Some(ch.id),
         channel_ref: Some(ch.channel_ref),
         source_id: Some(ch.source_id),
@@ -2594,6 +2596,7 @@ fn movie_target(
         &src.referrer,
     );
     Ok(PlayTarget {
+        fallback_sources: Vec::new(),
         channel_id: None,
         channel_ref: None,
         source_id: Some(source_id),
@@ -2615,6 +2618,109 @@ fn movie_target(
     })
 }
 
+// ---- One movie in several sources (P4-21) ----
+
+/// At most this many copies are tried for one play: the first and three to fall back to.
+const MAX_MOVIE_COPIES: usize = 4;
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TitleSources {
+    /// Empty when the movie isn't in its source's catalogue (then it has no other copies).
+    pub match_key: String,
+    pub copies: Vec<VodCopy>,
+}
+
+/// The copy that `play_vod_movie` started.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlayedCopy {
+    pub source_id: String,
+    pub vod_id: String,
+    pub source_name: String,
+    pub pinned: bool,
+    /// Copies in other sources it falls back to.
+    pub fallbacks: usize,
+}
+
+/// The movie's copies in the enabled sources: the requested one first (`current`), then word
+/// for word matches, then by source name; the preferred one marked `pinned`.
+fn title_sources(db: &Database, source_id: &str, vod_id: &str) -> AppResult<TitleSources> {
+    let Some((title, year, ext)) = db.movie_row(source_id, vod_id)? else {
+        return Ok(TitleSources { match_key: String::new(), copies: Vec::new() });
+    };
+    let mut copies = db.movie_copies(&title, crate::parsers::tmdb::release_year(&year, ""))?;
+    if !copies.iter().any(|c| c.source_id == source_id && c.vod_id == vod_id) {
+        let source_name = db.get_source_by_id(source_id)?.map(|s| s.name).unwrap_or_default();
+        copies.push(VodCopy {
+            source_id: source_id.into(),
+            source_name,
+            vod_id: vod_id.into(),
+            title: title.clone(),
+            year,
+            ext,
+            exact: true,
+            ..Default::default()
+        });
+    }
+    let match_key = crate::db::sqlite::vod_match_key(&title, &copies);
+    let pin = db.get_vod_pin(&match_key)?;
+    for c in &mut copies {
+        c.current = c.source_id == source_id && c.vod_id == vod_id;
+        c.pinned = pin.as_ref().is_some_and(|(s, v)| *s == c.source_id && *v == c.vod_id);
+    }
+    copies.sort_by(|a, b| {
+        b.current
+            .cmp(&a.current)
+            .then(b.exact.cmp(&a.exact))
+            .then_with(|| a.source_name.to_lowercase().cmp(&b.source_name.to_lowercase()))
+            .then_with(|| a.vod_id.cmp(&b.vod_id))
+    });
+    Ok(TitleSources { match_key, copies })
+}
+
+/// The order to play a movie's copies in: the preferred one, the requested one, the others.
+fn movie_play_order(db: &Database, source_id: &str, vod_id: &str) -> AppResult<Vec<VodCopy>> {
+    let mut copies = title_sources(db, source_id, vod_id)?.copies;
+    if let Some(i) = copies.iter().position(|c| c.pinned) {
+        let pinned = copies.remove(i);
+        copies.insert(0, pinned);
+    }
+    copies.truncate(MAX_MOVIE_COPIES);
+    Ok(copies)
+}
+
+#[tauri::command]
+pub async fn vod_title_sources(state: State<'_, AppState>, source_id: String, vod_id: String) -> AppResult<TitleSources> {
+    let db = Arc::clone(&state.db);
+    run_blocking(move || title_sources(&db, &source_id, &vod_id)).await
+}
+
+/// Makes this copy the movie's preferred one (`pinned`), or removes the movie's preference.
+#[tauri::command]
+pub async fn set_vod_source_pin(
+    state: State<'_, AppState>,
+    source_id: String,
+    vod_id: String,
+    pinned: bool,
+) -> AppResult<TitleSources> {
+    let db = Arc::clone(&state.db);
+    run_blocking(move || {
+        let ts = title_sources(&db, &source_id, &vod_id)?;
+        if ts.match_key.is_empty() {
+            return Err(AppError::Invalid("This movie isn't in its source's catalogue".into()));
+        }
+        let copy = pinned.then_some((source_id.as_str(), vod_id.as_str()));
+        db.set_vod_pin(&ts.match_key, copy, chrono::Utc::now().timestamp_millis())?;
+        title_sources(&db, &source_id, &vod_id)
+    })
+    .await
+}
+
+/// Plays a movie: its preferred copy when one is pinned, else this one, with the movie's other
+/// copies (P4-21) to fall back to if a server says it doesn't have it. The requested copy is
+/// always checked (its lock, its credentials) and its error returned; a fallback that can't be
+/// played (locked, no credentials) is left out.
 #[tauri::command]
 pub async fn play_vod_movie(
     state: State<'_, AppState>,
@@ -2623,26 +2729,68 @@ pub async fn play_vod_movie(
     title: String,
     ext: String,
     resume_sec: Option<f64>,
-) -> AppResult<()> {
+) -> AppResult<PlayedCopy> {
     let player_log = Arc::clone(&state.player);
-    let creds = match state.get_credentials_async(&source_id).await {
-        Ok(c) => c,
-        Err(e) => {
-            player_log.push_log(&format!("play_vod_movie failed loading credentials: {e}"));
-            return Err(e);
+    let (db0, sid, vid) = (Arc::clone(&state.db), source_id.clone(), vod_id.clone());
+    let mut order = run_blocking(move || movie_play_order(&db0, &sid, &vid)).await.unwrap_or_else(|e| {
+        player_log.push_log(&format!("play_vod_movie: other sources not looked up: {e}"));
+        Vec::new()
+    });
+    if !order.iter().any(|c| c.current) {
+        order = vec![VodCopy { source_id: source_id.clone(), vod_id: vod_id.clone(), current: true, ..Default::default() }];
+    }
+    let mut plan = Vec::with_capacity(order.len());
+    for copy in order {
+        let creds = state.get_credentials_async(&copy.source_id).await;
+        if copy.current {
+            if let Err(ref e) = creds {
+                player_log.push_log(&format!("play_vod_movie failed loading credentials: {e}"));
+            }
         }
-    };
+        plan.push((copy, creds));
+    }
     let db = Arc::clone(&state.db);
     let player = Arc::clone(&state.player);
 
     let res = run_blocking(move || {
         player.push_log(&format!("play_vod_movie requested: {} ({})", title, vod_id));
-        let target = movie_target(&db, creds, source_id, vod_id, title, ext, resume_sec)?;
-        player.play_primary(target)
+        let mut built: Vec<(VodCopy, PlayTarget)> = Vec::new();
+        for (copy, creds) in plan {
+            let copy_ext = if copy.current {
+                ext.clone()
+            } else if copy.ext.is_empty() {
+                "mp4".to_string()
+            } else {
+                copy.ext.clone()
+            };
+            let target = creds.and_then(|c| {
+                movie_target(&db, c, copy.source_id.clone(), copy.vod_id.clone(), title.clone(), copy_ext, resume_sec)
+            });
+            match target {
+                Ok(t) => built.push((copy, t)),
+                Err(e) if copy.current => return Err(e),
+                Err(e) => player.push_log(&format!("Other source '{}' left out: {e}", copy.source_name)),
+            }
+        }
+        let mut copies = built.into_iter();
+        let (first, mut target) = copies.next().ok_or_else(|| AppError::Invalid("Nothing to play".into()))?;
+        target.fallback_sources = copies
+            .map(|(c, t)| SourceFallback { source_id: c.source_id, vod_id: c.vod_id, target: t })
+            .collect();
+        let fallbacks = target.fallback_sources.len();
+        if first.pinned || fallbacks > 0 {
+            player.push_log(&format!(
+                "play_vod_movie: from source '{}'{}; {fallbacks} other source(s) to fall back to",
+                first.source_name,
+                if first.pinned { " (preferred)" } else { "" }
+            ));
+        }
+        player.play_primary(target)?;
+        Ok(PlayedCopy { source_id: first.source_id, vod_id: first.vod_id, source_name: first.source_name, pinned: first.pinned, fallbacks })
     })
     .await;
     if let Err(ref e) = res {
-        player_log.push_log(&format!("play_vod_movie failed: {e}"));
+        state.player.push_log(&format!("play_vod_movie failed: {e}"));
     }
     res
 }
@@ -2737,6 +2885,7 @@ fn episode_target(
         &src.referrer,
     );
     Ok(PlayTarget {
+        fallback_sources: Vec::new(),
         channel_id: None,
         channel_ref: None,
         source_id: Some(source_id),
@@ -2996,6 +3145,7 @@ pub async fn play_recording(state: State<'_, AppState>, id: String) -> AppResult
             None
         };
         player.play_primary(PlayTarget {
+            fallback_sources: Vec::new(),
             channel_id: Some(rec.channel_id),
             channel_ref: None,
             source_id: Some(rec.source_id),
@@ -3546,6 +3696,7 @@ pub async fn play_download(state: State<'_, AppState>, id: String, resume_sec: O
         check_download_locks(&db, &book, &item)?;
         player.push_log(&format!("play_download requested: {} ({})", item.title, item.kind));
         player.play_primary(PlayTarget {
+            fallback_sources: Vec::new(),
             channel_id: None,
             channel_ref: None,
             source_id: Some(item.source_id),

@@ -317,6 +317,46 @@ export interface VodSeriesDetail {
   tmdbId?: string;
 }
 
+// ---- One movie in several sources (P4-21) ----
+
+export interface VodCopy {
+  sourceId: string;
+  sourceName: string;
+  vodId: string;
+  title: string;
+  year: string;
+  ext: string;
+  /** The same title word for word, once tags are set aside. */
+  exact: boolean;
+  /** The copy the request was made from. */
+  current: boolean;
+  /** The user's preferred copy of this movie. */
+  pinned: boolean;
+}
+
+export interface TitleSources {
+  matchKey: string;
+  copies: VodCopy[];
+}
+
+/** The copy play_vod_movie started: the preferred one when a movie has one. */
+export interface PlayedCopy {
+  sourceId: string;
+  vodId: string;
+  sourceName: string;
+  pinned: boolean;
+  fallbacks: number;
+}
+
+/** A movie moved to another source's copy: its server said it doesn't have it. */
+export interface VodSourceFallbackEvent {
+  fromSourceId: string;
+  toSourceId: string;
+  toVodId: string;
+  httpStatus: number;
+  remaining: number;
+}
+
 // ---- TMDB details (P4-15) ----
 
 export interface TmdbPerson {

@@ -3,6 +3,9 @@ import { listen, UnlistenFn } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import type {
   AudioDeviceInfo,
+  PlayedCopy,
+  TitleSources,
+  VodSourceFallbackEvent,
   TmdbCacheStats,
   TmdbEnrichOutcome,
   TmdbEnrichRequest,
@@ -170,8 +173,14 @@ export const api = {
   playChannel: (channelId: string) => invoke<void>("play_channel", { channelId }),
   playCatchup: (channelId: string, programTitle: string, startUtcMs: number, stopUtcMs: number) =>
     invoke<void>("play_catchup", { channelId, programTitle, startUtcMs, stopUtcMs }),
+  /** Plays the movie's preferred copy when it has one (P4-21), with its other copies to fall back to. */
   playVodMovie: (sourceId: string, vodId: string, title: string, ext: string, resumeSec?: number) =>
-    invoke<void>("play_vod_movie", { sourceId, vodId, title, ext, resumeSec: resumeSec ?? null }),
+    invoke<PlayedCopy>("play_vod_movie", { sourceId, vodId, title, ext, resumeSec: resumeSec ?? null }),
+  vodTitleSources: (sourceId: string, vodId: string) => invoke<TitleSources>("vod_title_sources", { sourceId, vodId }),
+  setVodSourcePin: (sourceId: string, vodId: string, pinned: boolean) =>
+    invoke<TitleSources>("set_vod_source_pin", { sourceId, vodId, pinned }),
+  onVodSourceFallback: (cb: (ev: VodSourceFallbackEvent) => void): Promise<UnlistenFn> =>
+    listen<VodSourceFallbackEvent>("vod-source-fallback", (ev) => cb(ev.payload)),
   playVodEpisode: (
     sourceId: string,
     episodeId: string,
