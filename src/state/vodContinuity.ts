@@ -176,6 +176,24 @@ class VodContinuityManager {
     this.notify();
   }
 
+  /**
+   * P4-21: the movie playing now comes from another source's copy (its preferred one, or a
+   * fallback): its progress is saved under that copy from here on.
+   */
+  switchMovieSource(sourceId: string, vodId: string): void {
+    const s = this.session;
+    if (!s || s.kind !== "movie" || (s.sourceId === sourceId && s.streamId === vodId)) return;
+    s.sourceId = sourceId;
+    s.streamId = vodId;
+    s.itemKey = `movie:${sourceId}:${vodId}`;
+    this.notify();
+  }
+
+  /** The active session's item key, for a check that a switch took (P4-21). */
+  activeItemKey(): string | null {
+    return this.session?.itemKey ?? null;
+  }
+
   startEpisode(params: {
     sourceId: string;
     seriesId: string;

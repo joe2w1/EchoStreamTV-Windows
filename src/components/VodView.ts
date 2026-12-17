@@ -14,6 +14,8 @@ import type {
   TmdbEnrichRequest,
   TmdbInfo,
   TmdbPerson,
+  PlayedCopy,
+  TitleSources,
 } from "../types";
 import { clear, el, formatDurationSec, showToast } from "../utils/dom";
 import { promptParentalPin } from "./PinModal";
@@ -178,6 +180,58 @@ function applyTmdbDetail(body: HTMLElement, info: TmdbInfo): void {
   body.appendChild(credit);
   body.dataset.tmdb = String(info.tmdbId);
   body.dataset.tmdbAt = performance.now().toFixed(0);
+}
+
+/** P4-21: after a play, the session follows the copy that actually started. */
+function followPlayedCopy(played: PlayedCopy | null | undefined, sourceId: string, vodId: string): void {
+  if (!played || (played.sourceId === sourceId && played.vodId === vodId)) return;
+  vodContinuity.switchMovieSource(played.sourceId, played.vodId);
+  showToast(`Playing from ${played.sourceName || "another source"}${played.pinned ? " (your preferred source)" : ""}`, "ok");
+}
+
+/**
+ * P4-21: the movie's copies in other sources, each with "Prefer" to pin it. Shown only when
+ * there is more than one; re-reads the list after each change.
+ */
+function fillSourcesBlock(box: HTMLElement, sourceId: string, vodId: string, ts: TitleSources): void {
+  clear(box);
+  box.hidden = ts.copies.length < 2;
+  if (box.hidden) return;
+  box.appendChild(el("div", "tmdb-people-label", `Available from ${ts.copies.length} sources`));
+  const list = el("div", "vod-source-list");
+  for (const c of ts.copies) {
+    const row = el("div", `vod-source-row${c.pinned ? " pinned" : ""}${c.current ? " current" : ""}`);
+    row.dataset.sourceId = c.sourceId;
+    row.dataset.vodId = c.vodId;
+    const text = el("div", "vod-source-text");
+    text.appendChild(el("span", "vod-source-name", c.sourceName || c.sourceId));
+    const meta = [c.title, c.year, (c.ext || "").toUpperCase(), c.current ? "this page" : "", c.exact ? "" : "similar title"].filter(Boolean);
+    text.appendChild(el("span", "vod-source-meta", meta.join(" · ")));
+    const pin = el("button", `btn-glass vod-source-pin${c.pinned ? " active" : ""}`, c.pinned ? "★ Preferred" : "☆ Prefer");
+    pin.title = c.pinned ? "Stop preferring this source" : "Play this movie from this source first";
+    pin.onclick = async () => {
+      pin.disabled = true;
+      try {
+        await api.setVodSourcePin(c.sourceId, c.vodId, !c.pinned);
+        fillSourcesBlock(box, sourceId, vodId, await api.vodTitleSources(sourceId, vodId));
+      } catch (err) {
+        showToast(`${err}`, "error");
+        pin.disabled = false;
+      }
+    };
+    row.append(text, pin);
+    list.appendChild(row);
+  }
+  box.appendChild(list);
+  const pinned = ts.copies.find((c) => c.pinned);
+  const first = pinned || ts.copies.find((c) => c.current);
+  box.appendChild(
+    el(
+      "p",
+      "panel-subtitle vod-source-note",
+      `Plays from ${first?.sourceName || "this source"}${pinned ? " (preferred)" : ""}. If its server doesn't have the file, the next source plays.`,
+    ),
+  );
 }
 
 function resetImagesIn(container: HTMLElement): void {
@@ -896,12 +950,10 @@ export function createVodView(): VodViewHandle {
             posterUrl: entry.posterUrl,
             resumeSec,
           });
-          await api.playVodMovie(
+          followPlayedCopy(
+            await api.playVodMovie(entry.sourceId, entry.streamId, entry.title, entry.ext || "mp4", resumeSec),
             entry.sourceId,
             entry.streamId,
-            entry.title,
-            entry.ext || "mp4",
-            resumeSec,
           );
         }
         close();
@@ -1341,7 +1393,7 @@ export function createVodView(): VodViewHandle {
           posterUrl: poster,
           resumeSec,
         });
-        await api.playVodMovie(sourceId, movieId, title, ext, resumeSec);
+        followPlayedCopy(await api.playVodMovie(sourceId, movieId, title, ext, resumeSec), sourceId, movieId);
         close();
         store.set({ activeView: "live" });
       } catch (err) {
@@ -1417,6 +1469,16 @@ export function createVodView(): VodViewHandle {
 
     renderActionButtons();
     body.appendChild(row);
+    // P4-21: the same movie in the other sources, filled in when found.
+    const sourcesBox = el("div", "vod-sources");
+    sourcesBox.hidden = true;
+    body.appendChild(sourcesBox);
+    void api
+      .vodTitleSources(sourceId, movieId)
+      .then((ts) => {
+        if (sourcesBox.isConnected) fillSourcesBlock(sourcesBox, sourceId, movieId, ts);
+      })
+      .catch(() => {});
     return {
       kind: "movie",
       title: detail.name || t.name,

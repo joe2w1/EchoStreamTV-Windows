@@ -419,6 +419,8 @@ pub fn run() {
             commands::tmdb_cache_stats,
             commands::clear_tmdb_cache,
             commands::tmdb_enrich,
+            commands::vod_title_sources,
+            commands::set_vod_source_pin,
             commands::retry_playback,
             commands::toggle_pause,
             commands::toggle_mute,

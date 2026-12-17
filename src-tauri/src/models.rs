@@ -308,6 +308,26 @@ pub struct VodCategory {
     pub name: String,
 }
 
+/// P4-21: one copy of a movie, in one source: the same film by title and year.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct VodCopy {
+    pub source_id: String,
+    pub source_name: String,
+    pub vod_id: String,
+    pub title: String,
+    pub year: String,
+    pub ext: String,
+    /// The same title word for word, not only once tags and a year are set aside.
+    pub exact: bool,
+    /// The copy the request was made from.
+    #[serde(default)]
+    pub current: bool,
+    /// The user's preferred copy of this movie.
+    #[serde(default)]
+    pub pinned: bool,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VodTitle {

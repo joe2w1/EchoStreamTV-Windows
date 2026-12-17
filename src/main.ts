@@ -241,6 +241,12 @@ async function boot(): Promise<void> {
   });
   // A background guide or VOD sync that failed kept the previous data (P1-01).
   await api.onSyncProblem((message) => showToast(message, "error"));
+  // P4-21: a movie's server said it doesn't have it; the player moved to another source's copy.
+  await api.onVodSourceFallback((ev) => {
+    vodContinuity.switchMovieSource(ev.toSourceId, ev.toVodId);
+    const name = (id: string) => store.get().sources.find((s) => s.id === id)?.name || "another source";
+    showToast(`${name(ev.fromSourceId)} doesn't have this movie (HTTP ${ev.httpStatus}). Playing it from ${name(ev.toSourceId)}.`, "warn");
+  });
   // P4-10: which external players exist, and what a closed one saved.
   void refreshExternalPlayers();
   void initDownloads();

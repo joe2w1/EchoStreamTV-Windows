@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
+use std::sync::LazyLock;
 use parking_lot::{Mutex, MutexGuard};
 use std::time::Instant;
 
@@ -11,7 +12,7 @@ use crate::models::{
     CatalogStats, ChannelEditInput, ChannelGroup, ChannelItem, ChannelSearchHit, DisplaySettings,
     EpgProgram, EpgSearchHit, GroupSearchHit, NameCleanupConfig, PlaybackSettings, ReminderItem,
     SourceSummary, SourceType, UnifiedSearchResults, VodCategory, VodEpisode, VodLanguageCount,
-    VodMovieDetail, VodResumeEntry, VodSearchHit, VodSeason, VodSeriesDetail, VodTitle,
+    VodCopy, VodMovieDetail, VodResumeEntry, VodSearchHit, VodSeason, VodSeriesDetail, VodTitle,
     VodTitlePage, VodWatchlistEntry,
 };
 use crate::parsers::cleanup;
@@ -5359,6 +5360,133 @@ impl Database {
         Ok(conn.execute("DELETE FROM tmdb_metadata", [])?)
     }
 
+    // ---- P4-21: one movie in several sources ----
+
+    /// A movie's title, year and container in its source's shown catalogue: Xtream, or M3U.
+    pub fn movie_row(&self, source_id: &str, vod_id: &str) -> AppResult<Option<(String, String, String)>> {
+        let conn = self.read_conn_interactive();
+        let row = |r: &rusqlite::Row| -> rusqlite::Result<(String, String, String)> { Ok((r.get(0)?, r.get(1)?, r.get(2)?)) };
+        let x = conn
+            .query_row(
+                "SELECT t.name, t.year, t.ext FROM xtream_vod_titles t JOIN sources s ON s.id = t.source_id
+                 WHERE t.source_id = ?1 AND t.is_series = 0 AND t.id = ?2 AND t.gen = s.active_movie_gen LIMIT 1",
+                params![source_id, vod_id],
+                row,
+            )
+            .optional()?;
+        if x.is_some() {
+            return Ok(x);
+        }
+        Ok(conn
+            .query_row(
+                "SELECT v.title, v.year, v.ext FROM vod_item_rows v JOIN sources s ON s.id = v.source_id
+                 WHERE v.source_id = ?1 AND v.id = ?2 AND v.kind = 'movie' AND v.gen = s.active_m3u_vod_gen LIMIT 1",
+                params![source_id, vod_id],
+                row,
+            )
+            .optional()?)
+    }
+
+    /// Every copy of a movie in the enabled sources: titles that are the same once tags and a
+    /// year are set aside, whose years (when both are known) are at most one apart. Candidates
+    /// come from the title search tables; each is confirmed here, so "Dune (1984)" never joins
+    /// "Dune (2021)". Titles of only short words (under three letters) are looked up in the
+    /// Xtream catalogues by name only.
+    pub fn movie_copies(&self, title: &str, year: Option<i32>) -> AppResult<Vec<VodCopy>> {
+        use crate::parsers::tmdb;
+        let base = tmdb::base_key(title);
+        if base.is_empty() {
+            return Ok(Vec::new());
+        }
+        let trigram = self.get_setting::<String>("search_title_tokenizer").ok().flatten().as_deref() == Some("trigram");
+        let conn = self.read_conn_interactive();
+        type Row6 = (String, String, String, String, String, String);
+        let row6 = |r: &rusqlite::Row| -> rusqlite::Result<Row6> {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
+        };
+        let mut rows: Vec<Row6> = Vec::new();
+        match search::build_fts5_title_query(&base, trigram) {
+            Some(q) => {
+                let q = format!("title : ({q})");
+                let mut st = conn.prepare_cached(
+                    "SELECT t.source_id, s.name, t.id, t.name, t.year, t.ext
+                     FROM xtream_vod_fts f
+                     JOIN xtream_vod_titles t ON t.rowid = f.rowid
+                     JOIN sources s ON s.id = t.source_id
+                     WHERE xtream_vod_fts MATCH ?1 AND t.is_series = 0 AND s.is_active = 1
+                       AND t.gen = s.active_movie_gen
+                     LIMIT 400",
+                )?;
+                rows.extend(st.query_map(params![q], row6)?.collect::<Result<Vec<_>, _>>()?);
+                let mut st = conn.prepare_cached(
+                    "SELECT v.source_id, s.name, v.id, v.title, v.year, v.ext
+                     FROM vod_fts f
+                     JOIN vod_item_rows v ON v.rowid = f.rowid
+                     JOIN sources s ON s.id = f.source_id
+                     WHERE vod_fts MATCH ?1 AND f.kind = 'movie' AND f.origin = 'm3u' AND s.is_active = 1
+                       AND v.gen = s.active_m3u_vod_gen
+                     LIMIT 400",
+                )?;
+                rows.extend(st.query_map(params![q], row6)?.collect::<Result<Vec<_>, _>>()?);
+            }
+            None => {
+                // Short words only ("Up", "It"): the sort-name index, per source.
+                let lo = title.to_lowercase();
+                let lo = lo.split(['(', '[']).next().unwrap_or("").trim().to_string();
+                if lo.is_empty() {
+                    return Ok(Vec::new());
+                }
+                let hi = format!("{lo}\u{10FFFF}");
+                let mut st = conn.prepare_cached(
+                    "SELECT t.source_id, s.name, t.id, t.name, t.year, t.ext
+                     FROM sources s
+                     CROSS JOIN xtream_vod_titles t INDEXED BY idx_xtream_vod_all_name
+                         ON t.source_id = s.id AND t.is_series = 0 AND t.gen = s.active_movie_gen AND t.dup = 0
+                     WHERE s.is_active = 1 AND t.sort_name >= ?1 AND t.sort_name < ?2
+                     LIMIT 400",
+                )?;
+                rows.extend(st.query_map(params![lo, hi], row6)?.collect::<Result<Vec<_>, _>>()?);
+            }
+        }
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for (source_id, source_name, vod_id, name, year_s, ext) in rows {
+            let Some(exact) = same_movie(title, year, &name, &year_s) else {
+                continue;
+            };
+            if seen.insert((source_id.clone(), vod_id.clone())) {
+                out.push(VodCopy { source_id, source_name, vod_id, title: name, year: year_s, ext, exact, ..Default::default() });
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn get_vod_pin(&self, match_key: &str) -> AppResult<Option<(String, String)>> {
+        let conn = self.read_conn_interactive();
+        Ok(conn
+            .query_row(
+                "SELECT source_id, vod_id FROM vod_source_pins WHERE match_key = ?1",
+                params![match_key],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?)
+    }
+
+    /// Pins a copy (Some) or removes the pin (None).
+    pub fn set_vod_pin(&self, match_key: &str, copy: Option<(&str, &str)>, now_ms: i64) -> AppResult<()> {
+        let conn = self.write_interactive();
+        match copy {
+            Some((source_id, vod_id)) => conn.execute(
+                "INSERT INTO vod_source_pins (match_key, source_id, vod_id, updated_at_ms) VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(match_key) DO UPDATE SET source_id = excluded.source_id, vod_id = excluded.vod_id,
+                     updated_at_ms = excluded.updated_at_ms",
+                params![match_key, source_id, vod_id, now_ms],
+            )?,
+            None => conn.execute("DELETE FROM vod_source_pins WHERE match_key = ?1", params![match_key])?,
+        };
+        Ok(())
+    }
+
     /// At launch: downloads that were running or queued when the app last closed are paused.
     pub fn pause_interrupted_downloads(&self) -> AppResult<usize> {
         let conn = self.write_interactive();
@@ -5486,7 +5614,7 @@ pub fn make_m3u_vod_id(source_id: &str, stream_id: &str, url: &str) -> String {
 }
 
 /// The schema version `migrate_conn` leaves a database at. Raise it with each new migration step.
-pub const SCHEMA_VERSION: i64 = 18;
+pub const SCHEMA_VERSION: i64 = 19;
 
 /// What each migration step updates, for the start-up screen (P2-24).
 const DOWNLOAD_COLS: &str = "id, source_id, kind, item_key, ref_id, series_id, ext, title, subtitle, poster_url, \
@@ -5542,6 +5670,7 @@ pub fn migration_name(version: i64) -> &'static str {
         16 => "Guide channel matching",
         17 => "Downloads",
         18 => "Movie details cache",
+        19 => "Preferred movie sources",
         _ => "Library",
     }
 }
@@ -6387,6 +6516,24 @@ fn migrate_conn_with(conn: &mut Connection, progress: &mut dyn FnMut(i64, &'stat
              COMMIT;",
         )?;
     }
+    if user_version < 19 {
+        let _perf = tracing::info_span!("perf.migration", version = 19u64).entered();
+        progress(19, migration_name(19));
+        // P4-21: the user's preferred copy of a movie found in several sources, by a key made
+        // from its title and year (each source has its own ids). Removing the source removes it.
+        conn.execute_batch(
+            "BEGIN;
+             CREATE TABLE IF NOT EXISTS vod_source_pins (
+                 match_key TEXT PRIMARY KEY,
+                 source_id TEXT NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+                 vod_id TEXT NOT NULL,
+                 updated_at_ms INTEGER NOT NULL
+             ) WITHOUT ROWID;
+             CREATE INDEX IF NOT EXISTS idx_vod_source_pins_source ON vod_source_pins(source_id);
+             PRAGMA user_version = 19;
+             COMMIT;",
+        )?;
+    }
     // Needs the vault key, so it is not part of a versioned step: a key that cannot be read
     // leaves the plain text in place until the next start instead of failing the open.
     let _ = encrypt_plaintext_recording_urls(conn);
@@ -6909,6 +7056,40 @@ fn sort_vod_groups(items: &mut [(i32, VodTitle)], sort_by: &str) {
         }),
         _ => items.sort_by_key(|(ord, _)| *ord),
     }
+}
+
+/// P4-21: whether a catalogue row is the movie wanted, and if so whether word for word (true)
+/// or only once tags and a year are set aside (false). Two stated years more than one apart are
+/// two films. The word-for-word tier compares only years written apart from the name (the year
+/// column, or one in brackets): "Blade Runner 2049" has 2049 in its name, not as its year.
+fn same_movie(want_title: &str, want_year: Option<i32>, row_title: &str, row_year: &str) -> Option<bool> {
+    use crate::parsers::tmdb;
+    let close = |a: Option<i32>, b: Option<i32>| match (a, b) {
+        (Some(a), Some(b)) => (a - b).abs() <= 1,
+        _ => true,
+    };
+    let stated = |year: &str, title: &str| parse_year_prefix(year).or_else(|| bracketed_year(title));
+    let (w_exact, r_exact) = (tmdb::exact_key(want_title), tmdb::exact_key(row_title));
+    if !w_exact.is_empty() && w_exact == r_exact && close(want_year.or_else(|| bracketed_year(want_title)), stated(row_year, row_title)) {
+        return Some(true);
+    }
+    let (w_base, r_base) = (tmdb::base_key(want_title), tmdb::base_key(row_title));
+    let want_y = want_year.or_else(|| tmdb::release_year("", want_title));
+    let row_y = parse_year_prefix(row_year).or_else(|| tmdb::release_year("", row_title));
+    (!w_base.is_empty() && w_base == r_base && close(want_y, row_y)).then_some(false)
+}
+
+/// A year in brackets: "Dune (1984)".
+fn bracketed_year(title: &str) -> Option<i32> {
+    static RE: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"[(\[{]\s*((?:19|20)\d{2})\s*[)\]}]").unwrap());
+    RE.captures(title).and_then(|c| c[1].parse().ok())
+}
+
+/// P4-21: the key a movie's preferred source is kept under: its title without tags or year,
+/// and the earliest year its copies state, so each copy finds the same key.
+pub fn vod_match_key(title: &str, copies: &[VodCopy]) -> String {
+    let year = copies.iter().filter_map(|c| parse_year_prefix(&c.year)).min();
+    format!("title:{}:{}", crate::parsers::tmdb::base_key(title), year.map(|y| y.to_string()).unwrap_or_default())
 }
 
 /// P4-15: the TMDB lookups' cache is the `tmdb_metadata` table.
@@ -8431,7 +8612,7 @@ mod tests {
         drop(Database::open_with_progress(&path, &mut |v, name| seen.push((v, name))).unwrap());
         assert_eq!(
             seen,
-            vec![(14, "Search"), (15, "Search lookups"), (16, "Guide channel matching"), (17, "Downloads"), (18, "Movie details cache")]
+            vec![(14, "Search"), (15, "Search lookups"), (16, "Guide channel matching"), (17, "Downloads"), (18, "Movie details cache"), (19, "Preferred movie sources")]
         );
         assert_eq!(pending_migration(&path).unwrap(), None);
         let v: i64 = Connection::open(&path).unwrap().query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
@@ -9944,6 +10125,67 @@ mod tests {
         assert_eq!(lost(&db), ["s1:2"]);
         // The match does not take Sport Two's own programmes away from search.
         assert!(db.unified_search("extra", &[], now, 20).unwrap().programs.iter().any(|h| h.channel_id == "s1:2"));
+    }
+
+    /// P4-21: what counts as the same movie in another source.
+    #[test]
+    fn same_movie_needs_the_title_and_a_close_year() {
+        assert_eq!(same_movie("Dune", Some(2021), "Dune", "2021-10-22"), Some(true));
+        assert_eq!(same_movie("Dune", Some(2021), "EN| Dune (2021) [4K]", ""), Some(true), "tags and brackets are not the title");
+        assert_eq!(same_movie("Dune", Some(2021), "Dune 2021", ""), Some(false), "a bare trailing year: the looser tier");
+        assert_eq!(same_movie("Dune", Some(2021), "Dune (1984)", ""), None, "brackets are a stated year");
+        assert_eq!(same_movie("Dune", Some(2021), "Dune", "1984"), None);
+        assert_eq!(same_movie("Dune", Some(2021), "Dune", "2022"), Some(true), "a year apart is the same film");
+        assert_eq!(same_movie("Dune", None, "Dune", "1984"), Some(true), "an unknown year never blocks");
+        assert_eq!(same_movie("Blade Runner 2049", Some(2017), "Blade Runner 2049", "2017"), Some(true));
+        assert_eq!(same_movie("Blade Runner 2049", Some(2017), "Blade Runner 2049", ""), Some(true), "2049 is part of the name");
+        assert_eq!(same_movie("Dune Part Two", Some(2024), "Dune", "2024"), None);
+        assert_eq!(same_movie("Amélie", None, "Amelie", ""), Some(true), "accents are folded");
+        let copies = |years: &[&str]| -> Vec<VodCopy> { years.iter().map(|y| VodCopy { year: y.to_string(), ..Default::default() }).collect() };
+        assert_eq!(vod_match_key("Dune (2021) [4K]", &copies(&["2021", "", "2022"])), "title:dune:2021");
+        assert_eq!(vod_match_key("Dune", &copies(&["", ""])), "title:dune:");
+    }
+
+    /// P4-21: a movie's copies across enabled sources, and its pin, which leaves with its source.
+    #[test]
+    fn movie_copies_span_sources_and_pins_leave_with_their_source() {
+        let db = Database::open_in_memory().unwrap();
+        let cats = vec![VodCategory { id: "c1".into(), name: "Cat".into() }];
+        let names = vod_category_names(&cats);
+        let titled = |id: &str, name: &str, year: &str| VodTitle { year: year.into(), ext: "mkv".into(), ..named(id, name) };
+        for (sid, rows) in [
+            ("s1", vec![titled("10", "Dune", "2021"), titled("11", "Dune (1984)", ""), titled("12", "Up", "2009")]),
+            ("s2", vec![titled("20", "EN| Dune 2021 [4K]", ""), titled("21", "Dune Part Two", "2024"), titled("22", "Up", "2009")]),
+            ("s3", vec![titled("30", "Dune", "2021")]),
+        ] {
+            db.upsert_source(&make_test_source(sid)).unwrap();
+            let g = db.begin_xtream_vod_stage(sid, false).unwrap();
+            db.stage_xtream_vod_title_batch(sid, false, g, &rows, 0, &names).unwrap();
+            db.commit_xtream_vod_stage(sid, false, g, &cats, 1).unwrap();
+        }
+        db.write_interactive().execute("UPDATE sources SET is_active = 0 WHERE id = 's3'", []).unwrap();
+        let ids = |v: Vec<VodCopy>| -> Vec<(String, String, bool)> {
+            let mut v: Vec<_> = v.into_iter().map(|c| (c.source_id, c.vod_id, c.exact)).collect();
+            v.sort();
+            v
+        };
+        assert_eq!(db.movie_row("s1", "10").unwrap(), Some(("Dune".into(), "2021".into(), "mkv".into())));
+        let dune = db.movie_copies("Dune", Some(2021)).unwrap();
+        assert_eq!(ids(dune.clone()), vec![("s1".into(), "10".into(), true), ("s2".into(), "20".into(), false)], "not 1984, Part Two or a disabled source");
+        assert_eq!(dune.iter().find(|c| c.source_id == "s2").unwrap().source_name, "Source s2");
+        assert_eq!(ids(db.movie_copies("Up", Some(2009)).unwrap()), vec![("s1".into(), "12".into(), true), ("s2".into(), "22".into(), true)], "short titles too");
+
+        let key = vod_match_key("Dune", &dune);
+        assert_eq!(db.get_vod_pin(&key).unwrap(), None);
+        db.set_vod_pin(&key, Some(("s2", "20")), 5).unwrap();
+        assert_eq!(db.get_vod_pin(&key).unwrap(), Some(("s2".into(), "20".into())));
+        db.set_vod_pin(&key, Some(("s1", "10")), 6).unwrap();
+        assert_eq!(db.get_vod_pin(&key).unwrap(), Some(("s1".into(), "10".into())), "one pin per movie");
+        db.set_vod_pin(&key, None, 7).unwrap();
+        assert_eq!(db.get_vod_pin(&key).unwrap(), None);
+        db.set_vod_pin(&key, Some(("s2", "20")), 8).unwrap();
+        db.delete_source("s2").unwrap();
+        assert_eq!(db.get_vod_pin(&key).unwrap(), None, "removing the source removes its pins");
     }
 
     /// P4-15: TMDB rows expire by verdict: a match after 30 days, no match after 7.

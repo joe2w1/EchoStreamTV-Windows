@@ -2123,3 +2123,49 @@ body.starting-up .titlebar-source-badge {
   font-size: 11px;
   opacity: 0.55;
 }
+
+/* P4-21: a movie's copies in other sources */
+.vod-sources {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.vod-source-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.vod-source-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 12px;
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid transparent;
+}
+.vod-source-row.pinned {
+  border-color: rgba(0, 220, 255, 0.45);
+}
+.vod-source-text {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+.vod-source-name {
+  font-size: 14px;
+}
+.vod-source-meta {
+  font-size: 12px;
+  opacity: 0.65;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.vod-source-pin.active {
+  color: #00dcff;
+}
+.vod-source-note {
+  margin: 0;
+}
