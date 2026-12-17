@@ -7,6 +7,7 @@ import { isCancelledError } from "../state/jobs";
 import { cachedFallback, clearFallbacks, inViewFirst, onFallback, wantFallbacks, type FallbackRequest } from "../state/epgFallbackQueue";
 import { guideKeys, programsByKey } from "../state/epgMappings";
 import { onGuideChanged } from "../state/guideChanges";
+import { startDownload } from "../state/downloads";
 
 const getRowHeight = () => Math.max(62, Math.round(62 * Math.max(1, store.get().display.textScale || 1)));
 const WINDOW_HOURS = 6;
@@ -88,7 +89,8 @@ export function createEpgGrid(onTuneChannel: (id: string) => void): HTMLElement 
   const recordBtn = el("button", "btn-glass", "⏺ Record");
   const remindBtn = el("button", "btn-glass", "🔔 Remind Me");
   const favBtn = el("button", "btn-glass", "★ Favorite");
-  synActions.append(watchBtn, catchupBtn, recordBtn, remindBtn, favBtn);
+  const downloadBtn = el("button", "btn-glass", "⬇ Download");
+  synActions.append(watchBtn, catchupBtn, recordBtn, downloadBtn, remindBtn, favBtn);
   synopsis.append(synInfo, synActions);
 
   panel.append(header, gridScroll, synopsis);
@@ -307,6 +309,38 @@ export function createEpgGrid(onTuneChannel: (id: string) => void): HTMLElement 
     } catch (err) {
       showToast(String(err), "warn");
     }
+  };
+
+  // P4-11: a programme that has ended, on a channel with catch-up, downloads from the archive.
+  downloadBtn.onclick = async () => {
+    const ch = selectedChannel;
+    const p = selectedProgram;
+    if (!ch || !p) {
+      showToast("Select a past program in the guide to download it.", "info");
+      return;
+    }
+    if (ch.catchupDays <= 0 && !ch.catchupType) {
+      showToast(`${ch.displayName} does not have Catch-Up archive.`, "info");
+      return;
+    }
+    const offsetMs = getChannelOffsetMs(ch);
+    if (p.stopUtcMs + offsetMs > Date.now()) {
+      showToast("Only a program that has ended can be downloaded.", "info");
+      return;
+    }
+    if (ch.isLocked) {
+      const ok = await promptParentalPin(`"${ch.displayName}" is locked.`, { channelId: ch.id });
+      if (!ok) return;
+    }
+    const start = new Date(p.startUtcMs + offsetMs);
+    await startDownload({
+      kind: "catchup",
+      refId: ch.id,
+      title: `${ch.displayName} · ${p.title}`,
+      subtitle: `${start.toLocaleDateString()} ${formatTime(p.startUtcMs + offsetMs)}`,
+      startUtcMs: p.startUtcMs,
+      stopUtcMs: p.stopUtcMs,
+    });
   };
 
   recordBtn.onclick = async () => {

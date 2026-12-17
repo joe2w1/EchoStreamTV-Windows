@@ -14,6 +14,7 @@ import type {
 } from "../types";
 import { clear, el, formatDurationSec, showToast } from "../utils/dom";
 import { promptParentalPin } from "./PinModal";
+import { createDownloadButton } from "../state/downloads";
 
 const LANG_STORAGE_KEY = "echostream_vod_lang";
 const PAGE_LIMIT = 200;
@@ -1252,6 +1253,24 @@ export function createVodView(): VodViewHandle {
       }
     };
 
+    // P4-11: downloads the movie for offline playback; a locked movie asks for the PIN first.
+    const dlBtn = createDownloadButton(
+      movieItemKey,
+      () => ({
+        kind: "movie",
+        sourceId,
+        refId: movieId,
+        title: detail.name || t.name,
+        subtitle: detail.year || t.year || "",
+        ext: detail.ext || t.ext || "mp4",
+        posterUrl: detail.poster || t.poster || "",
+      }),
+      "btn-glass",
+      async () =>
+        !lockCtrl.isLocked() ||
+        (await promptParentalPin(`"${detail.name || t.name}" is locked.`, { channelId: movieItemKey })),
+    );
+
     const wlBtn = await createWatchlistButton({
       itemKey: `movie:${sourceId}:${t.id}`,
       legacyKey: `m:${t.id}`,
@@ -1281,7 +1300,7 @@ export function createVodView(): VodViewHandle {
           showToast("Removed from watch history", "ok");
           renderActionButtons();
         };
-        row.append(resBtn, startBtn, rmBtn, wlBtn, lockCtrl.btn);
+        row.append(resBtn, startBtn, rmBtn, wlBtn, dlBtn, lockCtrl.btn);
       } else if (resume && resume.finished) {
         const againBtn = el("button", "btn-primary", "▶ Watch Again");
         againBtn.onclick = () => void playMovie(0);
@@ -1292,11 +1311,11 @@ export function createVodView(): VodViewHandle {
           showToast("Removed from watch history", "ok");
           renderActionButtons();
         };
-        row.append(againBtn, rmBtn, wlBtn, lockCtrl.btn);
+        row.append(againBtn, rmBtn, wlBtn, dlBtn, lockCtrl.btn);
       } else {
         const playBtn = el("button", "btn-primary", "▶ Play Movie");
         playBtn.onclick = () => void playMovie(0);
-        row.append(playBtn, wlBtn, lockCtrl.btn);
+        row.append(playBtn, wlBtn, dlBtn, lockCtrl.btn);
       }
     };
 
@@ -1529,6 +1548,29 @@ export function createVodView(): VodViewHandle {
         topRow.style.gap = "8px";
 
         topRow.appendChild(el("strong", undefined, `S${seasonObj.season}E${ep.num} · ${ep.title}`));
+        // P4-11: each episode can be downloaded on its own.
+        const epSeriesTitle = detail.name || t.name;
+        const epLabel = `S${seasonObj.season}E${ep.num} · ${ep.title}`;
+        const epDl = createDownloadButton(
+          `episode:${sourceId}:${ep.id}`,
+          () => ({
+            kind: "episode",
+            sourceId,
+            refId: ep.id,
+            seriesId,
+            title: `${epSeriesTitle} ${epLabel}`,
+            subtitle: epLabel,
+            ext: ep.ext || "mp4",
+            posterUrl: detail.poster || t.poster || "",
+            season: seasonObj.season,
+            episodeNum: ep.num,
+          }),
+          "btn-glass download-btn-small",
+          async () =>
+            !lockCtrl.isLocked() ||
+            (await promptParentalPin(`"${epSeriesTitle}" is locked.`, { channelId: seriesItemKey })),
+        );
+        topRow.appendChild(epDl);
         const durLabel =
           ep.duration || (ep.durationSecs > 0 ? formatDurationSec(ep.durationSecs) : "");
         if (durLabel) {

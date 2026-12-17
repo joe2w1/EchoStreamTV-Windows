@@ -23,6 +23,7 @@ pub struct Teardown {
     db: Arc<Database>,
     zap_book: Arc<ZapBookkeeper>,
     jobs: Arc<crate::jobs::JobManager>,
+    downloads: Arc<crate::downloads::DownloadManager>,
 }
 
 impl Teardown {
@@ -32,8 +33,9 @@ impl Teardown {
         db: Arc<Database>,
         zap_book: Arc<ZapBookkeeper>,
         jobs: Arc<crate::jobs::JobManager>,
+        downloads: Arc<crate::downloads::DownloadManager>,
     ) -> Arc<Self> {
-        Arc::new(Self { started: AtomicBool::new(false), player, dvr, db, zap_book, jobs })
+        Arc::new(Self { started: AtomicBool::new(false), player, dvr, db, zap_book, jobs, downloads })
     }
 
     pub fn player(&self) -> &Arc<PlayerManager> {
@@ -82,18 +84,22 @@ impl Teardown {
         let book_ms = t_book.elapsed().as_millis();
 
         let left = cap.saturating_sub(t0.elapsed());
-        let dvr = tauri::async_runtime::block_on(self.dvr.shutdown(left.min(DVR_CAP)));
+        // Recordings and downloads stop together; each flushes its file (P4-11).
+        let (dvr, downloads) = tauri::async_runtime::block_on(async {
+            tokio::join!(self.dvr.shutdown(left.min(DVR_CAP)), self.downloads.shutdown(left.min(DVR_CAP)))
+        });
 
         let t_ckpt = Instant::now();
         let left = cap.saturating_sub(t0.elapsed()).saturating_sub(Duration::from_millis(100));
         let checkpointed = self.db.checkpoint_wal_within(left);
 
         self.player.push_log(&format!(
-            "Teardown: jobs {jobs_cancelled} cancelled; player {player_ms} ms; zap bookkeeping {} in {book_ms} ms; recordings {}/{} stopped in {} ms; WAL checkpoint {} in {} ms; total {} ms",
+            "Teardown: jobs {jobs_cancelled} cancelled; player {player_ms} ms; zap bookkeeping {} in {book_ms} ms; recordings {}/{} stopped in {} ms; downloads {} paused; WAL checkpoint {} in {} ms; total {} ms",
             if book_ok { "written" } else { "NOT written" },
             dvr.finished,
             dvr.jobs,
             dvr.elapsed_ms,
+            downloads,
             if checkpointed { "done" } else { "skipped (writer busy)" },
             t_ckpt.elapsed().as_millis(),
             t0.elapsed().as_millis()

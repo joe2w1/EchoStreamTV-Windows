@@ -5218,6 +5218,115 @@ impl Database {
         Ok(())
     }
 
+    // ---- Downloads (P4-11) ----
+
+    pub fn insert_download(&self, d: &crate::downloads::DownloadItem) -> AppResult<()> {
+        let conn = self.write_interactive();
+        conn.execute(
+            &format!("INSERT INTO downloads ({DOWNLOAD_COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)"),
+            params![
+                d.id, d.source_id, d.kind, d.item_key, d.ref_id, d.series_id, d.ext, d.title, d.subtitle, d.poster_url,
+                d.start_utc_ms, d.stop_utc_ms, d.file_path, d.status, d.bytes_done as i64, d.total_bytes as i64,
+                d.validator, d.error, d.created_at_ms, d.updated_at_ms, d.completed_at_ms, d.season, d.episode_num
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Oldest first: the queue's order.
+    pub fn list_downloads(&self) -> AppResult<Vec<crate::downloads::DownloadItem>> {
+        let conn = self.read_conn_interactive();
+        let mut stmt = conn.prepare_cached(&format!("SELECT {DOWNLOAD_COLS} FROM downloads ORDER BY created_at_ms, rowid"))?;
+        let rows = stmt.query_map([], map_download_row)?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    pub fn get_download(&self, id: &str) -> AppResult<Option<crate::downloads::DownloadItem>> {
+        let conn = self.read_conn_interactive();
+        let mut stmt = conn.prepare_cached(&format!("SELECT {DOWNLOAD_COLS} FROM downloads WHERE id = ?1"))?;
+        Ok(stmt.query_row(params![id], map_download_row).optional()?)
+    }
+
+    /// The download of `item_key` that isn't canceled, newest first.
+    pub fn find_download_for_item(&self, item_key: &str) -> AppResult<Option<crate::downloads::DownloadItem>> {
+        let conn = self.read_conn_interactive();
+        let mut stmt = conn.prepare_cached(&format!(
+            "SELECT {DOWNLOAD_COLS} FROM downloads WHERE item_key = ?1 AND status <> 'canceled' ORDER BY created_at_ms DESC LIMIT 1"
+        ))?;
+        Ok(stmt.query_row(params![item_key], map_download_row).optional()?)
+    }
+
+    /// Moves a download from one of `from` to `to` in one statement: two clicks can't both win.
+    pub fn claim_download(&self, id: &str, from: &[&str], to: &str, error: &str) -> AppResult<bool> {
+        let conn = self.write_interactive();
+        let marks = (0..from.len()).map(|i| format!("?{}", i + 5)).collect::<Vec<_>>().join(", ");
+        let sql = format!("UPDATE downloads SET status = ?2, error = ?3, updated_at_ms = ?4 WHERE id = ?1 AND status IN ({marks})");
+        let mut args: Vec<&dyn rusqlite::ToSql> = Vec::new();
+        let now = chrono::Utc::now().timestamp_millis();
+        args.push(&id);
+        args.push(&to);
+        args.push(&error);
+        args.push(&now);
+        for f in from {
+            args.push(f);
+        }
+        Ok(conn.execute(&sql, args.as_slice())? > 0)
+    }
+
+    pub fn set_download_status(&self, id: &str, status: &str, error: &str) -> AppResult<()> {
+        let conn = self.write_interactive();
+        conn.execute(
+            "UPDATE downloads SET status = ?2, error = ?3, updated_at_ms = ?4 WHERE id = ?1",
+            params![id, status, error, chrono::Utc::now().timestamp_millis()],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_download_progress(&self, id: &str, bytes_done: u64, total_bytes: Option<u64>) -> AppResult<()> {
+        let conn = self.write_interactive();
+        match total_bytes {
+            Some(t) => conn.execute(
+                "UPDATE downloads SET bytes_done = ?2, total_bytes = ?3 WHERE id = ?1",
+                params![id, bytes_done as i64, t as i64],
+            )?,
+            None => conn.execute("UPDATE downloads SET bytes_done = ?2 WHERE id = ?1", params![id, bytes_done as i64])?,
+        };
+        Ok(())
+    }
+
+    pub fn set_download_validator(&self, id: &str, validator: &str) -> AppResult<()> {
+        let conn = self.write_interactive();
+        conn.execute("UPDATE downloads SET validator = ?2 WHERE id = ?1", params![id, validator])?;
+        Ok(())
+    }
+
+    pub fn complete_download(&self, id: &str, file_path: &str, bytes: u64) -> AppResult<()> {
+        let conn = self.write_interactive();
+        let now = chrono::Utc::now().timestamp_millis();
+        conn.execute(
+            "UPDATE downloads SET status = 'completed', error = '', file_path = ?2, bytes_done = ?3, total_bytes = ?3,
+                 updated_at_ms = ?4, completed_at_ms = ?4 WHERE id = ?1",
+            params![id, file_path, bytes as i64, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_download(&self, id: &str) -> AppResult<()> {
+        let conn = self.write_interactive();
+        conn.execute("DELETE FROM downloads WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    /// At launch: downloads that were running or queued when the app last closed are paused.
+    pub fn pause_interrupted_downloads(&self) -> AppResult<usize> {
+        let conn = self.write_interactive();
+        Ok(conn.execute(
+            "UPDATE downloads SET status = 'paused', error = 'Paused when the app closed', updated_at_ms = ?1
+             WHERE status IN ('downloading', 'queued')",
+            params![chrono::Utc::now().timestamp_millis()],
+        )?)
+    }
+
     pub fn set_setting<T: serde::Serialize>(&self, key: &str, value: &T) -> AppResult<()> {
         let json = serde_json::to_string(value)?;
         let conn = self.write_interactive();
@@ -5335,9 +5444,42 @@ pub fn make_m3u_vod_id(source_id: &str, stream_id: &str, url: &str) -> String {
 }
 
 /// The schema version `migrate_conn` leaves a database at. Raise it with each new migration step.
-pub const SCHEMA_VERSION: i64 = 16;
+pub const SCHEMA_VERSION: i64 = 17;
 
 /// What each migration step updates, for the start-up screen (P2-24).
+const DOWNLOAD_COLS: &str = "id, source_id, kind, item_key, ref_id, series_id, ext, title, subtitle, poster_url, \
+    start_utc_ms, stop_utc_ms, file_path, status, bytes_done, total_bytes, validator, error, created_at_ms, updated_at_ms, completed_at_ms, \
+    season, episode_num";
+
+fn map_download_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<crate::downloads::DownloadItem> {
+    Ok(crate::downloads::DownloadItem {
+        id: r.get(0)?,
+        source_id: r.get(1)?,
+        kind: r.get(2)?,
+        item_key: r.get(3)?,
+        ref_id: r.get(4)?,
+        series_id: r.get(5)?,
+        ext: r.get(6)?,
+        title: r.get(7)?,
+        subtitle: r.get(8)?,
+        poster_url: r.get(9)?,
+        start_utc_ms: r.get(10)?,
+        stop_utc_ms: r.get(11)?,
+        file_path: r.get(12)?,
+        status: r.get(13)?,
+        bytes_done: r.get::<_, i64>(14)?.max(0) as u64,
+        total_bytes: r.get::<_, i64>(15)?.max(0) as u64,
+        validator: r.get(16)?,
+        error: r.get(17)?,
+        created_at_ms: r.get(18)?,
+        updated_at_ms: r.get(19)?,
+        completed_at_ms: r.get(20)?,
+        season: r.get(21)?,
+        episode_num: r.get(22)?,
+        file_present: false,
+    })
+}
+
 pub fn migration_name(version: i64) -> &'static str {
     match version {
         1 => "Guide and VOD indexes",
@@ -5356,6 +5498,7 @@ pub fn migration_name(version: i64) -> &'static str {
         14 => "Search",
         15 => "Search lookups",
         16 => "Guide channel matching",
+        17 => "Downloads",
         _ => "Library",
     }
 }
@@ -6147,6 +6290,42 @@ fn migrate_conn_with(conn: &mut Connection, progress: &mut dyn FnMut(i64, &'stat
         }
         tx.execute_batch("PRAGMA user_version = 16;")?;
         tx.commit()?;
+    }
+    if user_version < 17 {
+        let _perf = tracing::info_span!("perf.migration", version = 17u64).entered();
+        progress(17, migration_name(17));
+        // P4-11: the download queue. No URL is stored: it is built from the source each time.
+        conn.execute_batch(
+            "BEGIN;
+             CREATE TABLE IF NOT EXISTS downloads (
+                 id TEXT PRIMARY KEY,
+                 source_id TEXT NOT NULL,
+                 kind TEXT NOT NULL,
+                 item_key TEXT NOT NULL,
+                 ref_id TEXT NOT NULL,
+                 series_id TEXT NOT NULL DEFAULT '',
+                 ext TEXT NOT NULL DEFAULT '',
+                 title TEXT NOT NULL,
+                 subtitle TEXT NOT NULL DEFAULT '',
+                 poster_url TEXT NOT NULL DEFAULT '',
+                 start_utc_ms INTEGER NOT NULL DEFAULT 0,
+                 stop_utc_ms INTEGER NOT NULL DEFAULT 0,
+                 file_path TEXT NOT NULL DEFAULT '',
+                 status TEXT NOT NULL,
+                 bytes_done INTEGER NOT NULL DEFAULT 0,
+                 total_bytes INTEGER NOT NULL DEFAULT 0,
+                 validator TEXT NOT NULL DEFAULT '',
+                 error TEXT NOT NULL DEFAULT '',
+                 created_at_ms INTEGER NOT NULL,
+                 updated_at_ms INTEGER NOT NULL,
+                 completed_at_ms INTEGER NOT NULL DEFAULT 0,
+                 season INTEGER NOT NULL DEFAULT 0,
+                 episode_num INTEGER NOT NULL DEFAULT 0
+             );
+             CREATE INDEX IF NOT EXISTS idx_downloads_item ON downloads(item_key);
+             PRAGMA user_version = 17;
+             COMMIT;",
+        )?;
     }
     // Needs the vault key, so it is not part of a versioned step: a key that cannot be read
     // leaves the plain text in place until the next start instead of failing the open.
@@ -8177,7 +8356,7 @@ mod tests {
         assert_eq!(pending_migration(&path).unwrap(), Some(13), "the check does not migrate");
         let mut seen = Vec::new();
         drop(Database::open_with_progress(&path, &mut |v, name| seen.push((v, name))).unwrap());
-        assert_eq!(seen, vec![(14, "Search"), (15, "Search lookups"), (16, "Guide channel matching")]);
+        assert_eq!(seen, vec![(14, "Search"), (15, "Search lookups"), (16, "Guide channel matching"), (17, "Downloads")]);
         assert_eq!(pending_migration(&path).unwrap(), None);
         let v: i64 = Connection::open(&path).unwrap().query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
         assert_eq!(v, SCHEMA_VERSION);
@@ -9691,6 +9870,63 @@ mod tests {
         assert!(db.unified_search("extra", &[], now, 20).unwrap().programs.iter().any(|h| h.channel_id == "s1:2"));
     }
 
+    /// P4-11: the queue's state changes are single statements, and a launch pauses what ran.
+    #[test]
+    fn downloads_are_claimed_once_and_paused_at_launch() {
+        let dir = std::env::temp_dir().join(format!("echostream-p411-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Database::open(&dir.join("db.sqlite")).unwrap();
+        let item = |id: &str, key: &str, at: i64| crate::downloads::DownloadItem {
+            id: id.into(),
+            source_id: "s1".into(),
+            kind: "movie".into(),
+            item_key: key.into(),
+            ref_id: "5000".into(),
+            series_id: String::new(),
+            ext: "mkv".into(),
+            title: "A Film".into(),
+            subtitle: String::new(),
+            poster_url: String::new(),
+            start_utc_ms: 0,
+            stop_utc_ms: 0,
+            file_path: r"C:\dl\A Film.mkv".into(),
+            status: "queued".into(),
+            bytes_done: 0,
+            total_bytes: 0,
+            validator: String::new(),
+            error: String::new(),
+            created_at_ms: at,
+            updated_at_ms: at,
+            completed_at_ms: 0,
+            season: 0,
+            episode_num: 0,
+            file_present: false,
+        };
+        db.insert_download(&item("d1", "movie:s1:5000", 1)).unwrap();
+        db.insert_download(&item("d2", "movie:s1:5001", 2)).unwrap();
+        assert!(db.claim_download("d1", &["queued"], "downloading", "").unwrap());
+        assert!(!db.claim_download("d1", &["queued"], "downloading", "").unwrap(), "claimed once");
+        db.set_download_progress("d1", 700, Some(1500)).unwrap();
+        db.set_download_validator("d1", "\"v1\"").unwrap();
+        assert_eq!(db.pause_interrupted_downloads().unwrap(), 2);
+        let rows = db.list_downloads().unwrap();
+        assert_eq!(rows.iter().map(|d| d.id.as_str()).collect::<Vec<_>>(), ["d1", "d2"], "first in, first out");
+        let d1 = db.get_download("d1").unwrap().unwrap();
+        assert_eq!((d1.status.as_str(), d1.error.as_str()), ("paused", "Paused when the app closed"));
+        assert_eq!((d1.bytes_done, d1.total_bytes, d1.validator.as_str()), (700, 1500, "\"v1\""));
+        assert!(db.claim_download("d1", &["paused", "failed"], "queued", "").unwrap());
+        db.complete_download("d1", r"C:\dl\A Film (1).mkv", 1500).unwrap();
+        let done = db.find_download_for_item("movie:s1:5000").unwrap().unwrap();
+        assert_eq!((done.status.as_str(), done.file_path.as_str(), done.bytes_done), ("completed", r"C:\dl\A Film (1).mkv", 1500));
+        assert!(done.completed_at_ms > 0);
+        db.set_download_status("d2", "canceled", "").unwrap();
+        assert!(db.find_download_for_item("movie:s1:5001").unwrap().is_none(), "a canceled row is not the item's download");
+        db.delete_download("d2").unwrap();
+        assert_eq!(db.list_downloads().unwrap().len(), 1);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn migration_16_adds_the_guide_url_of_each_programme() {
         let dir = std::env::temp_dir().join(format!("echostream-p412-{}", uuid::Uuid::new_v4()));
@@ -9711,7 +9947,7 @@ mod tests {
         }
         let db = Database::open(&path).unwrap();
         let v: i64 = db.writer.lock().query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(v, 16);
+        assert_eq!(v, SCHEMA_VERSION);
         assert_eq!(count(&db, "SELECT COUNT(*) FROM epg_programs WHERE feed = 0"), 1);
         assert_eq!(window_titles(&db), ["alpha"]);
         db.set_epg_mapping("m:x|t:|y", "s1", "a", 1).unwrap();

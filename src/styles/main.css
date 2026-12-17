@@ -1981,3 +1981,69 @@ body.starting-up .titlebar-source-badge {
     opacity: 0.5;
   }
 }
+
+/* Downloads (P4-11) */
+.downloads-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  overflow-y: auto;
+  min-height: 0;
+  flex: 1 1 auto;
+  padding-right: 4px;
+}
+
+.download-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 12px;
+  border-radius: var(--radius-md, 10px);
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid rgba(255, 255, 255, 0.06);
+  min-width: 0;
+}
+
+.download-row[data-status="failed"] {
+  border-color: rgba(255, 99, 99, 0.35);
+}
+
+.download-info {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.download-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.download-progress {
+  position: relative;
+  height: 4px;
+  border-radius: 999px;
+  background: rgba(0, 0, 0, 0.45);
+  overflow: hidden;
+  max-width: 520px;
+}
+
+.download-actions {
+  flex-shrink: 0;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
+.download-btn-small {
+  padding: 3px 9px;
+  font-size: calc(11px * var(--text-scale));
+  flex-shrink: 0;
+}
+
+.downloads-empty {
+  padding: 24px 4px;
+}
