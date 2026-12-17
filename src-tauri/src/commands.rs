@@ -61,6 +61,8 @@ pub struct AppState {
     /// The mpv or VLC a stream was handed to (P4-10).
     pub external: Arc<crate::player::external::ExternalPlayers>,
     pub downloads: Arc<crate::downloads::DownloadManager>,
+    /// TMDB lookups (P4-15), shared so a 429 pause holds for every lookup.
+    pub tmdb: Arc<crate::parsers::tmdb::TmdbClient>,
 }
 
 type CredentialsCache = RwLock<HashMap<String, ZeroizingSourceCredentials>>;
@@ -3167,6 +3169,147 @@ pub async fn debug_external_seek(state: State<'_, AppState>, sec: f64) -> AppRes
         return Err(AppError::Invalid("debug_external_seek is only available in debug builds".into()));
     }
     state.external.seek(sec)
+}
+
+// ---- TMDB details (P4-15) ----
+
+use crate::parsers::tmdb::{self, EnrichOutcome, EnrichRequest, TmdbSettings};
+
+const TMDB_SETTINGS_KEY: &str = "tmdb";
+/// The user's TMDB key or token, in the vault (the Credential Manager; a test profile's own vault
+/// folder in perf-fixtures builds). Never in the database, a log or a backup.
+const TMDB_KEY_SECRET: &str = "tmdb/api_key";
+
+fn tmdb_settings(db: &Database) -> TmdbSettings {
+    db.get_setting(TMDB_SETTINGS_KEY).ok().flatten().unwrap_or_default()
+}
+
+fn tmdb_key() -> AppResult<Option<String>> {
+    Ok(vault::load_secret(TMDB_KEY_SECRET)?.and_then(|b| String::from_utf8(b).ok()).filter(|k| !k.is_empty()))
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TmdbSettingsView {
+    pub enabled: bool,
+    pub language: String,
+    pub has_key: bool,
+    /// Seconds left of a 429 pause.
+    pub paused_sec: u64,
+    pub attribution: &'static str,
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TmdbSettingsInput {
+    pub enabled: bool,
+    pub language: String,
+    /// None keeps the saved key, "" removes it, anything else replaces it.
+    #[serde(default)]
+    pub api_key: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TmdbCacheStats {
+    pub rows: i64,
+    pub bytes: i64,
+}
+
+async fn tmdb_view(state: &State<'_, AppState>) -> AppResult<TmdbSettingsView> {
+    let db = Arc::clone(&state.db);
+    let (s, has_key) = run_blocking(move || Ok((tmdb_settings(&db), tmdb_key()?.is_some()))).await?;
+    Ok(TmdbSettingsView {
+        enabled: s.enabled,
+        language: s.language,
+        has_key,
+        paused_sec: state.tmdb.backoff_remaining_sec(),
+        attribution: tmdb::ATTRIBUTION,
+    })
+}
+
+#[tauri::command]
+pub async fn get_tmdb_settings(state: State<'_, AppState>) -> AppResult<TmdbSettingsView> {
+    tmdb_view(&state).await
+}
+
+#[tauri::command]
+pub async fn save_tmdb_settings(state: State<'_, AppState>, input: TmdbSettingsInput) -> AppResult<TmdbSettingsView> {
+    require_settings_access_async(&state).await?;
+    let settings = TmdbSettings { enabled: input.enabled, language: input.language }.validated().map_err(AppError::Invalid)?;
+    let key = match input.api_key.as_deref().map(str::trim) {
+        Some("") => Some(None),
+        Some(k) if tmdb::key_kind(k).is_some() => Some(Some(k.to_string())),
+        Some(_) => {
+            return Err(AppError::Invalid(
+                "That isn't a TMDB API key (32 letters and digits) or read access token (starts with eyJ)".into(),
+            ))
+        }
+        None => None,
+    };
+    let db = Arc::clone(&state.db);
+    run_blocking(move || {
+        match key {
+            Some(Some(k)) => vault::store_secret(TMDB_KEY_SECRET, k.as_bytes())?,
+            Some(None) => vault::delete_secret(TMDB_KEY_SECRET)?,
+            None => {}
+        }
+        db.set_setting(TMDB_SETTINGS_KEY, &settings)
+    })
+    .await?;
+    tmdb_view(&state).await
+}
+
+/// Checks a key with TMDB (`/configuration`): the one given, else the saved one.
+#[tauri::command]
+pub async fn check_tmdb_key(state: State<'_, AppState>, api_key: Option<String>) -> AppResult<String> {
+    let key = match api_key.map(|k| k.trim().to_string()).filter(|k| !k.is_empty()) {
+        Some(k) => k,
+        None => run_blocking(tmdb_key).await?.ok_or_else(|| AppError::Invalid("No TMDB key is saved".into()))?,
+    };
+    match state.tmdb.check_key(&key).await {
+        Ok(()) => Ok("TMDB accepted the key".into()),
+        Err(e) => Err(AppError::Invalid(e.to_string())),
+    }
+}
+
+#[tauri::command]
+pub async fn tmdb_cache_stats(state: State<'_, AppState>) -> AppResult<TmdbCacheStats> {
+    let db = Arc::clone(&state.db);
+    let (rows, bytes) = run_blocking(move || db.tmdb_cache_stats()).await?;
+    Ok(TmdbCacheStats { rows, bytes })
+}
+
+#[tauri::command]
+pub async fn clear_tmdb_cache(state: State<'_, AppState>) -> AppResult<usize> {
+    let db = Arc::clone(&state.db);
+    run_blocking(move || db.clear_tmdb_cache()).await
+}
+
+/// TMDB details for a movie or series the detail pane already shows from the provider. Off, or
+/// without a key, it answers at once and sends nothing.
+#[tauri::command]
+pub async fn tmdb_enrich(state: State<'_, AppState>, request: EnrichRequest) -> AppResult<EnrichOutcome> {
+    let db = Arc::clone(&state.db);
+    let (settings, key) = run_blocking(move || Ok((tmdb_settings(&db), tmdb_key()?))).await?;
+    if !settings.enabled {
+        return Ok(EnrichOutcome { note: "off".into(), ..Default::default() });
+    }
+    let Some(key) = key else {
+        return Ok(EnrichOutcome { note: "No TMDB key is saved".into(), ..Default::default() });
+    };
+    let out = tmdb::enrich(&state.db, &state.tmdb, &key, &settings.language, &request).await;
+    if out.requests > 0 {
+        let what = if request.kind == "series" { "series" } else { "movie" };
+        let line = match &out.info {
+            Some(i) => format!("TMDB: {what} '{}' matched TMDB {} ({} requests, {} ms)", request.title, i.tmdb_id, out.requests, out.ms),
+            None => format!("TMDB: {what} '{}': {} ({} requests, {} ms)", request.title, out.note, out.requests, out.ms),
+        };
+        state.player.push_log(&line);
+    } else if out.info.is_none() && out.note.contains("slow down") {
+        state.player.push_log(&format!("TMDB: '{}' not looked up: {}", request.title, out.note));
+    }
+    Ok(out)
 }
 
 // ---- Downloads (P4-11) ----

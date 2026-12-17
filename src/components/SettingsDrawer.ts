@@ -19,6 +19,7 @@ import { openAddAccountModal, openEditSourceModal } from "./AccountModal";
 import { confirmDialog } from "./Dialog";
 import { promptParentalPin, promptPinEntryModal } from "./PinModal";
 import { openRemoteEditModal } from "./RemoteEditModal";
+import { TMDB_ATTRIBUTION } from "../utils/tmdb";
 
 /**
  * P4-06: padding before and after (minutes) and the repeat rule of a scheduled recording; while
@@ -409,6 +410,105 @@ export function createSettingsDrawer(): HTMLElement {
       card.append(top, btns);
       body.appendChild(card);
     }
+    body.appendChild(buildTmdbCard());
+  };
+
+  /** P4-15: opt-in TMDB details for movies and series, with the user's own key. */
+  const buildTmdbCard = (): HTMLElement => {
+    const card = el("div", "setting-card tmdb-settings");
+    card.appendChild(el("h4", undefined, "Movie & Series Details (TMDB)"));
+    card.appendChild(
+      el(
+        "p",
+        "panel-subtitle",
+        "Adds backdrops, cast and synopses from TMDB (themoviedb.org) to On-Demand details. When on, the title of each movie or series you open is sent to TMDB. Needs your own free TMDB API key or read access token.",
+      ),
+    );
+    const onRow = el("label", "setting-row");
+    onRow.appendChild(el("span", undefined, "Look Up Details on TMDB"));
+    const onChk = el("input") as HTMLInputElement;
+    onChk.type = "checkbox";
+    onChk.className = "tmdb-enabled";
+    onRow.appendChild(onChk);
+    const keyIn = el("input", "input-field tmdb-key") as HTMLInputElement;
+    keyIn.type = "password";
+    keyIn.autocomplete = "off";
+    keyIn.spellcheck = false;
+    keyIn.style.width = "100%";
+    const keyRow = el("label", "setting-row");
+    keyRow.append(el("span", undefined, "API Key"), keyIn);
+    const langIn = el("input", "input-field tmdb-language") as HTMLInputElement;
+    langIn.style.width = "90px";
+    langIn.placeholder = "en-US";
+    const langRow = el("label", "setting-row");
+    langRow.append(el("span", undefined, "Language"), langIn);
+    const status = el("p", "panel-subtitle tmdb-status", "");
+    const actions = el("div", "transport-controls");
+    actions.style.flexWrap = "wrap";
+    const saveBtn = el("button", "btn-glass tmdb-save", "Save");
+    const checkBtn = el("button", "btn-glass tmdb-check", "Check Key");
+    const removeBtn = el("button", "btn-glass tmdb-remove", "Remove Key");
+    const clearBtn = el("button", "btn-glass tmdb-clear", "Clear Cache");
+    actions.append(saveBtn, checkBtn, removeBtn, clearBtn);
+    card.append(onRow, keyRow, langRow, status, actions, el("p", "panel-subtitle tmdb-credit", TMDB_ATTRIBUTION));
+
+    let hasKey = false;
+    const showView = (v: { enabled: boolean; language: string; hasKey: boolean; pausedSec: number }) => {
+      hasKey = v.hasKey;
+      onChk.checked = v.enabled;
+      langIn.value = v.language;
+      keyIn.value = "";
+      keyIn.placeholder = v.hasKey ? "A key is saved (type to replace it)" : "TMDB API key or read access token";
+      removeBtn.disabled = !v.hasKey;
+      const paused = v.pausedSec > 0 ? ` · TMDB asked to slow down: lookups resume in ${v.pausedSec} s` : "";
+      void api.tmdbCacheStats().then((c) => {
+        status.textContent = `${v.enabled ? (v.hasKey ? "On" : "On, but no key is saved") : "Off"} · Cache: ${c.rows} entries (${Math.ceil(c.bytes / 1024)} KB)${paused}`;
+      });
+    };
+    void api.getTmdbSettings().then(showView);
+    const run = async (btn: HTMLButtonElement, fn: () => Promise<void>) => {
+      btn.disabled = true;
+      try {
+        await fn();
+      } catch (err) {
+        showToast(`${err}`, "error");
+      } finally {
+        btn.disabled = false;
+        removeBtn.disabled = !hasKey;
+      }
+    };
+    saveBtn.onclick = () =>
+      void run(saveBtn, async () => {
+        const typed = keyIn.value.trim();
+        if (onChk.checked && !typed && !hasKey) {
+          showToast("Enter your TMDB API key to turn this on", "warn");
+          return;
+        }
+        const v = await api.saveTmdbSettings({
+          enabled: onChk.checked,
+          language: langIn.value.trim() || "en-US",
+          ...(typed ? { apiKey: typed } : {}),
+        });
+        showView(v);
+        showToast(v.enabled ? "TMDB details on" : "TMDB details off", "ok");
+      });
+    checkBtn.onclick = () =>
+      void run(checkBtn, async () => {
+        showToast(await api.checkTmdbKey(keyIn.value.trim() || null), "ok");
+      });
+    removeBtn.onclick = () =>
+      void run(removeBtn, async () => {
+        const v = await api.saveTmdbSettings({ enabled: false, language: langIn.value.trim() || "en-US", apiKey: "" });
+        showView(v);
+        showToast("TMDB key removed; details off", "ok");
+      });
+    clearBtn.onclick = () =>
+      void run(clearBtn, async () => {
+        const n = await api.clearTmdbCache();
+        showView(await api.getTmdbSettings());
+        showToast(`TMDB cache cleared (${n} entries)`, "ok");
+      });
+    return card;
   };
 
   const renderPlaybackTab = () => {
@@ -1593,7 +1693,13 @@ export function createSettingsDrawer(): HTMLElement {
     exportDiagBtn.onclick = () => void exportDiagnostics();
     diagActions.append(copyDiagBtn, exportDiagBtn);
 
-    body.append(brandCard, statsCard, diagActions);
+    const creditCard = el("div", "setting-card");
+    creditCard.append(
+      el("strong", undefined, "Movie & Series Details"),
+      el("p", "panel-subtitle", `Optional details and images from TMDB (themoviedb.org). ${TMDB_ATTRIBUTION}`),
+    );
+
+    body.append(brandCard, statsCard, diagActions, creditCard);
   };
 
   // A category toggle from this drawer changes only what its rows already show (P3-05).

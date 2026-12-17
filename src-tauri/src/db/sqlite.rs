@@ -5317,6 +5317,48 @@ impl Database {
         Ok(())
     }
 
+    /// P4-15: a TMDB cache row that is still fresh (a match lives 30 days, no match 7).
+    pub fn get_tmdb_cache(&self, key: &str, now_ms: i64) -> AppResult<Option<(bool, String)>> {
+        let conn = self.read_conn_interactive();
+        let row: Option<(bool, String, i64)> = conn
+            .query_row(
+                "SELECT ok, payload, fetched_at_ms FROM tmdb_metadata WHERE cache_key = ?1",
+                params![key],
+                |r| Ok((r.get::<_, i64>(0)? != 0, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        Ok(row.and_then(|(ok, payload, at)| {
+            let ttl = if ok { crate::parsers::tmdb::POSITIVE_TTL_MS } else { crate::parsers::tmdb::NEGATIVE_TTL_MS };
+            (now_ms - at < ttl && at <= now_ms).then_some((ok, payload))
+        }))
+    }
+
+    pub fn put_tmdb_cache(&self, key: &str, ok: bool, payload: &str, now_ms: i64) -> AppResult<()> {
+        let conn = self.write_interactive();
+        conn.execute(
+            "INSERT INTO tmdb_metadata (cache_key, ok, payload, fetched_at_ms) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(cache_key) DO UPDATE SET ok = excluded.ok, payload = excluded.payload,
+                 fetched_at_ms = excluded.fetched_at_ms",
+            params![key, ok as i64, payload, now_ms],
+        )?;
+        Ok(())
+    }
+
+    /// (rows, payload bytes) of the TMDB cache.
+    pub fn tmdb_cache_stats(&self) -> AppResult<(i64, i64)> {
+        let conn = self.read_conn_interactive();
+        Ok(conn.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(LENGTH(payload) + LENGTH(cache_key)), 0) FROM tmdb_metadata",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?)
+    }
+
+    pub fn clear_tmdb_cache(&self) -> AppResult<usize> {
+        let conn = self.write_interactive();
+        Ok(conn.execute("DELETE FROM tmdb_metadata", [])?)
+    }
+
     /// At launch: downloads that were running or queued when the app last closed are paused.
     pub fn pause_interrupted_downloads(&self) -> AppResult<usize> {
         let conn = self.write_interactive();
@@ -5444,7 +5486,7 @@ pub fn make_m3u_vod_id(source_id: &str, stream_id: &str, url: &str) -> String {
 }
 
 /// The schema version `migrate_conn` leaves a database at. Raise it with each new migration step.
-pub const SCHEMA_VERSION: i64 = 17;
+pub const SCHEMA_VERSION: i64 = 18;
 
 /// What each migration step updates, for the start-up screen (P2-24).
 const DOWNLOAD_COLS: &str = "id, source_id, kind, item_key, ref_id, series_id, ext, title, subtitle, poster_url, \
@@ -5499,6 +5541,7 @@ pub fn migration_name(version: i64) -> &'static str {
         15 => "Search lookups",
         16 => "Guide channel matching",
         17 => "Downloads",
+        18 => "Movie details cache",
         _ => "Library",
     }
 }
@@ -6327,6 +6370,23 @@ fn migrate_conn_with(conn: &mut Connection, progress: &mut dyn FnMut(i64, &'stat
              COMMIT;",
         )?;
     }
+    if user_version < 18 {
+        let _perf = tracing::info_span!("perf.migration", version = 18u64).entered();
+        progress(18, migration_name(18));
+        // P4-15: TMDB lookups and verdicts, by versioned key (see parsers::tmdb). A cache only:
+        // not in backups, and Clear Cache empties it.
+        conn.execute_batch(
+            "BEGIN;
+             CREATE TABLE IF NOT EXISTS tmdb_metadata (
+                 cache_key TEXT PRIMARY KEY,
+                 ok INTEGER NOT NULL,
+                 payload TEXT NOT NULL,
+                 fetched_at_ms INTEGER NOT NULL
+             ) WITHOUT ROWID;
+             PRAGMA user_version = 18;
+             COMMIT;",
+        )?;
+    }
     // Needs the vault key, so it is not part of a versioned step: a key that cannot be read
     // leaves the plain text in place until the next start instead of failing the open.
     let _ = encrypt_plaintext_recording_urls(conn);
@@ -6848,6 +6908,19 @@ fn sort_vod_groups(items: &mut [(i32, VodTitle)], sort_by: &str) {
             (y.is_none(), y.unwrap_or(i32::MAX), *ord)
         }),
         _ => items.sort_by_key(|(ord, _)| *ord),
+    }
+}
+
+/// P4-15: the TMDB lookups' cache is the `tmdb_metadata` table.
+impl crate::parsers::tmdb::MetaCache for Database {
+    fn get(&self, key: &str) -> Option<(bool, String)> {
+        self.get_tmdb_cache(key, chrono::Utc::now().timestamp_millis()).ok().flatten()
+    }
+
+    fn put(&self, key: &str, ok: bool, payload: &str) {
+        if let Err(e) = self.put_tmdb_cache(key, ok, payload, chrono::Utc::now().timestamp_millis()) {
+            tracing::warn!("TMDB cache write failed: {e}");
+        }
     }
 }
 
@@ -8356,7 +8429,10 @@ mod tests {
         assert_eq!(pending_migration(&path).unwrap(), Some(13), "the check does not migrate");
         let mut seen = Vec::new();
         drop(Database::open_with_progress(&path, &mut |v, name| seen.push((v, name))).unwrap());
-        assert_eq!(seen, vec![(14, "Search"), (15, "Search lookups"), (16, "Guide channel matching"), (17, "Downloads")]);
+        assert_eq!(
+            seen,
+            vec![(14, "Search"), (15, "Search lookups"), (16, "Guide channel matching"), (17, "Downloads"), (18, "Movie details cache")]
+        );
         assert_eq!(pending_migration(&path).unwrap(), None);
         let v: i64 = Connection::open(&path).unwrap().query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
         assert_eq!(v, SCHEMA_VERSION);
@@ -9868,6 +9944,28 @@ mod tests {
         assert_eq!(lost(&db), ["s1:2"]);
         // The match does not take Sport Two's own programmes away from search.
         assert!(db.unified_search("extra", &[], now, 20).unwrap().programs.iter().any(|h| h.channel_id == "s1:2"));
+    }
+
+    /// P4-15: TMDB rows expire by verdict: a match after 30 days, no match after 7.
+    #[test]
+    fn tmdb_cache_rows_expire_by_verdict() {
+        let dir = std::env::temp_dir().join(format!("echostream-p415-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Database::open(&dir.join("db.sqlite")).unwrap();
+        let day = 24 * 3600 * 1000;
+        db.put_tmdb_cache("v1|movie|id:1|en-US", true, "{}", 0).unwrap();
+        db.put_tmdb_cache("v1|movie|q:x|y:|en-US", false, "", 0).unwrap();
+        assert_eq!(db.get_tmdb_cache("v1|movie|id:1|en-US", 29 * day).unwrap(), Some((true, "{}".into())));
+        assert_eq!(db.get_tmdb_cache("v1|movie|id:1|en-US", 30 * day).unwrap(), None);
+        assert_eq!(db.get_tmdb_cache("v1|movie|q:x|y:|en-US", 6 * day).unwrap(), Some((false, String::new())));
+        assert_eq!(db.get_tmdb_cache("v1|movie|q:x|y:|en-US", 7 * day).unwrap(), None);
+        db.put_tmdb_cache("v1|movie|q:x|y:|en-US", true, "11", 7 * day).unwrap();
+        assert_eq!(db.get_tmdb_cache("v1|movie|q:x|y:|en-US", 8 * day).unwrap(), Some((true, "11".into())), "replaced");
+        assert_eq!(db.tmdb_cache_stats().unwrap().0, 2);
+        assert_eq!(db.clear_tmdb_cache().unwrap(), 2);
+        assert_eq!(db.tmdb_cache_stats().unwrap(), (0, 0));
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// P4-11: the queue's state changes are single statements, and a launch pauses what ran.

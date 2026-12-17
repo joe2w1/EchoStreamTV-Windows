@@ -3,6 +3,11 @@ import { listen, UnlistenFn } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import type {
   AudioDeviceInfo,
+  TmdbCacheStats,
+  TmdbEnrichOutcome,
+  TmdbEnrichRequest,
+  TmdbSettingsInput,
+  TmdbSettingsView,
   DownloadItem,
   DownloadProgress,
   EnqueueDownloadInput,
@@ -356,6 +361,14 @@ export const api = {
     invoke<ExternalStatus>("play_external", { player, resume }),
   externalPlayerStatus: () => invoke<ExternalStatus>("external_player_status"),
   closeExternalPlayer: () => invoke<ExternalStatus>("close_external_player"),
+
+  // TMDB details (P4-15)
+  getTmdbSettings: () => invoke<TmdbSettingsView>("get_tmdb_settings"),
+  saveTmdbSettings: (input: TmdbSettingsInput) => invoke<TmdbSettingsView>("save_tmdb_settings", { input }),
+  checkTmdbKey: (apiKey: string | null) => invoke<string>("check_tmdb_key", { apiKey }),
+  tmdbCacheStats: () => invoke<TmdbCacheStats>("tmdb_cache_stats"),
+  clearTmdbCache: () => invoke<number>("clear_tmdb_cache"),
+  tmdbEnrich: (request: TmdbEnrichRequest) => invoke<TmdbEnrichOutcome>("tmdb_enrich", { request }),
 
   // Downloads (P4-11)
   listDownloads: () => invoke<DownloadItem[]>("list_downloads"),
