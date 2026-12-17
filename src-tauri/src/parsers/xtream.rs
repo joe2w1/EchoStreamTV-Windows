@@ -1368,7 +1368,22 @@ pub fn parse_movie_detail_json(vod_id: &str, json: &Value) -> VodMovieDetail {
         country: value_as_str(info.get("country")),
         backdrop: extract_backdrop(info),
         release_date,
+        tmdb_id: tmdb_id_of(&[info, movie_data]),
     }
+}
+
+/// A provider's TMDB id (`tmdb_id` or `tmdb`, number or text), when it is a plain number.
+fn tmdb_id_of(objs: &[&Value]) -> String {
+    for o in objs {
+        for k in ["tmdb_id", "tmdb"] {
+            let v = value_as_str(o.get(k));
+            let v = v.trim();
+            if !v.is_empty() && v.len() <= 10 && v.bytes().all(|b| b.is_ascii_digit()) && v != "0" {
+                return v.to_string();
+            }
+        }
+    }
+    String::new()
 }
 
 pub async fn fetch_movie_detail(
@@ -1492,6 +1507,7 @@ pub fn parse_series_detail_json(series_id: &str, json: &Value) -> VodSeriesDetai
         backdrop: extract_backdrop(info),
         episode_run_time: value_as_i64(info.get("episode_run_time")).unwrap_or(0) as i32,
         release_date,
+        tmdb_id: tmdb_id_of(&[info]),
     }
 }
 

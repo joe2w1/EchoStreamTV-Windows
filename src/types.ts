@@ -279,6 +279,8 @@ export interface VodMovieDetail {
   country: string;
   backdrop: string;
   releaseDate: string;
+  /** The provider's TMDB id, digits only (P4-15). */
+  tmdbId?: string;
 }
 
 export interface VodEpisode {
@@ -312,6 +314,74 @@ export interface VodSeriesDetail {
   episodeRunTime: number;
   releaseDate: string;
   seasons: VodSeason[];
+  tmdbId?: string;
+}
+
+// ---- TMDB details (P4-15) ----
+
+export interface TmdbPerson {
+  name: string;
+  /** The character, or "Director" / "Creator". */
+  role: string;
+  profileUrl: string;
+}
+
+export interface TmdbInfo {
+  tmdbId: number;
+  media: "movie" | "tv";
+  title: string;
+  originalTitle: string;
+  overview: string;
+  tagline: string;
+  year: number;
+  releaseDate: string;
+  runtimeMin: number;
+  genres: string[];
+  voteAverage: number;
+  voteCount: number;
+  backdropUrl: string;
+  posterUrl: string;
+  cast: TmdbPerson[];
+  directors: TmdbPerson[];
+  status: string;
+  pageUrl: string;
+}
+
+export interface TmdbEnrichRequest {
+  kind: "movie" | "series";
+  title: string;
+  originalTitle: string;
+  year: number | null;
+  tmdbId: string;
+}
+
+export interface TmdbEnrichOutcome {
+  info: TmdbInfo | null;
+  fromCache: boolean;
+  /** Why there is no info: "off", "No confident TMDB match", a pause or an outage. */
+  note: string;
+  requests: number;
+  ms: number;
+}
+
+export interface TmdbSettingsView {
+  enabled: boolean;
+  language: string;
+  hasKey: boolean;
+  pausedSec: number;
+  attribution: string;
+}
+
+export interface TmdbSettingsInput {
+  enabled: boolean;
+  language: string;
+  /** Omitted: keep the saved key; "": remove it. */
+  apiKey?: string;
+}
+
+export interface TmdbCacheStats {
+  rows: number;
+  bytes: number;
 }
 
 /** Sent after a refresh, guide import or VOD sync commits (P2-06). */

@@ -355,6 +355,9 @@ pub struct VodMovieDetail {
     pub backdrop: String,
     #[serde(default)]
     pub release_date: String,
+    /// The TMDB id the provider gives (Xtream `tmdb_id`), digits only; a hint for P4-15.
+    #[serde(default)]
+    pub tmdb_id: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -399,6 +402,9 @@ pub struct VodSeriesDetail {
     pub episode_run_time: i32,
     #[serde(default)]
     pub release_date: String,
+    /// The TMDB id the provider gives, if any (P4-15).
+    #[serde(default)]
+    pub tmdb_id: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

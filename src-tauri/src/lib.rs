@@ -164,6 +164,7 @@ fn finish_setup(app: &AppHandle, db: Arc<Database>, installer_setup_mode: bool) 
         jobs: Arc::clone(&jobs),
         external: Arc::new(crate::player::external::ExternalPlayers::default()),
         downloads,
+        tmdb: Arc::new(crate::parsers::tmdb::TmdbClient::new()),
     });
 
     let player_for_events = Arc::clone(&player);
@@ -412,6 +413,12 @@ pub fn run() {
             commands::remove_download,
             commands::play_download,
             commands::show_download,
+            commands::get_tmdb_settings,
+            commands::save_tmdb_settings,
+            commands::check_tmdb_key,
+            commands::tmdb_cache_stats,
+            commands::clear_tmdb_cache,
+            commands::tmdb_enrich,
             commands::retry_playback,
             commands::toggle_pause,
             commands::toggle_mute,
