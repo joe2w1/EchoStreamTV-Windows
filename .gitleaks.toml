@@ -1,0 +1,35 @@
+title = "EchoStreamTV for Windows Gitleaks Configuration"
+
+[extend]
+useDefault = true
+
+# Gitleaks uses Go RE2, which has no lookarounds: placeholder values are
+# excluded via the rule allowlist below instead of a negative lookahead.
+[[rules]]
+id = "iptv-xtream-url-password"
+description = "Hardcoded IPTV / Xtream Codes URL password parameter"
+regex = '''(?i)(?:get|xmltv|player_api)\.php\?[^\s"']*username=[^\s"'&]+&password=([^\s"'&]{4,})'''
+secretGroup = 1
+tags = ["credentials", "iptv", "xtream"]
+
+[[rules.allowlists]]
+description = "Placeholders and code/template variables"
+regexTarget = "secret"
+regexes = [
+    '''(?i)^(?:YOUR_|TEST_|REDACTED|\*|\$|\{|%|<|\.\.\.|PASS(?:WORD)?$)''',
+]
+
+[allowlist]
+description = "Made-up credentials in tests and local fixtures"
+# Integration tests, the journey harness and the local fixture server use generated
+# fixture accounts that only exist on 127.0.0.1.
+paths = [
+    '''src-tauri/tests/.*''',
+    '''e2e/.*''',
+    '''scripts/fixture-server\.mjs''',
+]
+# Rust unit tests live inside the source files they test (#[cfg(test)] modules), so their
+# made-up values are listed by value instead of by path.
+regexes = [
+    '''^(?:p%26ss(?:%23123)?|s3cr3t(?:%2Bpw%2Fx|\+pw/x)?|secret[_-]pass(?:word|_99)?|hunter[0-9]|pa55|pass1)$''',
+]

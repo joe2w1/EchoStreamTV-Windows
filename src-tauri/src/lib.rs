@@ -18,6 +18,10 @@ pub mod security;
 pub mod startup;
 pub mod teardown;
 
+/// The user agent for requests that have none of their own, with the version from `Cargo.toml`
+/// (kept equal to `VERSION` by `scripts/version.mjs`).
+pub const USER_AGENT: &str = concat!("EchoStreamTV/", env!("CARGO_PKG_VERSION"));
+
 use parking_lot::RwLock;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -77,7 +81,7 @@ fn finish_setup(app: &AppHandle, db: Arc<Database>, installer_setup_mode: bool) 
     let http = Client::builder()
         .connect_timeout(Duration::from_secs(15))
         .read_timeout(Duration::from_secs(90))
-        .user_agent("EchoStreamTV/1.7.0")
+        .user_agent(USER_AGENT)
         .build()?;
 
     let window = app

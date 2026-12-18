@@ -1281,7 +1281,7 @@ impl PlayerManager {
         let ua = if !target.user_agent.trim().is_empty() {
             target.user_agent.trim()
         } else {
-            "EchoStreamTV/1.7.0"
+            crate::USER_AGENT
         };
         let _ = mpv.set_property_string("user-agent", ua);
         let _ = mpv.set_property_string("referrer", target.referrer.trim());
@@ -3145,7 +3145,7 @@ impl PlayerManager {
         let ua = if !user_agent.trim().is_empty() {
             user_agent.trim()
         } else {
-            "EchoStreamTV/1.7.0"
+            crate::USER_AGENT
         };
         let _ = mpv.set_property_string("user-agent", ua);
         let _ = mpv.set_property_string("referrer", referrer.trim());

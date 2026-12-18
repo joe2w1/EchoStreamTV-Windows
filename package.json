@@ -1,13 +1,15 @@
 {
   "name": "echostream-tv-windows",
   "private": true,
-  "version": "1.7.0",
+  "version": "1.8.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
     "tauri": "tauri",
-    "e2e": "node e2e/journeys.mjs"
+    "e2e": "node e2e/journeys.mjs",
+    "version:check": "node scripts/version.mjs check",
+    "version:set": "node scripts/version.mjs set"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.2.0",
