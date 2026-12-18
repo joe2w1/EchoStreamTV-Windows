@@ -86,6 +86,7 @@ EchoStreamTV-Windows/
 ├── e2e/                     # Performance journeys and their per-machine baselines
 ├── scripts/                 # build-installer.ps1, sign-file.ps1, fetch-libmpv.ps1, bench.ps1,
 │                            # version.mjs, fixture-server.mjs, guardsweep.py
+├── specs/                   # Test vectors shared with the other EchoStreamTV apps (read by the unit tests)
 ├── docs/RELEASE_NOTES.md
 ├── .github/workflows/
 │   ├── journeys.yml         # Windows: version check, unit tests, performance journeys, benchmarks
@@ -121,7 +122,7 @@ powershell -ExecutionPolicy Bypass -File scripts\fetch-libmpv.ps1
 
 | Command | What it checks |
 |---|---|
-| `cargo test --manifest-path src-tauri/Cargo.toml` | Unit tests: parsers, database, player state, security, relay crypto |
+| `cargo test --manifest-path src-tauri/Cargo.toml` | Unit tests: parsers, database, player state, security, relay crypto, and the shared cases in [`specs/`](specs/README.md) |
 | `npm run build` | TypeScript type check and the production bundle |
 | `npm run e2e` | Performance journeys on synthetic catalogues (launch, group open, zap, search, guide refresh, VOD), compared with this machine's baseline and the budgets. Needs a `perf-fixtures` build; the steps are at the top of [`e2e/journeys.mjs`](e2e/journeys.mjs) |
 | `scripts\bench.ps1` | Criterion benchmarks (parsers, database, search), compared with the stored baseline |
