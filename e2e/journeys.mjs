@@ -603,6 +603,8 @@ const journeys = [
   ["epg-refresh", (a, s) => journeyEpgRefresh(a, s)],
 ];
 
+// This run's own output and diagnostics only.
+for (const f of [APP_OUTPUT, "launch-diagnostics.txt", "launch-failure.png"]) fs.rmSync(path.resolve(RESULTS_DIR, f), { force: true });
 const profile = fs.mkdtempSync(path.join(os.tmpdir(), "echostream-e2e-"));
 const key = crypto.randomBytes(32).toString("hex");
 const failures = [];
