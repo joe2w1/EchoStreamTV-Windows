@@ -46,6 +46,20 @@ foreach ($key in "HKLM:\SOFTWARE\WOW6432Node\$client", "HKLM:\SOFTWARE\$client",
 if (-not $found) { Write-Output "WebView2 runtime: not found in the registry" }
 $edge = Get-ChildItem 'C:\Program Files (x86)\Microsoft\EdgeWebView\Application' -Directory -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name
 if ($edge) { Write-Output "EdgeWebView folders: $($edge -join ', ')" }
+# Policies that can change what WebView2 accepts (remote debugging, extra browser arguments).
+$policies = foreach ($root in 'HKLM:\SOFTWARE\Policies\Microsoft\Edge', 'HKCU:\SOFTWARE\Policies\Microsoft\Edge') {
+  Get-ChildItem $root -Recurse -ErrorAction SilentlyContinue | ForEach-Object { $_.PSPath } | Select-Object -First 20
+  if (Test-Path $root) { $root }
+}
+foreach ($key in ($policies | Select-Object -Unique)) {
+  $props = Get-ItemProperty -Path $key -ErrorAction SilentlyContinue
+  $names = $props.PSObject.Properties | Where-Object { $_.Name -notlike 'PS*' } | ForEach-Object { "$($_.Name)=$($_.Value)" }
+  Write-Output "Edge policy $(Split-Path $key -NoQualifier): $($names -join '; ')"
+}
+if (-not $policies) { Write-Output "Edge policies: none" }
+# Ports nobody can listen on (Hyper-V and WinNAT reserve ranges).
+$excluded = netsh interface ipv4 show excludedportrange protocol=tcp | Where-Object { $_ -match '^\s*\d+\s+\d+' } | ForEach-Object { ($_.Trim() -split '\s+')[0..1] -join '-' }
+Write-Output "excluded TCP ports: $(if ($excluded) { $excluded -join ', ' } else { 'none' })"
 
 $session = (Get-Process -Id $PID).SessionId
 Write-Output "session: $session, interactive: $([Environment]::UserInteractive), user: $env:USERNAME"

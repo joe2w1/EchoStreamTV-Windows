@@ -82,6 +82,8 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: journeys-and-benches
+          # e2e/.results is a dot-folder, which upload-artifact skips unless told otherwise.
+          include-hidden-files: true
           path: |
             e2e/.results/
             src-tauri/target/bench-latest.json

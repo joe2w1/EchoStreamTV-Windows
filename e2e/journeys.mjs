@@ -19,7 +19,9 @@
 // (default e2e/.fixtures), --size S|M (default M), --only launch,group-open,... ,
 // --update-baseline (record this machine's values; they only tighten unless --reset, which
 // records this run's values afresh),
-// --keep-profile, --cdp-port <n> (default 9340), --fixture-port <n> (default 8791),
+// --keep-profile, --cdp-port <n> (default 0: the WebView picks a free port and names it in its
+// DevToolsActivePort file; a fixed port can be refused, as 9340 was on a GitHub runner),
+// --fixture-port <n> (default 8791),
 // --connect-timeout <s> (default 90), --baseline <file> (default e2e/journey-baselines.json).
 //
 // The app's console output goes to e2e/.results/app-output.log. When its WebView never offers a
@@ -51,7 +53,7 @@ const EXE = path.resolve(opt("exe", path.join(repo, "src-tauri", "target", "rele
 const FIXTURES = path.resolve(opt("fixtures", path.join(repo, "e2e", ".fixtures")));
 const SIZE = opt("size", "M");
 const ONLY = opt("only", "") ? new Set(opt("only", "").split(",")) : null;
-const CDP_PORT = Number(opt("cdp-port", "9340"));
+const CDP_PORT = Number(opt("cdp-port", "0"));
 const FIXTURE_PORT = Number(opt("fixture-port", "8791"));
 const BASELINE_PATH = path.resolve(opt("baseline", path.join(repo, "e2e", "journey-baselines.json")));
 const RESULTS_DIR = path.join(repo, "e2e", ".results");
@@ -179,13 +181,27 @@ class App {
       throw new Error(`${e.message} (${report})`);
     }
   }
+  /** The DevTools port: the fixed one, or the one the WebView wrote to DevToolsActivePort. */
+  activePort() {
+    if (CDP_PORT) return CDP_PORT;
+    for (const dir of [path.join(this.profile, "EBWebView"), path.join(this.profile, "EBWebView", "EBWebView")]) {
+      try {
+        const port = Number(fs.readFileSync(path.join(dir, "DevToolsActivePort"), "utf8").split(/\r?\n/)[0]);
+        if (port > 0) return port;
+      } catch {}
+    }
+    return 0;
+  }
   async connect(timeoutMs) {
     const until = Date.now() + timeoutMs;
     let target;
     while (Date.now() < until && !target && this.exitCode === undefined && !this.startError) {
+      this.port = this.activePort();
       try {
-        const list = await (await fetch(`http://127.0.0.1:${CDP_PORT}/json/list`)).json();
-        target = list.find((t) => t.type === "page");
+        if (this.port) {
+          const list = await (await fetch(`http://127.0.0.1:${this.port}/json/list`)).json();
+          target = list.find((t) => t.type === "page");
+        }
       } catch {}
       if (!target) await sleep(200);
     }
@@ -222,14 +238,18 @@ class App {
     else summary = `the app was still running after ${secs} s`;
     lines.push(summary);
     if (this.exitCode === undefined && this.proc?.pid) {
+      // The WebView2 browser process is the app's child: its command line shows whether the
+      // remote-debugging flag reached it.
       const ps = spawnSync("powershell", ["-NoProfile", "-Command",
         `Get-Process -Id ${this.proc.pid} -ErrorAction SilentlyContinue | ForEach-Object { "window title: '$($_.MainWindowTitle)', responding: $($_.Responding), memory: $([int]($_.WorkingSet64/1MB)) MB" }; ` +
-        `Get-CimInstance Win32_Process | Where-Object { $_.Name -match '^msedgewebview2' -or $_.ParentProcessId -eq ${this.proc.pid} } | ForEach-Object { "process: $($_.Name) $($_.ProcessId) parent $($_.ParentProcessId)" }`], { encoding: "utf8" });
-      lines.push((ps.stdout || "").trim() || "(no process details)");
+        `Get-CimInstance Win32_Process -Filter "ParentProcessId = ${this.proc.pid}" | ForEach-Object { "child: $($_.Name) $($_.ProcessId)"; "  command line: $($_.CommandLine)" }`], { encoding: "utf8" });
+      lines.push(((ps.stdout || "").trim() || "(no process details)").replace(/(command line: .{0,1500}).*/g, "$1"));
     }
+    lines.push(CDP_PORT ? `DevTools port: ${CDP_PORT} (fixed)` : `DevTools port: ${this.port || "none: no DevToolsActivePort file in the profile"}`);
     for (const p of ["json/version", "json/list"]) {
+      if (!this.port) break;
       try {
-        const r = await fetch(`http://127.0.0.1:${CDP_PORT}/${p}`, { signal: AbortSignal.timeout(3000) });
+        const r = await fetch(`http://127.0.0.1:${this.port}/${p}`, { signal: AbortSignal.timeout(3000) });
         lines.push(`DevTools /${p}: HTTP ${r.status} ${(await r.text()).replace(/\s+/g, " ").slice(0, 400)}`);
       } catch (e) {
         lines.push(`DevTools /${p}: no answer (${e.cause?.code || e.name})`);
@@ -262,7 +282,8 @@ class App {
     lines.push((shot.stdout || "").trim() || `screenshot failed: ${(shot.stderr || "").trim().slice(0, 200)}`);
     fs.mkdirSync(RESULTS_DIR, { recursive: true });
     fs.writeFileSync(path.join(RESULTS_DIR, "launch-diagnostics.txt"), lines.join("\n") + "\n");
-    for (const l of lines.slice(3, 12)) log("  " + l);
+    // All of it in the log too: the artifact is a second copy.
+    for (const l of lines.slice(3)) log("  " + l);
     return `${summary}; details in e2e/.results/launch-diagnostics.txt`;
   }
   send(method, params = {}) {
