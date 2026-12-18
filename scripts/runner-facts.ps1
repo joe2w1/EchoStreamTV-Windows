@@ -62,7 +62,8 @@ $excluded = netsh interface ipv4 show excludedportrange protocol=tcp | Where-Obj
 Write-Output "excluded TCP ports: $(if ($excluded) { $excluded -join ', ' } else { 'none' })"
 
 $session = (Get-Process -Id $PID).SessionId
-Write-Output "session: $session, interactive: $([Environment]::UserInteractive), user: $env:USERNAME"
+$elevated = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+Write-Output "session: $session, interactive: $([Environment]::UserInteractive), user: $env:USERNAME, elevated: $elevated"
 $explorer = @(Get-Process explorer -ErrorAction SilentlyContinue | ForEach-Object { $_.SessionId })
 Write-Output "explorer.exe sessions: $(if ($explorer.Count) { $explorer -join ', ' } else { 'none' })"
 try {

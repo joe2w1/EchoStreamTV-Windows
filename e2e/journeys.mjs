@@ -21,6 +21,9 @@
 // records this run's values afresh),
 // --keep-profile, --cdp-port <n> (default 0: the WebView picks a free port and names it in its
 // DevToolsActivePort file; a fixed port can be refused, as 9340 was on a GitHub runner),
+// --cdp-from-policy (the DevTools flag comes from the machine's WebView2 policy, not from
+// WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS, which WebView2 ignores when the app runs elevated, as
+// it does on a GitHub runner; the journeys workflow sets that policy),
 // --fixture-port <n> (default 8791),
 // --connect-timeout <s> (default 90), --baseline <file> (default e2e/journey-baselines.json).
 //
@@ -54,6 +57,7 @@ const FIXTURES = path.resolve(opt("fixtures", path.join(repo, "e2e", ".fixtures"
 const SIZE = opt("size", "M");
 const ONLY = opt("only", "") ? new Set(opt("only", "").split(",")) : null;
 const CDP_PORT = Number(opt("cdp-port", "0"));
+const CDP_FROM_POLICY = flag("cdp-from-policy");
 const FIXTURE_PORT = Number(opt("fixture-port", "8791"));
 const BASELINE_PATH = path.resolve(opt("baseline", path.join(repo, "e2e", "journey-baselines.json")));
 const RESULTS_DIR = path.join(repo, "e2e", ".results");
@@ -161,7 +165,7 @@ class App {
       ...process.env,
       LOCALAPPDATA: this.profile,
       WEBVIEW2_USER_DATA_FOLDER: path.join(this.profile, "EBWebView"),
-      WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${CDP_PORT}`,
+      ...(CDP_FROM_POLICY ? {} : { WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${CDP_PORT}` }),
       ECHO_PERF: "1",
       ECHOSTREAM_EPHEMERAL_DB_KEY: this.key,
     };
@@ -243,7 +247,12 @@ class App {
       const ps = spawnSync("powershell", ["-NoProfile", "-Command",
         `Get-Process -Id ${this.proc.pid} -ErrorAction SilentlyContinue | ForEach-Object { "window title: '$($_.MainWindowTitle)', responding: $($_.Responding), memory: $([int]($_.WorkingSet64/1MB)) MB" }; ` +
         `Get-CimInstance Win32_Process -Filter "ParentProcessId = ${this.proc.pid}" | ForEach-Object { "child: $($_.Name) $($_.ProcessId)"; "  command line: $($_.CommandLine)" }`], { encoding: "utf8" });
-      lines.push(((ps.stdout || "").trim() || "(no process details)").replace(/(command line: .{0,1500}).*/g, "$1"));
+      const details = (ps.stdout || "").trim();
+      lines.push((details || "(no process details)").replace(/(command line: .{0,1500}).*/g, "$1"));
+      if (/msedgewebview2/i.test(details) && !details.includes("--remote-debugging-port"))
+        lines.push("the WebView's command line has no --remote-debugging-port. WebView2 ignores WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS " +
+          "when the app runs elevated, and --cdp-from-policy leaves it out; the flag then has to come from the HKLM WebView2 " +
+          "AdditionalBrowserArguments policy, which the journeys workflow sets");
     }
     lines.push(CDP_PORT ? `DevTools port: ${CDP_PORT} (fixed)` : `DevTools port: ${this.port || "none: no DevToolsActivePort file in the profile"}`);
     for (const p of ["json/version", "json/list"]) {

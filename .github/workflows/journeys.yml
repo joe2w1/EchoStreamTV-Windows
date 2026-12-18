@@ -60,8 +60,20 @@ jobs:
       - name: Generate the M fixtures
         run: cargo run --profile bench --features perf-fixtures --manifest-path src-tauri/Cargo.toml --example gen_fixtures -- M e2e/.fixtures
 
+      # The runner runs the app elevated, and an elevated app's WebView ignores the
+      # WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS the harness sets: it never opened a DevTools port here.
+      # WebView2 still honours the machine's (HKLM) policy, so the flag goes there, on this
+      # throwaway runner only. The value repeats the app's own defaults in case it replaces them.
+      - name: Let the journeys' WebView open a DevTools port
+        shell: pwsh
+        run: |
+          $key = 'HKLM:\SOFTWARE\Policies\Microsoft\Edge\WebView2\AdditionalBrowserArguments'
+          New-Item -Path $key -Force | Out-Null
+          New-ItemProperty -Path $key -Name 'echostream-tv.exe' -PropertyType String -Force -Value '--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --autoplay-policy=no-user-gesture-required --remote-debugging-port=0' | Out-Null
+          Get-ItemProperty -Path $key | Select-Object 'echostream-tv.exe' | Format-List
+
       - name: Journeys
-        run: node e2e/journeys.mjs
+        run: node e2e/journeys.mjs --cdp-from-policy
 
       # The benches' temporary databases go to the drive with the most free space: a runner ran
       # out of disk in the db bench before its WAL was capped (WalCap in benches/common).
