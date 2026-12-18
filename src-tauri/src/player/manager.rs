@@ -51,6 +51,15 @@ const SEEK_GRACE_SEC: u64 = 20;
 /// The reconnect budget resets after this long of uninterrupted progress (P1-12).
 const HEALTHY_RESET_SEC: u64 = 30;
 const AUDIO_CHECK_DELAY_SEC: u64 = 4;
+/// In timeshift, a stall this far behind live is the player's, not the stream's: playback is
+/// sought where it was rather than given up for live.
+const TIMESHIFT_EDGE_SEC: f64 = 20.0;
+/// Seeks in place for stalls in timeshift before it gives up for live; the count restarts
+/// after `HEALTHY_RESET_SEC` of progress.
+const TIMESHIFT_SEEK_RETRIES: u32 = 2;
+/// A seek in the local buffer is quick. Kept well under `HEALTHY_RESET_SEC`: a frozen picture
+/// over audio that plays on counts as progress, and a longer wait would refill the retries.
+const TIMESHIFT_SEEK_GRACE_SEC: u64 = 5;
 const NO_AUDIO_MESSAGE: &str = "No decodable audio";
 /// Multi-View tile demuxer caps, independent of the primary buffer preset (P1-06).
 const TILE_MAX_BYTES: &str = "32MiB";
@@ -417,6 +426,37 @@ fn behind_live_while_paused(shown: f64, measured: f64, elapsed: Duration) -> f64
     const MAX_LEAD_SEC: f64 = 2.5;
     let by_clock = shown + elapsed.as_secs_f64().min(2.0);
     by_clock.min(measured + MAX_LEAD_SEC).max(measured)
+}
+
+/// What a failure while timeshift plays leads to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TimeshiftRecovery {
+    /// Seek where playback is: mpv still has the buffer open, far behind live, and the buffer
+    /// is still filling.
+    SeekInPlace,
+    /// Stop timeshift and play live again.
+    BackToLive,
+}
+
+/// `file_open`: the watchdog saw the stall, and mpv still has the buffer's playlist open (an
+/// end of file or a playback error closed it). `stalled_sec`: how long playback has not moved;
+/// "behind live" grew by that much while it was stuck, so how far behind the viewer was is
+/// `behind_live_sec - stalled_sec` (a stall at the live edge reads 20-30 s behind by the time
+/// the watchdog sees it). `attempt` counts from 1.
+fn timeshift_recovery(file_open: bool, buffer_open: bool, behind_live_sec: f64, stalled_sec: f64, attempt: u32) -> TimeshiftRecovery {
+    let behind_when_stalled = behind_live_sec - stalled_sec.max(0.0);
+    if file_open && buffer_open && behind_when_stalled > TIMESHIFT_EDGE_SEC && attempt <= TIMESHIFT_SEEK_RETRIES {
+        TimeshiftRecovery::SeekInPlace
+    } else {
+        TimeshiftRecovery::BackToLive
+    }
+}
+
+/// The final 404/410 message: a channel for live, a title for a movie or episode (P1-13; it said
+/// "channel" for a movie until Sprint 13).
+fn not_found_message(is_live: bool, http_status: u16) -> String {
+    let what = if is_live { "channel" } else { "title" };
+    format!("Server says this {what} does not exist (HTTP {http_status})")
 }
 
 fn watchdog_skips(state: &str) -> bool {
@@ -2050,7 +2090,7 @@ impl PlayerManager {
                 }
 
                 if let Some(reason) = trigger_reconnect {
-                    mgr.handle_stream_failure(reason, 0);
+                    mgr.handle_playback_stall(reason);
                     continue;
                 }
             }
@@ -2105,6 +2145,13 @@ impl PlayerManager {
         if self.start_is_stale(gen) {
             return;
         }
+        // The new core cannot take timeshift up where it was: live plays, and timeshift stops
+        // instead of running on behind it (found in Sprint 10).
+        if self.telemetry.lock().timeshift_active {
+            self.push_log("Timeshift stopped for the video output restart; playing live");
+            self.stop_timeshift_internal(true);
+            self.emit_telemetry();
+        }
         if let Ok(settings) = self.db.get_playback_settings() {
             if let Some(hwnd) = self.host_pool.ensure_primary_hwnd() {
                 let _ = self.start_mpv_playback(gen, hwnd, &target, &settings);
@@ -2112,7 +2159,82 @@ impl PlayerManager {
         }
     }
 
+    /// The watchdog saw no progress, or a frozen frame: mpv still has the stream open.
+    fn handle_playback_stall(self: &Arc<Self>, reason: &str) {
+        if self.telemetry.lock().timeshift_active {
+            self.handle_timeshift_failure(reason, true);
+        } else {
+            self.handle_stream_failure(reason, 0);
+        }
+    }
+
+    /// A failure while timeshift plays. mpv has the local buffer open, so the live reconnect
+    /// must not load the channel behind timeshift's back: that left the feeder's connection
+    /// open next to live's and the "Timeshift" badge on while live played (found in Sprint 10).
+    /// Far behind live, with the buffer still filling, playback is sought where it was;
+    /// otherwise timeshift stops and live plays again.
+    fn handle_timeshift_failure(self: &Arc<Self>, reason: &str, file_open: bool) {
+        let (vo_err, attempt, stalled_sec) = {
+            let mut st = self.state.lock();
+            // The buffer's own local server, not the provider's: no failure for a breaker.
+            st.host_down = false;
+            let moved = st.last_progress_at.or(st.started_at);
+            (st.vo_error_seen, st.reconnect_attempt + 1, moved.map_or(0.0, |t| t.elapsed().as_secs_f64()))
+        };
+        if vo_err && self.vo_fallback_level.load(Ordering::SeqCst) < 2 {
+            self.trigger_vo_fallback_restart(reason);
+            return;
+        }
+        let (time_pos, behind) = {
+            let tel = self.telemetry.lock();
+            (tel.time_pos, tel.timeshift_behind_live_sec)
+        };
+        let buffer_open = self.timeshift_buffer.lock().as_ref().is_some_and(|b| !b.is_closed());
+        let mpv = self.primary_mpv.lock().as_ref().map(Arc::clone);
+        match (timeshift_recovery(file_open, buffer_open, behind, stalled_sec, attempt), mpv) {
+            (TimeshiftRecovery::SeekInPlace, Some(mpv)) => {
+                {
+                    let mut st = self.state.lock();
+                    let now = Instant::now();
+                    st.reconnect_attempt = attempt;
+                    st.started_at = Some(now);
+                    st.last_progress_at = None;
+                    st.progress_since = None;
+                    st.frozen_since = None;
+                    st.seek_grace_until = Some(now + Duration::from_secs(TIMESHIFT_SEEK_GRACE_SEC));
+                }
+                self.push_log(&format!(
+                    "{reason} in timeshift, {behind:.0}s behind live; seeking to {time_pos:.1}s to restart playback there (attempt {attempt} of {TIMESHIFT_SEEK_RETRIES})"
+                ));
+                let _ = mpv.command_async(0, &["seek", &format!("{:.1}", time_pos.max(0.0)), "absolute"]);
+            }
+            _ => {
+                self.push_log(&format!(
+                    "{reason} in timeshift ({behind:.0}s behind live, {stalled_sec:.0}s without progress); stopping timeshift and returning to live"
+                ));
+                let saved = self.timeshift_live_target.lock().take();
+                self.stop_timeshift_internal(true);
+                match saved {
+                    Some(target) => {
+                        if let Err(e) = self.play_primary(target) {
+                            self.push_log(&format!("Could not return to live: {e}"));
+                            self.fail_retryable("streamDropped", reason);
+                        }
+                    }
+                    None => {
+                        self.emit_telemetry();
+                        self.schedule_reconnect(reason);
+                    }
+                }
+            }
+        }
+    }
+
     fn handle_stream_failure(self: &Arc<Self>, reason: &str, _err_code: i32) {
+        if self.telemetry.lock().timeshift_active {
+            self.handle_timeshift_failure(reason, false);
+            return;
+        }
         let gen = self.generation.load(Ordering::SeqCst);
         let (target_opt, http_status, vo_err, has_played, refused_count, slot_retry, slot_elapsed, tls_cert_error) = {
             let mut st = self.state.lock();
@@ -2185,11 +2307,7 @@ impl PlayerManager {
                 return;
             }
             self.push_log(&format!("{reason} (HTTP {http_status}); not retrying"));
-            self.set_problem_telemetry(
-                "error",
-                "channelRefused",
-                &format!("Server says this channel does not exist (HTTP {http_status})"),
-            );
+            self.set_problem_telemetry("error", "channelRefused", &not_found_message(target.is_live, http_status));
             self.emit_telemetry();
             return;
         }
@@ -2362,7 +2480,7 @@ impl PlayerManager {
             }
         });
         if spawned.is_err() {
-            self.set_problem_telemetry("error", "channelRefused", &format!("Server says this title does not exist (HTTP {http_status})"));
+            self.set_problem_telemetry("error", "channelRefused", &not_found_message(false, http_status));
             self.emit_telemetry();
         }
     }
@@ -3714,6 +3832,29 @@ mod tests {
             mpv.set_option_string("idle", "yes").unwrap();
             mpv.initialize().unwrap();
         }
+    }
+
+    /// Sprint 10: a failure in timeshift seeks in place only where that can help; everything
+    /// else returns to live with timeshift stopped.
+    #[test]
+    fn a_timeshift_failure_seeks_in_place_only_far_behind_live_with_the_buffer_filling() {
+        use TimeshiftRecovery::*;
+        assert_eq!(timeshift_recovery(true, true, 600.0, 0.0, 1), SeekInPlace);
+        assert_eq!(timeshift_recovery(true, true, 600.0, 20.0, TIMESHIFT_SEEK_RETRIES), SeekInPlace);
+        assert_eq!(timeshift_recovery(true, true, 600.0, 0.0, TIMESHIFT_SEEK_RETRIES + 1), BackToLive, "retries spent");
+        assert_eq!(timeshift_recovery(true, true, 5.0, 0.0, 1), BackToLive, "at the live edge the stream stalled: live it is");
+        // The app test's case: 7 s behind when the picture stopped, 26 s by the time the 20 s
+        // startup watchdog saw it.
+        assert_eq!(timeshift_recovery(true, true, 26.0, 19.0, 1), BackToLive, "behind live grew while stuck");
+        assert_eq!(timeshift_recovery(true, true, 62.0, 10.0, 1), SeekInPlace, "a frozen picture over moving audio");
+        assert_eq!(timeshift_recovery(true, false, 600.0, 0.0, 1), BackToLive, "the buffer ended or failed");
+        assert_eq!(timeshift_recovery(false, true, 600.0, 0.0, 1), BackToLive, "mpv closed the file (end of file, error)");
+    }
+
+    #[test]
+    fn the_not_found_message_names_a_channel_or_a_title() {
+        assert_eq!(not_found_message(true, 404), "Server says this channel does not exist (HTTP 404)");
+        assert_eq!(not_found_message(false, 410), "Server says this title does not exist (HTTP 410)");
     }
 
     #[test]
