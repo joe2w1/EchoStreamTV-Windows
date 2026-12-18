@@ -1,9 +1,11 @@
 pub mod backup;
 pub mod catchup;
 pub mod cleanup;
+pub mod compression;
 pub mod language_names;
 pub mod m3u;
 pub mod search;
+pub mod tmdb;
 pub mod vod_languages;
 pub mod xmltv;
 pub mod xtream;

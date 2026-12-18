@@ -2,7 +2,15 @@ import logoHorizontal from "../assets/logo-horizontal.png";
 import { api } from "../api/tauri";
 import { defaultKeybindings, formatKeyCode, SHORTCUT_DEFS } from "../state/shortcuts";
 import { SettingsTab, store } from "../state/store";
-import type { CatalogStats, ChannelItem, RecordingItem, RepeatRule } from "../types";
+import type {
+  CatalogStats,
+  ChannelItem,
+  ExternalPlayerSettings,
+  ExternalPlayersFound,
+  RecordingItem,
+  RepeatRule,
+} from "../types";
+import { externalPlayersFound, refreshExternalPlayers } from "../state/externalPlayer";
 import { expiryBadgeText, shouldWarnExpiry } from "../utils/accountExpiry";
 import { clear, el, formatTime, showToast } from "../utils/dom";
 import { isCancelledError, renderJobsPanel } from "../state/jobs";
@@ -11,6 +19,7 @@ import { openAddAccountModal, openEditSourceModal } from "./AccountModal";
 import { confirmDialog } from "./Dialog";
 import { promptParentalPin, promptPinEntryModal } from "./PinModal";
 import { openRemoteEditModal } from "./RemoteEditModal";
+import { TMDB_ATTRIBUTION } from "../utils/tmdb";
 
 /**
  * P4-06: padding before and after (minutes) and the repeat rule of a scheduled recording; while
@@ -198,10 +207,11 @@ export function createSettingsDrawer(): HTMLElement {
   };
 
   const buildDiagnosticsText = async (): Promise<string> => {
-    const [lines, stats, logPath] = await Promise.all([
+    const [lines, stats, logPath, report] = await Promise.all([
       api.getPlayerLogs().catch(() => [] as string[]),
       api.getCatalogStats().catch(() => null),
       api.getPlaybackLogPath().catch(() => ""),
+      api.getPlaybackReport().catch(() => ""),
     ]);
     const headerLines = [
       "=== EchoStreamTV Diagnostics ===",
@@ -215,6 +225,7 @@ export function createSettingsDrawer(): HTMLElement {
         `Data Directory: ${stats.dataDir}`
       );
     }
+    if (report) headerLines.push("", "=== Playback Report ===", report);
     headerLines.push("", "=== Scrubbed Playback Logs ===", lines.length ? lines.join("\n") : "No logs recorded yet.");
     return headerLines.join("\n");
   };
@@ -399,6 +410,105 @@ export function createSettingsDrawer(): HTMLElement {
       card.append(top, btns);
       body.appendChild(card);
     }
+    body.appendChild(buildTmdbCard());
+  };
+
+  /** P4-15: opt-in TMDB details for movies and series, with the user's own key. */
+  const buildTmdbCard = (): HTMLElement => {
+    const card = el("div", "setting-card tmdb-settings");
+    card.appendChild(el("h4", undefined, "Movie & Series Details (TMDB)"));
+    card.appendChild(
+      el(
+        "p",
+        "panel-subtitle",
+        "Adds backdrops, cast and synopses from TMDB (themoviedb.org) to On-Demand details. When on, the title of each movie or series you open is sent to TMDB. Needs your own free TMDB API key or read access token.",
+      ),
+    );
+    const onRow = el("label", "setting-row");
+    onRow.appendChild(el("span", undefined, "Look Up Details on TMDB"));
+    const onChk = el("input") as HTMLInputElement;
+    onChk.type = "checkbox";
+    onChk.className = "tmdb-enabled";
+    onRow.appendChild(onChk);
+    const keyIn = el("input", "input-field tmdb-key") as HTMLInputElement;
+    keyIn.type = "password";
+    keyIn.autocomplete = "off";
+    keyIn.spellcheck = false;
+    keyIn.style.width = "100%";
+    const keyRow = el("label", "setting-row");
+    keyRow.append(el("span", undefined, "API Key"), keyIn);
+    const langIn = el("input", "input-field tmdb-language") as HTMLInputElement;
+    langIn.style.width = "90px";
+    langIn.placeholder = "en-US";
+    const langRow = el("label", "setting-row");
+    langRow.append(el("span", undefined, "Language"), langIn);
+    const status = el("p", "panel-subtitle tmdb-status", "");
+    const actions = el("div", "transport-controls");
+    actions.style.flexWrap = "wrap";
+    const saveBtn = el("button", "btn-glass tmdb-save", "Save");
+    const checkBtn = el("button", "btn-glass tmdb-check", "Check Key");
+    const removeBtn = el("button", "btn-glass tmdb-remove", "Remove Key");
+    const clearBtn = el("button", "btn-glass tmdb-clear", "Clear Cache");
+    actions.append(saveBtn, checkBtn, removeBtn, clearBtn);
+    card.append(onRow, keyRow, langRow, status, actions, el("p", "panel-subtitle tmdb-credit", TMDB_ATTRIBUTION));
+
+    let hasKey = false;
+    const showView = (v: { enabled: boolean; language: string; hasKey: boolean; pausedSec: number }) => {
+      hasKey = v.hasKey;
+      onChk.checked = v.enabled;
+      langIn.value = v.language;
+      keyIn.value = "";
+      keyIn.placeholder = v.hasKey ? "A key is saved (type to replace it)" : "TMDB API key or read access token";
+      removeBtn.disabled = !v.hasKey;
+      const paused = v.pausedSec > 0 ? ` · TMDB asked to slow down: lookups resume in ${v.pausedSec} s` : "";
+      void api.tmdbCacheStats().then((c) => {
+        status.textContent = `${v.enabled ? (v.hasKey ? "On" : "On, but no key is saved") : "Off"} · Cache: ${c.rows} entries (${Math.ceil(c.bytes / 1024)} KB)${paused}`;
+      });
+    };
+    void api.getTmdbSettings().then(showView);
+    const run = async (btn: HTMLButtonElement, fn: () => Promise<void>) => {
+      btn.disabled = true;
+      try {
+        await fn();
+      } catch (err) {
+        showToast(`${err}`, "error");
+      } finally {
+        btn.disabled = false;
+        removeBtn.disabled = !hasKey;
+      }
+    };
+    saveBtn.onclick = () =>
+      void run(saveBtn, async () => {
+        const typed = keyIn.value.trim();
+        if (onChk.checked && !typed && !hasKey) {
+          showToast("Enter your TMDB API key to turn this on", "warn");
+          return;
+        }
+        const v = await api.saveTmdbSettings({
+          enabled: onChk.checked,
+          language: langIn.value.trim() || "en-US",
+          ...(typed ? { apiKey: typed } : {}),
+        });
+        showView(v);
+        showToast(v.enabled ? "TMDB details on" : "TMDB details off", "ok");
+      });
+    checkBtn.onclick = () =>
+      void run(checkBtn, async () => {
+        showToast(await api.checkTmdbKey(keyIn.value.trim() || null), "ok");
+      });
+    removeBtn.onclick = () =>
+      void run(removeBtn, async () => {
+        const v = await api.saveTmdbSettings({ enabled: false, language: langIn.value.trim() || "en-US", apiKey: "" });
+        showView(v);
+        showToast("TMDB key removed; details off", "ok");
+      });
+    clearBtn.onclick = () =>
+      void run(clearBtn, async () => {
+        const n = await api.clearTmdbCache();
+        showView(await api.getTmdbSettings());
+        showToast(`TMDB cache cleared (${n} entries)`, "ok");
+      });
+    return card;
   };
 
   const renderPlaybackTab = () => {
@@ -749,6 +859,65 @@ export function createSettingsDrawer(): HTMLElement {
     inactivityRow.appendChild(inactivitySel);
     sleepCard.appendChild(inactivityRow);
 
+    // External player (P4-10): where mpv and VLC are, and which one a handoff uses.
+    const extCard = el("div", "setting-card");
+    extCard.appendChild(el("h4", undefined, "External Player"));
+    const extNote = el("p", "panel-subtitle", "Looking for mpv and VLC…");
+    const extPref = el("select", "input-field") as HTMLSelectElement;
+    extPref.style.width = "210px";
+    for (const [v, l] of [
+      ["auto", "Auto (mpv, else VLC)"],
+      ["mpv", "mpv"],
+      ["vlc", "VLC"],
+    ]) {
+      const opt = el("option", undefined, l) as HTMLOptionElement;
+      opt.value = v;
+      extPref.appendChild(opt);
+    }
+    const prefRow = el("div", "setting-row");
+    prefRow.append(el("span", undefined, "Open Streams In"), extPref);
+    const pathInput = (placeholder: string) => {
+      const i = el("input", "input-field") as HTMLInputElement;
+      i.placeholder = placeholder;
+      i.spellcheck = false;
+      i.style.width = "100%";
+      return i;
+    };
+    const mpvPath = pathInput("Found automatically, or C:\\…\\mpv.exe");
+    const vlcPath = pathInput("Found automatically, or C:\\…\\vlc.exe");
+    const mpvRow = el("label", "setting-row");
+    mpvRow.append(el("span", undefined, "mpv Path"), mpvPath);
+    const vlcRow = el("label", "setting-row");
+    vlcRow.append(el("span", undefined, "VLC Path"), vlcPath);
+    const extSave = el("button", "btn-glass", "Save External Player");
+    extCard.append(prefRow, mpvRow, vlcRow, extNote, extSave);
+    const showFound = (f: ExternalPlayersFound) => {
+      extNote.textContent = `mpv: ${f.mpv ?? "not found"} · VLC: ${f.vlc ?? "not found"}`;
+    };
+    void api.getExternalPlayerSettings().then((s) => {
+      extPref.value = s.preferred;
+      mpvPath.value = s.mpvPath;
+      vlcPath.value = s.vlcPath;
+    });
+    showFound(externalPlayersFound());
+    void refreshExternalPlayers().then(showFound);
+    extSave.onclick = async () => {
+      extSave.disabled = true;
+      try {
+        await api.saveExternalPlayerSettings({
+          preferred: extPref.value as ExternalPlayerSettings["preferred"],
+          mpvPath: mpvPath.value.trim(),
+          vlcPath: vlcPath.value.trim(),
+        });
+        showFound(await refreshExternalPlayers());
+        showToast("External player saved", "ok");
+      } catch (err) {
+        showToast(`${err}`, "error");
+      } finally {
+        extSave.disabled = false;
+      }
+    };
+
     // Diagnostic Logs
     const logActions = el("div", "transport-controls");
     logActions.style.flexWrap = "wrap";
@@ -770,7 +939,7 @@ export function createSettingsDrawer(): HTMLElement {
     exportLogsBtn.onclick = () => void exportDiagnostics();
     logActions.append(logsBtn, copyLogsBtn, exportLogsBtn);
 
-    body.append(card, sleepCard, logActions, logBox);
+    body.append(card, extCard, sleepCard, logActions, logBox);
   };
 
   const renderGuideTab = () => {
@@ -1524,7 +1693,13 @@ export function createSettingsDrawer(): HTMLElement {
     exportDiagBtn.onclick = () => void exportDiagnostics();
     diagActions.append(copyDiagBtn, exportDiagBtn);
 
-    body.append(brandCard, statsCard, diagActions);
+    const creditCard = el("div", "setting-card");
+    creditCard.append(
+      el("strong", undefined, "Movie & Series Details"),
+      el("p", "panel-subtitle", `Optional details and images from TMDB (themoviedb.org). ${TMDB_ATTRIBUTION}`),
+    );
+
+    body.append(brandCard, statsCard, diagActions, creditCard);
   };
 
   // A category toggle from this drawer changes only what its rows already show (P3-05).

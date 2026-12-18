@@ -2,10 +2,12 @@ pub mod bookkeeping;
 pub mod commands;
 pub mod crash;
 pub mod db;
+pub mod downloads;
 pub mod epg_cache;
 pub mod error;
 pub mod jobs;
 pub mod models;
+pub mod net;
 pub mod parsers;
 pub mod perf;
 pub mod player;
@@ -122,12 +124,28 @@ fn finish_setup(app: &AppHandle, db: Arc<Database>, installer_setup_mode: bool) 
 
     let zap_book = crate::bookkeeping::ZapBookkeeper::start(Arc::clone(&db));
     let jobs = crate::jobs::JobManager::new();
+    // P4-11: paused at launch what the last run left running; the queue only moves when asked.
+    let downloads = crate::downloads::DownloadManager::new(Arc::clone(&db), app_data_dir()?.join("downloads"));
+    downloads.start(
+        app.clone(),
+        Arc::new(commands::DownloadResolver {
+            db: Arc::clone(&db),
+            player: Arc::clone(&player),
+            zap_book: Arc::clone(&zap_book),
+            creds_cache: Arc::clone(&creds_cache),
+        }),
+        {
+            let player = Arc::clone(&player);
+            Arc::new(move |line: &str| player.push_log(line))
+        },
+    );
     let teardown = crate::teardown::Teardown::new(
         Arc::clone(&player),
         Arc::clone(&dvr),
         Arc::clone(&db),
         Arc::clone(&zap_book),
         Arc::clone(&jobs),
+        Arc::clone(&downloads),
     );
     app.manage(Arc::clone(&teardown));
 
@@ -144,6 +162,9 @@ fn finish_setup(app: &AppHandle, db: Arc<Database>, installer_setup_mode: bool) 
         relay_sessions: Arc::new(crate::relay::RelaySessions::default()),
         zap_book,
         jobs: Arc::clone(&jobs),
+        external: Arc::new(crate::player::external::ExternalPlayers::default()),
+        downloads,
+        tmdb: Arc::new(crate::parsers::tmdb::TmdbClient::new()),
     });
 
     let player_for_events = Arc::clone(&player);
@@ -377,6 +398,29 @@ pub fn run() {
             commands::play_vod_movie,
             commands::play_vod_episode,
             commands::stop_playback,
+            commands::get_external_player_settings,
+            commands::save_external_player_settings,
+            commands::find_external_players,
+            commands::play_external,
+            commands::external_player_status,
+            commands::close_external_player,
+            commands::debug_external_seek,
+            commands::list_downloads,
+            commands::enqueue_download,
+            commands::pause_download,
+            commands::resume_download,
+            commands::cancel_download,
+            commands::remove_download,
+            commands::play_download,
+            commands::show_download,
+            commands::get_tmdb_settings,
+            commands::save_tmdb_settings,
+            commands::check_tmdb_key,
+            commands::tmdb_cache_stats,
+            commands::clear_tmdb_cache,
+            commands::tmdb_enrich,
+            commands::vod_title_sources,
+            commands::set_vod_source_pin,
             commands::retry_playback,
             commands::toggle_pause,
             commands::toggle_mute,
@@ -386,6 +430,7 @@ pub fn run() {
             commands::select_track,
             commands::get_telemetry,
             commands::get_player_logs,
+            commands::get_playback_report,
             commands::debug_force_vo_fallback,
             commands::debug_video_windows,
             commands::debug_underlay_sync,
@@ -440,6 +485,11 @@ pub fn run() {
             commands::get_catalog_stats,
             commands::export_file,
             commands::update_source_epg_url,
+            commands::list_epg_mappings,
+            commands::set_epg_mapping,
+            commands::delete_epg_mapping,
+            commands::search_epg_channels,
+            commands::refresh_source_guide,
             commands::unified_search,
             commands::reorder_channels,
             commands::list_vod_languages_cmd,

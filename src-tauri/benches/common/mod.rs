@@ -105,6 +105,30 @@ pub fn import_epg(db: &Database, xml: &PathBuf, size: gen::Size) -> usize {
     import_epg_with(db, xml, size, &keys)
 }
 
+/// The app's import of one guide URL since P4-12: `import_epg` with the guide's channels listed
+/// while parsing, the programmes written under the URL's key, and the channel list saved after.
+pub fn import_epg_listed(db: &Database, xml: &PathBuf) -> usize {
+    let keys = db.epg_channel_keys_for_source(SID).expect("channel keys");
+    let reader = BufReader::new(std::fs::File::open(xml).expect("open guide"));
+    let g = db.begin_epg_stage(SID).expect("stage");
+    let mut channels = Vec::new();
+    xmltv::parse_xmltv_feed(
+        SID,
+        "",
+        reader,
+        &keys,
+        gen::T0_MS - 7 * 86_400_000,
+        gen::T0_MS + 30 * 86_400_000,
+        5000,
+        &mut channels,
+        |batch| db.stage_epg_feed_batch(g, 7, batch),
+    )
+    .expect("parse guide");
+    let listed: Vec<(i64, xmltv::XmltvChannel)> = channels.into_iter().map(|c| (7, c)).collect();
+    db.replace_epg_channels(SID, &[], &listed).expect("channel list");
+    db.commit_epg_stage(SID, g).expect("commit guide")
+}
+
 /// `import_epg` with the given keys (`ChannelKeys::from_allowed` gives the matching before
 /// P2-23: every matching display name gets its own copy).
 pub fn import_epg_with(db: &Database, xml: &PathBuf, _size: gen::Size, keys: &xmltv::ChannelKeys) -> usize {

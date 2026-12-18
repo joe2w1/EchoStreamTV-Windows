@@ -20,7 +20,8 @@ async function pinAllows(reason: string, scope: string): Promise<boolean> {
 /** Switches to `view` (closing the settings), after the PIN when VOD is locked. */
 export async function navigateToView(view: ActiveView): Promise<boolean> {
   const s = store.get();
-  if (view === "vod" && s.activeView !== "vod" && s.display.parentalLockVod) {
+  // Downloads hold On-Demand titles: the same PIN (P4-11).
+  if ((view === "vod" || view === "downloads") && s.activeView !== view && s.display.parentalLockVod) {
     if (!(await pinAllows("On-Demand (VOD) is locked behind Parental PIN.", "vod"))) return false;
   }
   store.set({ activeView: view, drawerOpen: false });

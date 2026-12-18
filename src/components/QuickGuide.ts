@@ -5,6 +5,9 @@ import { clear, el, formatTime, showToast } from "../utils/dom";
 import { promptDialog } from "./Dialog";
 import { promptParentalPin } from "./PinModal";
 import { cachedFallback, inViewFirst, onFallback, wantFallbacks, type FallbackRequest } from "../state/epgFallbackQueue";
+import { guideKeys, guideMatchFor, programsByKey } from "../state/epgMappings";
+import { openGuideMatchDialog } from "./GuideMatchDialog";
+import { onGuideChanged } from "../state/guideChanges";
 
 const getRowHeight = () => Math.max(84, Math.round(84 * Math.max(1, store.get().display.textScale || 1)));
 const EPG_CACHE_TTL_MS = 60_000;
@@ -195,14 +198,7 @@ export function createQuickGuide(
       if (absOff > maxAbsOffsetMs) maxAbsOffsetMs = absOff;
     }
 
-    const tvgIds = Array.from(
-      new Set(
-        stale
-          .flatMap((c) => [c.tvgId, c.tvgName, c.providerName, c.displayName])
-          .map((v) => v.trim())
-          .filter(Boolean)
-      )
-    );
+    const tvgIds = Array.from(new Set(stale.flatMap((c) => guideKeys(c))));
 
     const byTvg = new Map<string, EpgProgram[]>();
     if (tvgIds.length > 0) {
@@ -234,16 +230,7 @@ export function createQuickGuide(
     };
 
     for (const ch of stale) {
-      const tvgKey = (ch.tvgId || "").trim().toLowerCase();
-      const tvgNameKey = (ch.tvgName || "").trim().toLowerCase();
-      const provKey = (ch.providerName || "").trim().toLowerCase();
-      const dispKey = (ch.displayName || "").trim().toLowerCase();
-      const chProgs =
-        (tvgKey ? byTvg.get(tvgKey) : undefined) ??
-        (tvgNameKey ? byTvg.get(tvgNameKey) : undefined) ??
-        (provKey ? byTvg.get(provKey) : undefined) ??
-        (dispKey ? byTvg.get(dispKey) : undefined) ??
-        [];
+      const chProgs = programsByKey(ch, byTvg) ?? [];
 
       if (chProgs.length > 0) {
         setEntry(ch, chProgs);
@@ -689,6 +676,9 @@ export function createQuickGuide(
         await api.saveChannelEdit({ channelRef: ch.channelRef, customName: trimmed });
       }
     });
+    addItem(guideMatchFor(ch.channelRef) ? "📺 Change Guide Match…" : "📺 Match Guide Channel…", () =>
+      openGuideMatchDialog(ch)
+    );
     addItem("👁 Hide Channel", async () => {
       store.patchChannelEdit(ch.channelRef, { isHidden: true });
       await api.saveChannelEdit({ channelRef: ch.channelRef, isHidden: true });
@@ -812,6 +802,13 @@ export function createQuickGuide(
     if (store.get().activeView !== "quick-guide") return;
     rowsStale = true;
     queueRowsDraw();
+  });
+
+  // After a guide import or a match change every row asks again; rows keep what they show until
+  // the answer arrives (P4-12).
+  onGuideChanged(() => {
+    for (const entry of nowNextCache.values()) entry.fetchedAtMs = 0;
+    if (store.get().activeView === "quick-guide") scheduleEpgRefresh();
   });
 
   store.subscribe(() => {

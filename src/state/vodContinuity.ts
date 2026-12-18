@@ -176,6 +176,24 @@ class VodContinuityManager {
     this.notify();
   }
 
+  /**
+   * P4-21: the movie playing now comes from another source's copy (its preferred one, or a
+   * fallback): its progress is saved under that copy from here on.
+   */
+  switchMovieSource(sourceId: string, vodId: string): void {
+    const s = this.session;
+    if (!s || s.kind !== "movie" || (s.sourceId === sourceId && s.streamId === vodId)) return;
+    s.sourceId = sourceId;
+    s.streamId = vodId;
+    s.itemKey = `movie:${sourceId}:${vodId}`;
+    this.notify();
+  }
+
+  /** The active session's item key, for a check that a switch took (P4-21). */
+  activeItemKey(): string | null {
+    return this.session?.itemKey ?? null;
+  }
+
   startEpisode(params: {
     sourceId: string;
     seriesId: string;
@@ -209,6 +227,24 @@ class VodContinuityManager {
     };
     this.startSaveTimer();
     this.notify();
+  }
+
+  /**
+   * The active title's resume entry at its current position, for a handoff to an external
+   * player (P4-10). Ends the session here: from now on the backend keeps the entry up to date
+   * from the external player's position.
+   */
+  handoffEntry(): VodResumeEntry | null {
+    this.cancelUpNext();
+    this.stopSaveTimer();
+    const active = this.session;
+    this.session = null;
+    this.notify();
+    if (!active) return null;
+    const t = store.get().telemetry;
+    const pos = t.timePos >= 1 ? t.timePos : Math.max(active.maxSeenPosSec, active.initialResumeSec);
+    const dur = t.duration > 0 ? t.duration : active.lastDurationSec;
+    return this.buildEntry(active, pos, dur, false);
   }
 
   async flushAndClear(): Promise<void> {
@@ -393,7 +429,20 @@ class VodContinuityManager {
     durationSec: number,
     finished: boolean,
   ): Promise<void> {
-    const entry: VodResumeEntry = {
+    try {
+      await api.saveVodResume(this.buildEntry(active, positionSec, durationSec, finished));
+    } catch {
+      // ignore background save errors
+    }
+  }
+
+  private buildEntry(
+    active: VodSession,
+    positionSec: number,
+    durationSec: number,
+    finished: boolean,
+  ): VodResumeEntry {
+    return {
       itemKey: active.itemKey,
       sourceId: active.sourceId,
       kind: active.kind,
@@ -410,11 +459,6 @@ class VodContinuityManager {
       episode: active.kind === "episode" ? active.episode.num : 0,
       updatedAtMs: Date.now(),
     };
-    try {
-      await api.saveVodResume(entry);
-    } catch {
-      // ignore background save errors
-    }
   }
 
   private async triggerUpNext(active: EpisodeSession): Promise<void> {

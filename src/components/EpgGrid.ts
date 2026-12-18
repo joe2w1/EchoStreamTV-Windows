@@ -5,6 +5,9 @@ import { clear, el, formatTime, showToast } from "../utils/dom";
 import { promptParentalPin } from "./PinModal";
 import { isCancelledError } from "../state/jobs";
 import { cachedFallback, clearFallbacks, inViewFirst, onFallback, wantFallbacks, type FallbackRequest } from "../state/epgFallbackQueue";
+import { guideKeys, programsByKey } from "../state/epgMappings";
+import { onGuideChanged } from "../state/guideChanges";
+import { startDownload } from "../state/downloads";
 
 const getRowHeight = () => Math.max(62, Math.round(62 * Math.max(1, store.get().display.textScale || 1)));
 const WINDOW_HOURS = 6;
@@ -86,7 +89,8 @@ export function createEpgGrid(onTuneChannel: (id: string) => void): HTMLElement 
   const recordBtn = el("button", "btn-glass", "⏺ Record");
   const remindBtn = el("button", "btn-glass", "🔔 Remind Me");
   const favBtn = el("button", "btn-glass", "★ Favorite");
-  synActions.append(watchBtn, catchupBtn, recordBtn, remindBtn, favBtn);
+  const downloadBtn = el("button", "btn-glass", "⬇ Download");
+  synActions.append(watchBtn, catchupBtn, recordBtn, downloadBtn, remindBtn, favBtn);
   synopsis.append(synInfo, synActions);
 
   panel.append(header, gridScroll, synopsis);
@@ -307,6 +311,38 @@ export function createEpgGrid(onTuneChannel: (id: string) => void): HTMLElement 
     }
   };
 
+  // P4-11: a programme that has ended, on a channel with catch-up, downloads from the archive.
+  downloadBtn.onclick = async () => {
+    const ch = selectedChannel;
+    const p = selectedProgram;
+    if (!ch || !p) {
+      showToast("Select a past program in the guide to download it.", "info");
+      return;
+    }
+    if (ch.catchupDays <= 0 && !ch.catchupType) {
+      showToast(`${ch.displayName} does not have Catch-Up archive.`, "info");
+      return;
+    }
+    const offsetMs = getChannelOffsetMs(ch);
+    if (p.stopUtcMs + offsetMs > Date.now()) {
+      showToast("Only a program that has ended can be downloaded.", "info");
+      return;
+    }
+    if (ch.isLocked) {
+      const ok = await promptParentalPin(`"${ch.displayName}" is locked.`, { channelId: ch.id });
+      if (!ok) return;
+    }
+    const start = new Date(p.startUtcMs + offsetMs);
+    await startDownload({
+      kind: "catchup",
+      refId: ch.id,
+      title: `${ch.displayName} · ${p.title}`,
+      subtitle: `${start.toLocaleDateString()} ${formatTime(p.startUtcMs + offsetMs)}`,
+      startUtcMs: p.startUtcMs,
+      stopUtcMs: p.stopUtcMs,
+    });
+  };
+
   recordBtn.onclick = async () => {
     const fallbackCh =
       selectedChannel ??
@@ -446,16 +482,8 @@ export function createEpgGrid(onTuneChannel: (id: string) => void): HTMLElement 
   };
 
   const getChannelPrograms = (ch: ChannelItem, endMs: number): EpgProgram[] => {
-    const tvgKey = (ch.tvgId || "").trim().toLowerCase();
-    const tvgNameKey = (ch.tvgName || "").trim().toLowerCase();
-    const provKey = (ch.providerName || "").trim().toLowerCase();
-    const dispKey = (ch.displayName || "").trim().toLowerCase();
-    const xmltv =
-      (tvgKey ? byTvg.get(tvgKey) : undefined) ??
-      (tvgNameKey ? byTvg.get(tvgNameKey) : undefined) ??
-      (provKey ? byTvg.get(provKey) : undefined) ??
-      (dispKey ? byTvg.get(dispKey) : undefined);
-    if (xmltv && xmltv.length > 0) return xmltv;
+    const xmltv = programsByKey(ch, byTvg);
+    if (xmltv) return xmltv;
     return cachedFallback({ channelId: ch.id, mode: "table", fromMs: windowStartMs, toMs: endMs }) ?? [];
   };
 
@@ -679,14 +707,7 @@ export function createEpgGrid(onTuneChannel: (id: string) => void): HTMLElement 
       if (absOff > maxAbsOffsetMs) maxAbsOffsetMs = absOff;
     }
 
-    const tvgIds = Array.from(
-      new Set(
-        visible
-          .flatMap((c) => [c.tvgId, c.tvgName, c.providerName, c.displayName])
-          .map((v) => v.trim())
-          .filter(Boolean)
-      )
-    );
+    const tvgIds = Array.from(new Set(visible.flatMap((c) => guideKeys(c))));
 
     if (tvgIds.length > 0) {
       try {
@@ -718,15 +739,7 @@ export function createEpgGrid(onTuneChannel: (id: string) => void): HTMLElement 
     for (const ch of inViewFirst(visible, firstInView)) {
       const src = sourceById.get(ch.sourceId);
       if (src?.sourceType !== "xtream") continue;
-      const tvgKey = (ch.tvgId || "").trim().toLowerCase();
-      const tvgNameKey = (ch.tvgName || "").trim().toLowerCase();
-      const provKey = (ch.providerName || "").trim().toLowerCase();
-      const dispKey = (ch.displayName || "").trim().toLowerCase();
-      const hasXmltv =
-        (tvgKey && (byTvg.get(tvgKey)?.length ?? 0) > 0) ||
-        (tvgNameKey && (byTvg.get(tvgNameKey)?.length ?? 0) > 0) ||
-        (provKey && (byTvg.get(provKey)?.length ?? 0) > 0) ||
-        (dispKey && (byTvg.get(dispKey)?.length ?? 0) > 0);
+      const hasXmltv = programsByKey(ch, byTvg) !== undefined;
       if (!hasXmltv) missingXtream.push({ channelId: ch.id, mode: "table", fromMs: startMs, toMs: endMs });
     }
     if (version === renderVersion) wantFallbacks("guide", missingXtream);
@@ -914,6 +927,12 @@ export function createEpgGrid(onTuneChannel: (id: string) => void): HTMLElement 
   }, 60_000);
 
   populateDaySelect();
+
+  // A guide import or a match change: the programmes held are dropped (P4-12).
+  onGuideChanged(() => {
+    if (store.get().activeView === "epg") void renderGrid(true);
+    else byTvg.clear();
+  });
 
   store.subscribe(() => {
     if (store.get().activeView !== "epg") return wantFallbacks("guide", []);

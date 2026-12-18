@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
+use std::sync::LazyLock;
 use parking_lot::{Mutex, MutexGuard};
 use std::time::Instant;
 
@@ -11,7 +12,7 @@ use crate::models::{
     CatalogStats, ChannelEditInput, ChannelGroup, ChannelItem, ChannelSearchHit, DisplaySettings,
     EpgProgram, EpgSearchHit, GroupSearchHit, NameCleanupConfig, PlaybackSettings, ReminderItem,
     SourceSummary, SourceType, UnifiedSearchResults, VodCategory, VodEpisode, VodLanguageCount,
-    VodMovieDetail, VodResumeEntry, VodSearchHit, VodSeason, VodSeriesDetail, VodTitle,
+    VodCopy, VodMovieDetail, VodResumeEntry, VodSearchHit, VodSeason, VodSeriesDetail, VodTitle,
     VodTitlePage, VodWatchlistEntry,
 };
 use crate::parsers::cleanup;
@@ -635,6 +636,7 @@ impl Database {
         }
         unindex_epg_source_tx(&tx, source_id)?;
         tx.execute("DELETE FROM epg_programs WHERE source_id = ?1", params![source_id])?;
+        tx.execute("DELETE FROM epg_channels WHERE source_id = ?1", params![source_id])?;
         tx.execute(
             "DELETE FROM app_settings WHERE key = ?1",
             params![crate::parsers::catchup::catchup_variant_setting_key(source_id)],
@@ -1027,7 +1029,11 @@ impl Database {
                 "UPDATE sources SET active_catalog_gen = ?2, ch_count = ?3 WHERE id = ?1",
                 params![source_id, g, n],
             )?;
-            let moved = remap_channel_ids_tx(&tx, source_id, shown_catalog, g)?;
+            let renamed = carry_m3u_title_rule_tx(&tx, source_id, shown_catalog, g)?;
+            if !renamed.is_empty() {
+                tracing::info!(source_id, channels = renamed.len(), "channel edits moved to the whole M3U titles");
+            }
+            let moved = remap_channel_ids_tx(&tx, source_id, shown_catalog, g, &renamed)?;
             if moved > 0 {
                 tracing::info!(source_id, moved, "stored channel ids moved to the new catalogue");
             }
@@ -2322,7 +2328,7 @@ impl Database {
             tx.query_row("SELECT active_epg_gen FROM sources WHERE id = ?1", params![source_id], |r| r.get(0))?;
         unindex_epg_source_tx(&tx, source_id)?;
         tx.execute("DELETE FROM epg_programs WHERE source_id = ?1", params![source_id])?;
-        insert_epg_programs_tx(&tx, gen, programs)?;
+        insert_epg_programs_tx(&tx, gen, 0, programs)?;
         tx.commit()?;
         Ok(())
     }
@@ -2355,13 +2361,201 @@ impl Database {
 
     /// Writes one batch of the import begun by `begin_epg_stage` (one transaction, P2-10).
     pub fn stage_epg_batch(&self, gen: i64, programs: &[EpgProgram]) -> AppResult<()> {
+        self.stage_epg_feed_batch(gen, 0, programs)
+    }
+
+    /// `stage_epg_batch` for one guide URL of the source, `feed` (P4-12).
+    pub fn stage_epg_feed_batch(&self, gen: i64, feed: i64, programs: &[EpgProgram]) -> AppResult<()> {
         for chunk in programs.chunks(EPG_WRITE_CHUNK) {
             let mut conn = self.write_bulk()?;
             let tx = conn.transaction()?;
-            insert_epg_programs_tx(&tx, gen, chunk)?;
+            insert_epg_programs_tx(&tx, gen, feed, chunk)?;
             tx.commit()?;
         }
         Ok(())
+    }
+
+    /// For guide URLs whose download failed in this import (P4-12): drops what they had staged
+    /// in `to_gen` and copies their programmes from the guide shown now, so they keep their
+    /// previous programmes while the source's other URLs update. Rows from before P4-12 (feed
+    /// 0) belong to the source's first URL: they are copied, as `legacy_as`, when that one
+    /// failed. Returns the programmes copied.
+    pub fn carry_epg_feeds(&self, source_id: &str, to_gen: i64, feeds: &[i64], legacy_as: Option<i64>) -> AppResult<usize> {
+        let from_gen: i64 = self
+            .read_conn()
+            .query_row("SELECT active_epg_gen FROM sources WHERE id = ?1", params![source_id], |r| r.get(0))?;
+        let mut plan: Vec<(i64, i64)> = Vec::new();
+        for f in feeds {
+            self.delete_epg_rows(source_id, to_gen, Some(*f))?;
+            plan.push((*f, *f));
+        }
+        if let Some(f) = legacy_as {
+            plan.push((0, f));
+        }
+        if from_gen == to_gen {
+            return Ok(0);
+        }
+        let mut copied = 0;
+        for (from_feed, to_feed) in plan {
+            let mut after = i64::MIN;
+            loop {
+                let rows: Vec<(i64, EpgProgram)> = {
+                    let conn = self.read_conn();
+                    let mut stmt = conn.prepare_cached(
+                        "SELECT rowid, id, source_id, channel_tvg_id, title, description, start_utc_ms, stop_utc_ms,
+                                category, episode, poster_url
+                         FROM epg_programs
+                         WHERE source_id = ?1 AND gen = ?2 AND feed = ?3 AND rowid > ?4
+                         ORDER BY rowid LIMIT ?5",
+                    )?;
+                    let rows = stmt.query_map(params![source_id, from_gen, from_feed, after, EPG_WRITE_CHUNK as i64], |r| {
+                        Ok((
+                            r.get(0)?,
+                            EpgProgram {
+                                id: r.get(1)?,
+                                source_id: r.get(2)?,
+                                channel_tvg_id: r.get(3)?,
+                                title: r.get(4)?,
+                                description: r.get(5)?,
+                                start_utc_ms: r.get(6)?,
+                                stop_utc_ms: r.get(7)?,
+                                category: r.get(8)?,
+                                episode: r.get(9)?,
+                                poster_url: r.get(10)?,
+                            },
+                        ))
+                    })?;
+                    rows.collect::<Result<_, _>>()?
+                };
+                let Some(last) = rows.last() else { break };
+                after = last.0;
+                let progs: Vec<EpgProgram> = rows.into_iter().map(|(_, p)| p).collect();
+                self.stage_epg_feed_batch(to_gen, to_feed, &progs)?;
+                copied += progs.len();
+                crate::jobs::check()?;
+            }
+        }
+        Ok(copied)
+    }
+
+    /// The channels a source's guide lists, after an import (P4-12): the rows of the guide URLs
+    /// in `kept_feeds` (failed this time) stay; every other row of the source is replaced by
+    /// `channels` (guide URL, channel).
+    pub fn replace_epg_channels(
+        &self,
+        source_id: &str,
+        kept_feeds: &[i64],
+        channels: &[(i64, crate::parsers::xmltv::XmltvChannel)],
+    ) -> AppResult<()> {
+        {
+            let mut conn = self.write_bulk()?;
+            let tx = conn.transaction()?;
+            let feeds: Vec<i64> = tx
+                .prepare("SELECT DISTINCT feed FROM epg_channels WHERE source_id = ?1")?
+                .query_map(params![source_id], |r| r.get(0))?
+                .collect::<Result<_, _>>()?;
+            for f in feeds.into_iter().filter(|f| !kept_feeds.contains(f)) {
+                tx.execute("DELETE FROM epg_channels WHERE source_id = ?1 AND feed = ?2", params![source_id, f])?;
+            }
+            tx.commit()?;
+        }
+        // In chunks, so interactive writes get the writer between them (P2-11).
+        for chunk in channels.chunks(EPG_WRITE_CHUNK) {
+            let mut conn = self.write_bulk()?;
+            let tx = conn.transaction()?;
+            {
+                let mut ins = tx.prepare_cached(
+                    "INSERT OR REPLACE INTO epg_channels (source_id, feed, xmltv_id, names, search_text)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                )?;
+                for (feed, ch) in chunk {
+                    let search_text = search::normalize(&format!("{} {}", ch.id, ch.names.join(" ")));
+                    ins.execute(params![source_id, feed, ch.id, ch.names.join("\n"), search_text.trim()])?;
+                }
+            }
+            tx.commit()?;
+        }
+        Ok(())
+    }
+
+    /// Guide channels whose id or names contain every word of `query` (accents and case
+    /// ignored), exact and prefix matches first (P4-12).
+    pub fn search_epg_channels(&self, query: &str, limit: usize) -> AppResult<Vec<crate::models::EpgChannelHit>> {
+        let q = search::normalize(query);
+        let q = q.trim();
+        let terms: Vec<&str> = q.split_whitespace().take(6).collect();
+        let mut sql = String::from(
+            "SELECT c.source_id, s.name, c.xmltv_id, c.names FROM epg_channels c JOIN sources s ON s.id = c.source_id",
+        );
+        let mut vals: Vec<rusqlite::types::Value> = Vec::new();
+        for (i, t) in terms.iter().enumerate() {
+            sql.push_str(if i == 0 { " WHERE " } else { " AND " });
+            sql.push_str("c.search_text LIKE ? ESCAPE '\\'");
+            let escaped = t.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
+            vals.push(rusqlite::types::Value::Text(format!("%{escaped}%")));
+        }
+        sql.push_str(" LIMIT 2000");
+        let conn = self.read_conn_interactive();
+        let mut stmt = conn.prepare_cached(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(vals), |r| {
+            Ok(crate::models::EpgChannelHit {
+                source_id: r.get(0)?,
+                source_name: r.get(1)?,
+                xmltv_id: r.get(2)?,
+                names: r.get::<_, String>(3)?.split('\n').filter(|n| !n.is_empty()).map(str::to_string).collect(),
+            })
+        })?;
+        let mut hits: Vec<(u8, crate::models::EpgChannelHit)> = Vec::new();
+        for r in rows {
+            let h = r?;
+            let forms: Vec<String> =
+                std::iter::once(&h.xmltv_id).chain(h.names.iter()).map(|n| search::normalize(n).trim().to_string()).collect();
+            let rank = if q.is_empty() {
+                2
+            } else if forms.iter().any(|f| f == q) {
+                0
+            } else if forms.iter().any(|f| f.starts_with(q)) {
+                1
+            } else {
+                2
+            };
+            hits.push((rank, h));
+        }
+        hits.sort_by(|(ra, a), (rb, b)| {
+            let na = a.names.first().unwrap_or(&a.xmltv_id);
+            let nb = b.names.first().unwrap_or(&b.xmltv_id);
+            ra.cmp(rb).then(na.len().cmp(&nb.len())).then_with(|| na.cmp(nb)).then_with(|| a.source_name.cmp(&b.source_name))
+        });
+        Ok(hits.into_iter().take(limit.clamp(1, 200)).map(|(_, h)| h).collect())
+    }
+
+    /// The channels matched by hand to a guide channel (P4-12).
+    pub fn list_epg_mappings(&self) -> AppResult<Vec<crate::models::EpgMapping>> {
+        let conn = self.read_conn_interactive();
+        let mut stmt = conn
+            .prepare_cached("SELECT channel_ref, epg_source_id, epg_channel_id FROM epg_channel_mappings ORDER BY channel_ref")?;
+        let rows = stmt.query_map([], |r| {
+            Ok(crate::models::EpgMapping { channel_ref: r.get(0)?, epg_source_id: r.get(1)?, epg_channel_id: r.get(2)? })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    pub fn set_epg_mapping(&self, channel_ref: &str, epg_source_id: &str, epg_channel_id: &str, now_ms: i64) -> AppResult<()> {
+        let conn = self.write_interactive();
+        conn.execute(
+            "INSERT INTO epg_channel_mappings (channel_ref, epg_source_id, epg_channel_id, epg_key, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(channel_ref) DO UPDATE SET epg_source_id = excluded.epg_source_id,
+                 epg_channel_id = excluded.epg_channel_id, epg_key = excluded.epg_key, updated_at_ms = excluded.updated_at_ms",
+            params![channel_ref, epg_source_id, epg_channel_id.trim(), guide_key(epg_channel_id), now_ms],
+        )?;
+        Ok(())
+    }
+
+    /// Whether the channel had a match.
+    pub fn delete_epg_mapping(&self, channel_ref: &str) -> AppResult<bool> {
+        let conn = self.write_interactive();
+        Ok(conn.execute("DELETE FROM epg_channel_mappings WHERE channel_ref = ?1", params![channel_ref])? > 0)
     }
 
     /// `flip_epg_stage`, then `delete_epg_gen` of the previous generation. Returns the
@@ -2419,17 +2613,31 @@ impl Database {
     /// Deletes one guide generation of a source, `EPG_DELETE_CHUNK` rows per transaction, so
     /// interactive writes and other imports get the writer between chunks (P2-08, P2-11).
     pub fn delete_epg_gen(&self, source_id: &str, gen: i64) -> AppResult<usize> {
+        self.delete_epg_rows(source_id, gen, None)
+    }
+
+    /// `delete_epg_gen`, or with `feed` only that guide URL's rows of the generation (P4-12).
+    fn delete_epg_rows(&self, source_id: &str, gen: i64, feed: Option<i64>) -> AppResult<usize> {
         let mut total = 0;
         loop {
             let mut conn = self.write_bulk()?;
             let tx = conn.transaction()?;
             let pending = epg_index_pending_range(&tx)?;
-            let rows: Vec<(i64, String, String)> = tx
-                .prepare_cached(
-                    "SELECT rowid, title, category FROM epg_programs WHERE source_id = ?1 AND gen = ?2 LIMIT ?3",
-                )?
-                .query_map(params![source_id, gen, EPG_DELETE_CHUNK as i64], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
-                .collect::<Result<_, _>>()?;
+            let rows: Vec<(i64, String, String)> = match feed {
+                None => tx
+                    .prepare_cached(
+                        "SELECT rowid, title, category FROM epg_programs WHERE source_id = ?1 AND gen = ?2 LIMIT ?3",
+                    )?
+                    .query_map(params![source_id, gen, EPG_DELETE_CHUNK as i64], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                    .collect::<Result<_, _>>()?,
+                Some(f) => tx
+                    .prepare_cached(
+                        "SELECT rowid, title, category FROM epg_programs
+                         WHERE source_id = ?1 AND gen = ?2 AND feed = ?4 LIMIT ?3",
+                    )?
+                    .query_map(params![source_id, gen, EPG_DELETE_CHUNK as i64, f], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                    .collect::<Result<_, _>>()?,
+            };
             if rows.is_empty() {
                 drop(tx);
                 drop(conn);
@@ -2951,6 +3159,15 @@ impl Database {
         for r in rows {
             let (tid, tname, pname) = r?;
             keys.add_channel(&tid, &tname, &pname);
+        }
+        // Guide channels matched by hand to this source's guide (P4-12), and those of matches
+        // whose guide source is gone (re-added sources get new ids): a few extra channels kept.
+        let mut mapped = conn.prepare_cached(
+            "SELECT m.epg_channel_id FROM epg_channel_mappings m
+             WHERE m.epg_source_id = ?1 OR NOT EXISTS (SELECT 1 FROM sources s WHERE s.id = m.epg_source_id)",
+        )?;
+        for id in mapped.query_map(params![source_id], |r| r.get::<_, String>(0))? {
+            keys.add_channel(&id?, "", "");
         }
         Ok(keys)
     }
@@ -4493,7 +4710,17 @@ impl Database {
                  CROSS JOIN channel_rows c INDEXED BY idx_channel_rows_guide2 ON c.guide_key2 = k.value
                  JOIN sources s ON s.id = c.source_id AND s.active_catalog_gen = c.gen
                  LEFT JOIN group_rows g ON g.id = c.group_id AND g.gen = c.gen
-                 WHERE s.is_active = 1 AND c.guide_key2 != ''",
+                 WHERE s.is_active = 1 AND c.guide_key2 != ''
+                 UNION ALL
+                 SELECT c.id, c.provider_name, c.stream_id, c.logo_url, c.tvg_id, c.catchup_days,
+                        c.tvg_shift_minutes, s.source_type, s.display_host, s.epg_offset_minutes,
+                        COALESCE(g.is_hidden, 0), m.epg_key, ''
+                 FROM json_each(?1) k
+                 CROSS JOIN epg_channel_mappings m ON m.epg_key = k.value
+                 CROSS JOIN channel_rows c ON c.channel_ref = m.channel_ref
+                 JOIN sources s ON s.id = c.source_id AND s.active_catalog_gen = c.gen
+                 LEFT JOIN group_rows g ON g.id = c.group_id AND g.gen = c.gen
+                 WHERE s.is_active = 1",
             )?;
             let crows = cstmt.query_map(params![keys_json], |r| {
                 Ok((
@@ -4992,6 +5219,284 @@ impl Database {
         Ok(())
     }
 
+    // ---- Downloads (P4-11) ----
+
+    pub fn insert_download(&self, d: &crate::downloads::DownloadItem) -> AppResult<()> {
+        let conn = self.write_interactive();
+        conn.execute(
+            &format!("INSERT INTO downloads ({DOWNLOAD_COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)"),
+            params![
+                d.id, d.source_id, d.kind, d.item_key, d.ref_id, d.series_id, d.ext, d.title, d.subtitle, d.poster_url,
+                d.start_utc_ms, d.stop_utc_ms, d.file_path, d.status, d.bytes_done as i64, d.total_bytes as i64,
+                d.validator, d.error, d.created_at_ms, d.updated_at_ms, d.completed_at_ms, d.season, d.episode_num
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Oldest first: the queue's order.
+    pub fn list_downloads(&self) -> AppResult<Vec<crate::downloads::DownloadItem>> {
+        let conn = self.read_conn_interactive();
+        let mut stmt = conn.prepare_cached(&format!("SELECT {DOWNLOAD_COLS} FROM downloads ORDER BY created_at_ms, rowid"))?;
+        let rows = stmt.query_map([], map_download_row)?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    pub fn get_download(&self, id: &str) -> AppResult<Option<crate::downloads::DownloadItem>> {
+        let conn = self.read_conn_interactive();
+        let mut stmt = conn.prepare_cached(&format!("SELECT {DOWNLOAD_COLS} FROM downloads WHERE id = ?1"))?;
+        Ok(stmt.query_row(params![id], map_download_row).optional()?)
+    }
+
+    /// The download of `item_key` that isn't canceled, newest first.
+    pub fn find_download_for_item(&self, item_key: &str) -> AppResult<Option<crate::downloads::DownloadItem>> {
+        let conn = self.read_conn_interactive();
+        let mut stmt = conn.prepare_cached(&format!(
+            "SELECT {DOWNLOAD_COLS} FROM downloads WHERE item_key = ?1 AND status <> 'canceled' ORDER BY created_at_ms DESC LIMIT 1"
+        ))?;
+        Ok(stmt.query_row(params![item_key], map_download_row).optional()?)
+    }
+
+    /// Moves a download from one of `from` to `to` in one statement: two clicks can't both win.
+    pub fn claim_download(&self, id: &str, from: &[&str], to: &str, error: &str) -> AppResult<bool> {
+        let conn = self.write_interactive();
+        let marks = (0..from.len()).map(|i| format!("?{}", i + 5)).collect::<Vec<_>>().join(", ");
+        let sql = format!("UPDATE downloads SET status = ?2, error = ?3, updated_at_ms = ?4 WHERE id = ?1 AND status IN ({marks})");
+        let mut args: Vec<&dyn rusqlite::ToSql> = Vec::new();
+        let now = chrono::Utc::now().timestamp_millis();
+        args.push(&id);
+        args.push(&to);
+        args.push(&error);
+        args.push(&now);
+        for f in from {
+            args.push(f);
+        }
+        Ok(conn.execute(&sql, args.as_slice())? > 0)
+    }
+
+    pub fn set_download_status(&self, id: &str, status: &str, error: &str) -> AppResult<()> {
+        let conn = self.write_interactive();
+        conn.execute(
+            "UPDATE downloads SET status = ?2, error = ?3, updated_at_ms = ?4 WHERE id = ?1",
+            params![id, status, error, chrono::Utc::now().timestamp_millis()],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_download_progress(&self, id: &str, bytes_done: u64, total_bytes: Option<u64>) -> AppResult<()> {
+        let conn = self.write_interactive();
+        match total_bytes {
+            Some(t) => conn.execute(
+                "UPDATE downloads SET bytes_done = ?2, total_bytes = ?3 WHERE id = ?1",
+                params![id, bytes_done as i64, t as i64],
+            )?,
+            None => conn.execute("UPDATE downloads SET bytes_done = ?2 WHERE id = ?1", params![id, bytes_done as i64])?,
+        };
+        Ok(())
+    }
+
+    pub fn set_download_validator(&self, id: &str, validator: &str) -> AppResult<()> {
+        let conn = self.write_interactive();
+        conn.execute("UPDATE downloads SET validator = ?2 WHERE id = ?1", params![id, validator])?;
+        Ok(())
+    }
+
+    pub fn complete_download(&self, id: &str, file_path: &str, bytes: u64) -> AppResult<()> {
+        let conn = self.write_interactive();
+        let now = chrono::Utc::now().timestamp_millis();
+        conn.execute(
+            "UPDATE downloads SET status = 'completed', error = '', file_path = ?2, bytes_done = ?3, total_bytes = ?3,
+                 updated_at_ms = ?4, completed_at_ms = ?4 WHERE id = ?1",
+            params![id, file_path, bytes as i64, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_download(&self, id: &str) -> AppResult<()> {
+        let conn = self.write_interactive();
+        conn.execute("DELETE FROM downloads WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    /// P4-15: a TMDB cache row that is still fresh (a match lives 30 days, no match 7).
+    pub fn get_tmdb_cache(&self, key: &str, now_ms: i64) -> AppResult<Option<(bool, String)>> {
+        let conn = self.read_conn_interactive();
+        let row: Option<(bool, String, i64)> = conn
+            .query_row(
+                "SELECT ok, payload, fetched_at_ms FROM tmdb_metadata WHERE cache_key = ?1",
+                params![key],
+                |r| Ok((r.get::<_, i64>(0)? != 0, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        Ok(row.and_then(|(ok, payload, at)| {
+            let ttl = if ok { crate::parsers::tmdb::POSITIVE_TTL_MS } else { crate::parsers::tmdb::NEGATIVE_TTL_MS };
+            (now_ms - at < ttl && at <= now_ms).then_some((ok, payload))
+        }))
+    }
+
+    pub fn put_tmdb_cache(&self, key: &str, ok: bool, payload: &str, now_ms: i64) -> AppResult<()> {
+        let conn = self.write_interactive();
+        conn.execute(
+            "INSERT INTO tmdb_metadata (cache_key, ok, payload, fetched_at_ms) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(cache_key) DO UPDATE SET ok = excluded.ok, payload = excluded.payload,
+                 fetched_at_ms = excluded.fetched_at_ms",
+            params![key, ok as i64, payload, now_ms],
+        )?;
+        Ok(())
+    }
+
+    /// (rows, payload bytes) of the TMDB cache.
+    pub fn tmdb_cache_stats(&self) -> AppResult<(i64, i64)> {
+        let conn = self.read_conn_interactive();
+        Ok(conn.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(LENGTH(payload) + LENGTH(cache_key)), 0) FROM tmdb_metadata",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?)
+    }
+
+    pub fn clear_tmdb_cache(&self) -> AppResult<usize> {
+        let conn = self.write_interactive();
+        Ok(conn.execute("DELETE FROM tmdb_metadata", [])?)
+    }
+
+    // ---- P4-21: one movie in several sources ----
+
+    /// A movie's title, year and container in its source's shown catalogue: Xtream, or M3U.
+    pub fn movie_row(&self, source_id: &str, vod_id: &str) -> AppResult<Option<(String, String, String)>> {
+        let conn = self.read_conn_interactive();
+        let row = |r: &rusqlite::Row| -> rusqlite::Result<(String, String, String)> { Ok((r.get(0)?, r.get(1)?, r.get(2)?)) };
+        let x = conn
+            .query_row(
+                "SELECT t.name, t.year, t.ext FROM xtream_vod_titles t JOIN sources s ON s.id = t.source_id
+                 WHERE t.source_id = ?1 AND t.is_series = 0 AND t.id = ?2 AND t.gen = s.active_movie_gen LIMIT 1",
+                params![source_id, vod_id],
+                row,
+            )
+            .optional()?;
+        if x.is_some() {
+            return Ok(x);
+        }
+        Ok(conn
+            .query_row(
+                "SELECT v.title, v.year, v.ext FROM vod_item_rows v JOIN sources s ON s.id = v.source_id
+                 WHERE v.source_id = ?1 AND v.id = ?2 AND v.kind = 'movie' AND v.gen = s.active_m3u_vod_gen LIMIT 1",
+                params![source_id, vod_id],
+                row,
+            )
+            .optional()?)
+    }
+
+    /// Every copy of a movie in the enabled sources: titles that are the same once tags and a
+    /// year are set aside, whose years (when both are known) are at most one apart. Candidates
+    /// come from the title search tables; each is confirmed here, so "Dune (1984)" never joins
+    /// "Dune (2021)". Titles of only short words (under three letters) are looked up in the
+    /// Xtream catalogues by name only.
+    pub fn movie_copies(&self, title: &str, year: Option<i32>) -> AppResult<Vec<VodCopy>> {
+        use crate::parsers::tmdb;
+        let base = tmdb::base_key(title);
+        if base.is_empty() {
+            return Ok(Vec::new());
+        }
+        let trigram = self.get_setting::<String>("search_title_tokenizer").ok().flatten().as_deref() == Some("trigram");
+        let conn = self.read_conn_interactive();
+        type Row6 = (String, String, String, String, String, String);
+        let row6 = |r: &rusqlite::Row| -> rusqlite::Result<Row6> {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
+        };
+        let mut rows: Vec<Row6> = Vec::new();
+        match search::build_fts5_title_query(&base, trigram) {
+            Some(q) => {
+                let q = format!("title : ({q})");
+                let mut st = conn.prepare_cached(
+                    "SELECT t.source_id, s.name, t.id, t.name, t.year, t.ext
+                     FROM xtream_vod_fts f
+                     JOIN xtream_vod_titles t ON t.rowid = f.rowid
+                     JOIN sources s ON s.id = t.source_id
+                     WHERE xtream_vod_fts MATCH ?1 AND t.is_series = 0 AND s.is_active = 1
+                       AND t.gen = s.active_movie_gen
+                     LIMIT 400",
+                )?;
+                rows.extend(st.query_map(params![q], row6)?.collect::<Result<Vec<_>, _>>()?);
+                let mut st = conn.prepare_cached(
+                    "SELECT v.source_id, s.name, v.id, v.title, v.year, v.ext
+                     FROM vod_fts f
+                     JOIN vod_item_rows v ON v.rowid = f.rowid
+                     JOIN sources s ON s.id = f.source_id
+                     WHERE vod_fts MATCH ?1 AND f.kind = 'movie' AND f.origin = 'm3u' AND s.is_active = 1
+                       AND v.gen = s.active_m3u_vod_gen
+                     LIMIT 400",
+                )?;
+                rows.extend(st.query_map(params![q], row6)?.collect::<Result<Vec<_>, _>>()?);
+            }
+            None => {
+                // Short words only ("Up", "It"): the sort-name index, per source.
+                let lo = title.to_lowercase();
+                let lo = lo.split(['(', '[']).next().unwrap_or("").trim().to_string();
+                if lo.is_empty() {
+                    return Ok(Vec::new());
+                }
+                let hi = format!("{lo}\u{10FFFF}");
+                let mut st = conn.prepare_cached(
+                    "SELECT t.source_id, s.name, t.id, t.name, t.year, t.ext
+                     FROM sources s
+                     CROSS JOIN xtream_vod_titles t INDEXED BY idx_xtream_vod_all_name
+                         ON t.source_id = s.id AND t.is_series = 0 AND t.gen = s.active_movie_gen AND t.dup = 0
+                     WHERE s.is_active = 1 AND t.sort_name >= ?1 AND t.sort_name < ?2
+                     LIMIT 400",
+                )?;
+                rows.extend(st.query_map(params![lo, hi], row6)?.collect::<Result<Vec<_>, _>>()?);
+            }
+        }
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for (source_id, source_name, vod_id, name, year_s, ext) in rows {
+            let Some(exact) = same_movie(title, year, &name, &year_s) else {
+                continue;
+            };
+            if seen.insert((source_id.clone(), vod_id.clone())) {
+                out.push(VodCopy { source_id, source_name, vod_id, title: name, year: year_s, ext, exact, ..Default::default() });
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn get_vod_pin(&self, match_key: &str) -> AppResult<Option<(String, String)>> {
+        let conn = self.read_conn_interactive();
+        Ok(conn
+            .query_row(
+                "SELECT source_id, vod_id FROM vod_source_pins WHERE match_key = ?1",
+                params![match_key],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?)
+    }
+
+    /// Pins a copy (Some) or removes the pin (None).
+    pub fn set_vod_pin(&self, match_key: &str, copy: Option<(&str, &str)>, now_ms: i64) -> AppResult<()> {
+        let conn = self.write_interactive();
+        match copy {
+            Some((source_id, vod_id)) => conn.execute(
+                "INSERT INTO vod_source_pins (match_key, source_id, vod_id, updated_at_ms) VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(match_key) DO UPDATE SET source_id = excluded.source_id, vod_id = excluded.vod_id,
+                     updated_at_ms = excluded.updated_at_ms",
+                params![match_key, source_id, vod_id, now_ms],
+            )?,
+            None => conn.execute("DELETE FROM vod_source_pins WHERE match_key = ?1", params![match_key])?,
+        };
+        Ok(())
+    }
+
+    /// At launch: downloads that were running or queued when the app last closed are paused.
+    pub fn pause_interrupted_downloads(&self) -> AppResult<usize> {
+        let conn = self.write_interactive();
+        Ok(conn.execute(
+            "UPDATE downloads SET status = 'paused', error = 'Paused when the app closed', updated_at_ms = ?1
+             WHERE status IN ('downloading', 'queued')",
+            params![chrono::Utc::now().timestamp_millis()],
+        )?)
+    }
+
     pub fn set_setting<T: serde::Serialize>(&self, key: &str, value: &T) -> AppResult<()> {
         let json = serde_json::to_string(value)?;
         let conn = self.write_interactive();
@@ -5109,9 +5614,42 @@ pub fn make_m3u_vod_id(source_id: &str, stream_id: &str, url: &str) -> String {
 }
 
 /// The schema version `migrate_conn` leaves a database at. Raise it with each new migration step.
-pub const SCHEMA_VERSION: i64 = 15;
+pub const SCHEMA_VERSION: i64 = 19;
 
 /// What each migration step updates, for the start-up screen (P2-24).
+const DOWNLOAD_COLS: &str = "id, source_id, kind, item_key, ref_id, series_id, ext, title, subtitle, poster_url, \
+    start_utc_ms, stop_utc_ms, file_path, status, bytes_done, total_bytes, validator, error, created_at_ms, updated_at_ms, completed_at_ms, \
+    season, episode_num";
+
+fn map_download_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<crate::downloads::DownloadItem> {
+    Ok(crate::downloads::DownloadItem {
+        id: r.get(0)?,
+        source_id: r.get(1)?,
+        kind: r.get(2)?,
+        item_key: r.get(3)?,
+        ref_id: r.get(4)?,
+        series_id: r.get(5)?,
+        ext: r.get(6)?,
+        title: r.get(7)?,
+        subtitle: r.get(8)?,
+        poster_url: r.get(9)?,
+        start_utc_ms: r.get(10)?,
+        stop_utc_ms: r.get(11)?,
+        file_path: r.get(12)?,
+        status: r.get(13)?,
+        bytes_done: r.get::<_, i64>(14)?.max(0) as u64,
+        total_bytes: r.get::<_, i64>(15)?.max(0) as u64,
+        validator: r.get(16)?,
+        error: r.get(17)?,
+        created_at_ms: r.get(18)?,
+        updated_at_ms: r.get(19)?,
+        completed_at_ms: r.get(20)?,
+        season: r.get(21)?,
+        episode_num: r.get(22)?,
+        file_present: false,
+    })
+}
+
 pub fn migration_name(version: i64) -> &'static str {
     match version {
         1 => "Guide and VOD indexes",
@@ -5129,6 +5667,10 @@ pub fn migration_name(version: i64) -> &'static str {
         13 => "VOD sorting",
         14 => "Search",
         15 => "Search lookups",
+        16 => "Guide channel matching",
+        17 => "Downloads",
+        18 => "Movie details cache",
+        19 => "Preferred movie sources",
         _ => "Library",
     }
 }
@@ -5218,7 +5760,28 @@ fn migrate_conn_with(conn: &mut Connection, progress: &mut dyn FnMut(i64, &'stat
             episode TEXT NOT NULL DEFAULT '',
             poster_url TEXT NOT NULL DEFAULT '',
             channel_key TEXT NOT NULL DEFAULT '',
+            feed INTEGER NOT NULL DEFAULT 0,
             PRIMARY KEY (id, gen)
+        );
+
+        -- P4-12: channels matched by hand to a guide channel, by the channel's reference (kept
+        -- across refreshes); `epg_key` is the guide key of `epg_channel_id`.
+        CREATE TABLE IF NOT EXISTS epg_channel_mappings (
+            channel_ref TEXT PRIMARY KEY,
+            epg_source_id TEXT NOT NULL DEFAULT '',
+            epg_channel_id TEXT NOT NULL,
+            epg_key TEXT NOT NULL DEFAULT '',
+            updated_at_ms INTEGER NOT NULL DEFAULT 0
+        );
+
+        -- P4-12: the channels each guide URL (`feed`) of a source lists, for the match dialog.
+        CREATE TABLE IF NOT EXISTS epg_channels (
+            source_id TEXT NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+            feed INTEGER NOT NULL DEFAULT 0,
+            xmltv_id TEXT NOT NULL,
+            names TEXT NOT NULL DEFAULT '',
+            search_text TEXT NOT NULL DEFAULT '',
+            PRIMARY KEY (source_id, feed, xmltv_id)
         );
 
         CREATE TABLE IF NOT EXISTS vod_locks (
@@ -5886,6 +6449,91 @@ fn migrate_conn_with(conn: &mut Connection, progress: &mut dyn FnMut(i64, &'stat
         tx.execute_batch("PRAGMA user_version = 15;")?;
         tx.commit()?;
     }
+    if user_version < 16 {
+        let _perf = tracing::info_span!("perf.migration", version = 16u64).entered();
+        progress(16, migration_name(16));
+        // P4-12: each programme records which of its source's guide URLs it came from (0: from
+        // before, the source's first). The match and guide-channel tables are created above.
+        // Adding a column with a constant default does not rewrite the table.
+        let tx = conn.transaction()?;
+        let has = tx.prepare("SELECT 1 FROM pragma_table_info('epg_programs') WHERE name = 'feed'")?.exists([])?;
+        if !has {
+            tx.execute_batch("ALTER TABLE epg_programs ADD COLUMN feed INTEGER NOT NULL DEFAULT 0;")?;
+        }
+        tx.execute_batch("PRAGMA user_version = 16;")?;
+        tx.commit()?;
+    }
+    if user_version < 17 {
+        let _perf = tracing::info_span!("perf.migration", version = 17u64).entered();
+        progress(17, migration_name(17));
+        // P4-11: the download queue. No URL is stored: it is built from the source each time.
+        conn.execute_batch(
+            "BEGIN;
+             CREATE TABLE IF NOT EXISTS downloads (
+                 id TEXT PRIMARY KEY,
+                 source_id TEXT NOT NULL,
+                 kind TEXT NOT NULL,
+                 item_key TEXT NOT NULL,
+                 ref_id TEXT NOT NULL,
+                 series_id TEXT NOT NULL DEFAULT '',
+                 ext TEXT NOT NULL DEFAULT '',
+                 title TEXT NOT NULL,
+                 subtitle TEXT NOT NULL DEFAULT '',
+                 poster_url TEXT NOT NULL DEFAULT '',
+                 start_utc_ms INTEGER NOT NULL DEFAULT 0,
+                 stop_utc_ms INTEGER NOT NULL DEFAULT 0,
+                 file_path TEXT NOT NULL DEFAULT '',
+                 status TEXT NOT NULL,
+                 bytes_done INTEGER NOT NULL DEFAULT 0,
+                 total_bytes INTEGER NOT NULL DEFAULT 0,
+                 validator TEXT NOT NULL DEFAULT '',
+                 error TEXT NOT NULL DEFAULT '',
+                 created_at_ms INTEGER NOT NULL,
+                 updated_at_ms INTEGER NOT NULL,
+                 completed_at_ms INTEGER NOT NULL DEFAULT 0,
+                 season INTEGER NOT NULL DEFAULT 0,
+                 episode_num INTEGER NOT NULL DEFAULT 0
+             );
+             CREATE INDEX IF NOT EXISTS idx_downloads_item ON downloads(item_key);
+             PRAGMA user_version = 17;
+             COMMIT;",
+        )?;
+    }
+    if user_version < 18 {
+        let _perf = tracing::info_span!("perf.migration", version = 18u64).entered();
+        progress(18, migration_name(18));
+        // P4-15: TMDB lookups and verdicts, by versioned key (see parsers::tmdb). A cache only:
+        // not in backups, and Clear Cache empties it.
+        conn.execute_batch(
+            "BEGIN;
+             CREATE TABLE IF NOT EXISTS tmdb_metadata (
+                 cache_key TEXT PRIMARY KEY,
+                 ok INTEGER NOT NULL,
+                 payload TEXT NOT NULL,
+                 fetched_at_ms INTEGER NOT NULL
+             ) WITHOUT ROWID;
+             PRAGMA user_version = 18;
+             COMMIT;",
+        )?;
+    }
+    if user_version < 19 {
+        let _perf = tracing::info_span!("perf.migration", version = 19u64).entered();
+        progress(19, migration_name(19));
+        // P4-21: the user's preferred copy of a movie found in several sources, by a key made
+        // from its title and year (each source has its own ids). Removing the source removes it.
+        conn.execute_batch(
+            "BEGIN;
+             CREATE TABLE IF NOT EXISTS vod_source_pins (
+                 match_key TEXT PRIMARY KEY,
+                 source_id TEXT NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+                 vod_id TEXT NOT NULL,
+                 updated_at_ms INTEGER NOT NULL
+             ) WITHOUT ROWID;
+             CREATE INDEX IF NOT EXISTS idx_vod_source_pins_source ON vod_source_pins(source_id);
+             PRAGMA user_version = 19;
+             COMMIT;",
+        )?;
+    }
     // Needs the vault key, so it is not part of a versioned step: a key that cannot be read
     // leaves the plain text in place until the next start instead of failing the open.
     let _ = encrypt_plaintext_recording_urls(conn);
@@ -6407,6 +7055,53 @@ fn sort_vod_groups(items: &mut [(i32, VodTitle)], sort_by: &str) {
             (y.is_none(), y.unwrap_or(i32::MAX), *ord)
         }),
         _ => items.sort_by_key(|(ord, _)| *ord),
+    }
+}
+
+/// P4-21: whether a catalogue row is the movie wanted, and if so whether word for word (true)
+/// or only once tags and a year are set aside (false). Two stated years more than one apart are
+/// two films. The word-for-word tier compares only years written apart from the name (the year
+/// column, or one in brackets): "Blade Runner 2049" has 2049 in its name, not as its year.
+fn same_movie(want_title: &str, want_year: Option<i32>, row_title: &str, row_year: &str) -> Option<bool> {
+    use crate::parsers::tmdb;
+    let close = |a: Option<i32>, b: Option<i32>| match (a, b) {
+        (Some(a), Some(b)) => (a - b).abs() <= 1,
+        _ => true,
+    };
+    let stated = |year: &str, title: &str| parse_year_prefix(year).or_else(|| bracketed_year(title));
+    let (w_exact, r_exact) = (tmdb::exact_key(want_title), tmdb::exact_key(row_title));
+    if !w_exact.is_empty() && w_exact == r_exact && close(want_year.or_else(|| bracketed_year(want_title)), stated(row_year, row_title)) {
+        return Some(true);
+    }
+    let (w_base, r_base) = (tmdb::base_key(want_title), tmdb::base_key(row_title));
+    let want_y = want_year.or_else(|| tmdb::release_year("", want_title));
+    let row_y = parse_year_prefix(row_year).or_else(|| tmdb::release_year("", row_title));
+    (!w_base.is_empty() && w_base == r_base && close(want_y, row_y)).then_some(false)
+}
+
+/// A year in brackets: "Dune (1984)".
+fn bracketed_year(title: &str) -> Option<i32> {
+    static RE: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"[(\[{]\s*((?:19|20)\d{2})\s*[)\]}]").unwrap());
+    RE.captures(title).and_then(|c| c[1].parse().ok())
+}
+
+/// P4-21: the key a movie's preferred source is kept under: its title without tags or year,
+/// and the earliest year its copies state, so each copy finds the same key.
+pub fn vod_match_key(title: &str, copies: &[VodCopy]) -> String {
+    let year = copies.iter().filter_map(|c| parse_year_prefix(&c.year)).min();
+    format!("title:{}:{}", crate::parsers::tmdb::base_key(title), year.map(|y| y.to_string()).unwrap_or_default())
+}
+
+/// P4-15: the TMDB lookups' cache is the `tmdb_metadata` table.
+impl crate::parsers::tmdb::MetaCache for Database {
+    fn get(&self, key: &str) -> Option<(bool, String)> {
+        self.get_tmdb_cache(key, chrono::Utc::now().timestamp_millis()).ok().flatten()
+    }
+
+    fn put(&self, key: &str, ok: bool, payload: &str) {
+        if let Err(e) = self.put_tmdb_cache(key, ok, payload, chrono::Utc::now().timestamp_millis()) {
+            tracing::warn!("TMDB cache write failed: {e}");
+        }
     }
 }
 
@@ -7414,7 +8109,82 @@ fn upsert_channel_edit_tx(
 /// recents, reminders, recordings, Multi-View tiles) that are in the outgoing generation but not
 /// the incoming one at the incoming row with the same channel reference (P2-16): the one-time
 /// switch to stable M3U ids, and a channel whose stream URL changed. Returns the ids moved.
-fn remap_channel_ids_tx(tx: &rusqlite::Transaction<'_>, source_id: &str, old_gen: i64, new_gen: i64) -> AppResult<usize> {
+/// P4-14 changed the M3U title rule: a title is everything after the first comma outside quotes,
+/// where it was the text after the last comma, so "News, Weather & Sport" was "Weather & Sport".
+/// An M3U channel's reference holds its name, so on the first switch after the upgrade its edits
+/// (favourite, hidden, custom name, parental lock) would stay behind under the old reference and
+/// its stored ids would find no channel. For each incoming channel whose old-rule name differs,
+/// when the outgoing catalogue has a channel under the old-rule reference and the incoming one
+/// doesn't, its edits move to the new reference (unless that already has edits of its own).
+/// Returns the old -> new references, for `remap_channel_ids_tx`.
+fn carry_m3u_title_rule_tx(
+    tx: &rusqlite::Transaction<'_>,
+    source_id: &str,
+    old_gen: i64,
+    new_gen: i64,
+) -> AppResult<HashMap<String, String>> {
+    let mut out = HashMap::new();
+    if old_gen == new_gen {
+        return Ok(out);
+    }
+    let Some((st, host)) = tx
+        .query_row(
+            "SELECT source_type, display_host FROM sources WHERE id = ?1",
+            params![source_id],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+        )
+        .optional()?
+    else {
+        return Ok(out);
+    };
+    let st = SourceType::from_str_lossy(&st);
+    if !matches!(st, SourceType::M3u) {
+        return Ok(out);
+    }
+    let rows: Vec<(String, String, String, String)> = tx
+        .prepare(
+            "SELECT channel_ref, stream_id, tvg_id, provider_name FROM channel_rows
+             WHERE source_id = ?1 AND gen = ?2 AND instr(provider_name, ',') > 0",
+        )?
+        .query_map(params![source_id, new_gen], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+        .collect::<Result<_, _>>()?;
+    let mut has_ref = tx.prepare_cached(
+        "SELECT 1 FROM channel_rows WHERE channel_ref = ?3 AND source_id = ?1 AND gen = ?2 LIMIT 1",
+    )?;
+    for (new_ref, stream_id, tvg_id, name) in rows {
+        let Some(old_name) = crate::parsers::m3u::legacy_extinf_title(&name) else {
+            continue;
+        };
+        let old_ref = make_channel_ref(&st, &host, &stream_id, &tvg_id, old_name);
+        if old_ref == new_ref || out.contains_key(&old_ref) {
+            continue;
+        }
+        if !has_ref.exists(params![source_id, old_gen, old_ref])? || has_ref.exists(params![source_id, new_gen, old_ref])? {
+            continue;
+        }
+        tx.execute(
+            "UPDATE channel_edits SET channel_ref = ?2
+             WHERE channel_ref = ?1 AND NOT EXISTS (SELECT 1 FROM channel_edits WHERE channel_ref = ?2)",
+            params![old_ref, new_ref],
+        )?;
+        tx.execute(
+            "UPDATE epg_channel_mappings SET channel_ref = ?2
+             WHERE channel_ref = ?1 AND NOT EXISTS (SELECT 1 FROM epg_channel_mappings WHERE channel_ref = ?2)",
+            params![old_ref, new_ref],
+        )?;
+        out.insert(old_ref, new_ref);
+    }
+    Ok(out)
+}
+
+/// `renamed`: references whose channel now has another reference (`carry_m3u_title_rule_tx`).
+fn remap_channel_ids_tx(
+    tx: &rusqlite::Transaction<'_>,
+    source_id: &str,
+    old_gen: i64,
+    new_gen: i64,
+    renamed: &HashMap<String, String>,
+) -> AppResult<usize> {
     if old_gen == new_gen {
         return Ok(0);
     }
@@ -7459,6 +8229,7 @@ fn remap_channel_ids_tx(tx: &rusqlite::Transaction<'_>, source_id: &str, old_gen
             if cref.is_empty() || in_new.exists(params![id, new_gen])? {
                 continue;
             }
+            let cref = renamed.get(&cref).cloned().unwrap_or(cref);
             if let Some(n) = new_id.query_row(params![cref, new_gen, source_id], |r| r.get::<_, String>(0)).optional()? {
                 map.insert(id.clone(), n);
             }
@@ -7618,11 +8389,11 @@ const GUIDE_KEY_BUCKETS: [usize; 4] = [50, 100, 200, 400];
 
 /// Inserts programmes under generation `gen`, with their search rows (P2-13). The same
 /// programme twice in one import keeps the last copy, as `INSERT OR REPLACE` did.
-fn insert_epg_programs_tx(tx: &rusqlite::Transaction<'_>, gen: i64, programs: &[EpgProgram]) -> AppResult<()> {
+fn insert_epg_programs_tx(tx: &rusqlite::Transaction<'_>, gen: i64, feed: i64, programs: &[EpgProgram]) -> AppResult<()> {
     let mut ins = tx.prepare_cached(
         "INSERT OR IGNORE INTO epg_programs
-         (id, gen, source_id, channel_tvg_id, title, description, start_utc_ms, stop_utc_ms, category, episode, poster_url, channel_key)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+         (id, gen, source_id, channel_tvg_id, title, description, start_utc_ms, stop_utc_ms, category, episode, poster_url, channel_key, feed)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
     )?;
     let pending = epg_index_pending_range(tx)?;
     let mut fts_ins = tx.prepare_cached("INSERT INTO epg_fts (rowid, title, category) VALUES (?1, ?2, ?3)")?;
@@ -7631,13 +8402,13 @@ fn insert_epg_programs_tx(tx: &rusqlite::Transaction<'_>, gen: i64, programs: &[
     let mut find = tx.prepare_cached("SELECT rowid, title, category FROM epg_programs WHERE id = ?1 AND gen = ?2")?;
     let mut upd = tx.prepare_cached(
         "UPDATE epg_programs SET channel_tvg_id = ?2, title = ?3, description = ?4, start_utc_ms = ?5,
-         stop_utc_ms = ?6, category = ?7, episode = ?8, poster_url = ?9, channel_key = ?10 WHERE rowid = ?1",
+         stop_utc_ms = ?6, category = ?7, episode = ?8, poster_url = ?9, channel_key = ?10, feed = ?11 WHERE rowid = ?1",
     )?;
     for p in programs {
         let key = guide_key(&p.channel_tvg_id);
         let inserted = ins.execute(params![
             p.id, gen, p.source_id, p.channel_tvg_id, p.title, p.description,
-            p.start_utc_ms, p.stop_utc_ms, p.category, p.episode, p.poster_url, key,
+            p.start_utc_ms, p.stop_utc_ms, p.category, p.episode, p.poster_url, key, feed,
         ])?;
         if inserted == 1 {
             let rowid = tx.last_insert_rowid();
@@ -7649,7 +8420,7 @@ fn insert_epg_programs_tx(tx: &rusqlite::Transaction<'_>, gen: i64, programs: &[
                 find.query_row(params![p.id, gen], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
             upd.execute(params![
                 rowid, p.channel_tvg_id, p.title, p.description, p.start_utc_ms, p.stop_utc_ms,
-                p.category, p.episode, p.poster_url, key,
+                p.category, p.episode, p.poster_url, key, feed,
             ])?;
             if epg_row_indexed(pending, rowid) && (old_title != p.title || old_category != p.category) {
                 fts_del.execute(params![rowid, old_title, old_category])?;
@@ -7707,6 +8478,92 @@ mod tests {
         EpgProgram { title: title.into(), start_utc_ms: 1_000, stop_utc_ms: 2_000, ..program(id) }
     }
 
+    #[test]
+    fn a_guide_url_that_fails_keeps_its_programmes_while_the_others_update() {
+        // P4-12: one source with two guide URLs, stored as feeds 11 and 22.
+        let db = Database::open_in_memory().unwrap();
+        db.upsert_source(&make_test_source("s1")).unwrap();
+        let g1 = db.begin_epg_stage("s1").unwrap();
+        db.stage_epg_feed_batch(g1, 11, &[prog("a", "alpha")]).unwrap();
+        db.stage_epg_feed_batch(g1, 22, &[prog("b", "bravo")]).unwrap();
+        assert_eq!(db.commit_epg_stage("s1", g1).unwrap(), 2);
+
+        // URL 22 is cut off part-way: what it staged goes, and its shown programmes are copied.
+        let g2 = db.begin_epg_stage("s1").unwrap();
+        db.stage_epg_feed_batch(g2, 11, &[prog("a", "alpha two")]).unwrap();
+        db.stage_epg_feed_batch(g2, 22, &[prog("b2", "half of bravo")]).unwrap();
+        assert_eq!(db.carry_epg_feeds("s1", g2, &[22], None).unwrap(), 1);
+        assert_eq!(window_titles(&db), ["alpha", "bravo"], "nothing shows before the flip");
+        assert_eq!(db.commit_epg_stage("s1", g2).unwrap(), 2);
+        assert_eq!(window_titles(&db), ["alpha two", "bravo"]);
+        assert_eq!(fts_titles(&db, "bravo"), ["bravo"]);
+        assert_eq!(count(&db, "SELECT COUNT(*) FROM epg_programs WHERE feed = 22"), 1);
+        assert_epg_index_matches(&db);
+
+        // Rows from before P4-12 (feed 0) are the first URL's: copied under its key when it fails.
+        db.replace_epg_for_source("s1", &[prog("old", "legacy")]).unwrap();
+        let g3 = db.begin_epg_stage("s1").unwrap();
+        db.stage_epg_feed_batch(g3, 22, &[prog("b", "bravo three")]).unwrap();
+        assert_eq!(db.carry_epg_feeds("s1", g3, &[11], Some(11)).unwrap(), 1);
+        db.commit_epg_stage("s1", g3).unwrap();
+        assert_eq!(window_titles(&db), ["bravo three", "legacy"]);
+        assert_eq!(count(&db, "SELECT COUNT(*) FROM epg_programs WHERE feed = 11"), 1);
+        assert_eq!(count(&db, "SELECT COUNT(*) FROM epg_programs WHERE feed = 0"), 0);
+        assert_epg_index_matches(&db);
+    }
+
+    #[test]
+    fn guide_channels_are_listed_searched_and_matched_by_hand() {
+        use crate::parsers::xmltv::XmltvChannel;
+        let db = Database::open_in_memory().unwrap();
+        db.upsert_source(&make_test_source("s1")).unwrap();
+        db.upsert_source(&make_test_source("s2")).unwrap();
+        let ch = |id: &str, names: &[&str]| XmltvChannel { id: id.into(), names: names.iter().map(|n| n.to_string()).collect() };
+        db.replace_epg_channels(
+            "s1",
+            &[],
+            &[
+                (11, ch("ORF1.at", &["ORF 1", "ORF eins"])),
+                (11, ch("orf2.at", &["ORF 2"])),
+                (22, ch("Sky.Cinema", &["Sky Cinéma Premiere"])),
+            ],
+        )
+        .unwrap();
+        let ids = |q: &str| db.search_epg_channels(q, 10).unwrap().into_iter().map(|h| h.xmltv_id).collect::<Vec<_>>();
+        assert_eq!(ids("orf 1"), ["ORF1.at"]);
+        assert_eq!(ids("ORF"), ["ORF1.at", "orf2.at"]);
+        assert_eq!(ids("orf eins"), ["ORF1.at"]);
+        assert_eq!(ids("cinema PREMIÈRE"), ["Sky.Cinema"], "accents and case are ignored");
+        assert_eq!(ids("100%_"), Vec::<String>::new());
+        let hit = &db.search_epg_channels("sky", 10).unwrap()[0];
+        assert_eq!((hit.source_id.as_str(), hit.names.clone()), ("s1", vec!["Sky Cinéma Premiere".to_string()]));
+
+        // The next import's guide URL 22 failed: its channels stay, the others are replaced.
+        db.replace_epg_channels("s1", &[22], &[(11, ch("orf3.at", &["ORF III"]))]).unwrap();
+        assert_eq!(ids(""), ["orf3.at", "Sky.Cinema"]);
+
+        // A match makes that source's guide import keep the guide channel's programmes; so does
+        // a match whose guide source is gone, and another source's match does not.
+        assert!(!db.epg_channel_keys_for_source("s1").unwrap().allowed.contains("Sky.Cinema"));
+        db.set_epg_mapping("m:list.test|t:|Film One", "s1", " Sky.Cinema ", 1).unwrap();
+        db.set_epg_mapping("m:list.test|t:|Film Two", "gone", "Other.Gone", 1).unwrap();
+        db.set_epg_mapping("m:list.test|t:|Film Three", "s2", "Only.S2", 1).unwrap();
+        let keys = db.epg_channel_keys_for_source("s1").unwrap();
+        assert!(keys.allowed.contains("Sky.Cinema") && keys.allowed.contains("Other.Gone"));
+        assert!(!keys.allowed.contains("Only.S2"));
+        assert!(db.epg_channel_keys_for_source("s2").unwrap().allowed.contains("Only.S2"));
+        // Saving again replaces the match.
+        db.set_epg_mapping("m:list.test|t:|Film One", "s1", "orf3.at", 2).unwrap();
+        let maps = db.list_epg_mappings().unwrap();
+        assert_eq!(maps.len(), 3);
+        assert_eq!(maps[0].epg_channel_id, "orf3.at");
+        assert!(db.delete_epg_mapping("m:list.test|t:|Film One").unwrap());
+        assert!(!db.delete_epg_mapping("m:list.test|t:|Film One").unwrap());
+
+        db.delete_source("s1").unwrap();
+        assert_eq!(count(&db, "SELECT COUNT(*) FROM epg_channels"), 0);
+    }
+
     fn window_titles(db: &Database) -> Vec<String> {
         let mut v: Vec<String> =
             db.query_epg_window(&["ch".into()], 0, 10_000).unwrap().into_iter().map(|p| p.title).collect();
@@ -7753,7 +8610,10 @@ mod tests {
         assert_eq!(pending_migration(&path).unwrap(), Some(13), "the check does not migrate");
         let mut seen = Vec::new();
         drop(Database::open_with_progress(&path, &mut |v, name| seen.push((v, name))).unwrap());
-        assert_eq!(seen, vec![(14, "Search"), (15, "Search lookups")]);
+        assert_eq!(
+            seen,
+            vec![(14, "Search"), (15, "Search lookups"), (16, "Guide channel matching"), (17, "Downloads"), (18, "Movie details cache"), (19, "Preferred movie sources")]
+        );
         assert_eq!(pending_migration(&path).unwrap(), None);
         let v: i64 = Connection::open(&path).unwrap().query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
         assert_eq!(v, SCHEMA_VERSION);
@@ -9249,6 +10109,193 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn guide_search_finds_a_programme_on_a_channel_matched_by_hand() {
+        // P4-12: "Lost News" airs on a guide channel no channel names; matched by hand to Sport
+        // Two, guide search shows it there.
+        let db = Database::open_in_memory().unwrap();
+        let now = 1_700_000_000_000_i64;
+        search_fixture(&db, now);
+        let lost = |db: &Database| -> Vec<String> {
+            db.unified_search("lost", &[], now, 20).unwrap().programs.into_iter().map(|h| h.channel_id).collect()
+        };
+        assert!(lost(&db).is_empty());
+        let sport = db.get_channel_by_id("s1:2").unwrap().unwrap();
+        db.set_epg_mapping(&sport.channel_ref, "s1", "OTHER.channel", 1).unwrap();
+        assert_eq!(lost(&db), ["s1:2"]);
+        // The match does not take Sport Two's own programmes away from search.
+        assert!(db.unified_search("extra", &[], now, 20).unwrap().programs.iter().any(|h| h.channel_id == "s1:2"));
+    }
+
+    /// P4-21: what counts as the same movie in another source.
+    #[test]
+    fn same_movie_needs_the_title_and_a_close_year() {
+        assert_eq!(same_movie("Dune", Some(2021), "Dune", "2021-10-22"), Some(true));
+        assert_eq!(same_movie("Dune", Some(2021), "EN| Dune (2021) [4K]", ""), Some(true), "tags and brackets are not the title");
+        assert_eq!(same_movie("Dune", Some(2021), "Dune 2021", ""), Some(false), "a bare trailing year: the looser tier");
+        assert_eq!(same_movie("Dune", Some(2021), "Dune (1984)", ""), None, "brackets are a stated year");
+        assert_eq!(same_movie("Dune", Some(2021), "Dune", "1984"), None);
+        assert_eq!(same_movie("Dune", Some(2021), "Dune", "2022"), Some(true), "a year apart is the same film");
+        assert_eq!(same_movie("Dune", None, "Dune", "1984"), Some(true), "an unknown year never blocks");
+        assert_eq!(same_movie("Blade Runner 2049", Some(2017), "Blade Runner 2049", "2017"), Some(true));
+        assert_eq!(same_movie("Blade Runner 2049", Some(2017), "Blade Runner 2049", ""), Some(true), "2049 is part of the name");
+        assert_eq!(same_movie("Dune Part Two", Some(2024), "Dune", "2024"), None);
+        assert_eq!(same_movie("Amélie", None, "Amelie", ""), Some(true), "accents are folded");
+        let copies = |years: &[&str]| -> Vec<VodCopy> { years.iter().map(|y| VodCopy { year: y.to_string(), ..Default::default() }).collect() };
+        assert_eq!(vod_match_key("Dune (2021) [4K]", &copies(&["2021", "", "2022"])), "title:dune:2021");
+        assert_eq!(vod_match_key("Dune", &copies(&["", ""])), "title:dune:");
+    }
+
+    /// P4-21: a movie's copies across enabled sources, and its pin, which leaves with its source.
+    #[test]
+    fn movie_copies_span_sources_and_pins_leave_with_their_source() {
+        let db = Database::open_in_memory().unwrap();
+        let cats = vec![VodCategory { id: "c1".into(), name: "Cat".into() }];
+        let names = vod_category_names(&cats);
+        let titled = |id: &str, name: &str, year: &str| VodTitle { year: year.into(), ext: "mkv".into(), ..named(id, name) };
+        for (sid, rows) in [
+            ("s1", vec![titled("10", "Dune", "2021"), titled("11", "Dune (1984)", ""), titled("12", "Up", "2009")]),
+            ("s2", vec![titled("20", "EN| Dune 2021 [4K]", ""), titled("21", "Dune Part Two", "2024"), titled("22", "Up", "2009")]),
+            ("s3", vec![titled("30", "Dune", "2021")]),
+        ] {
+            db.upsert_source(&make_test_source(sid)).unwrap();
+            let g = db.begin_xtream_vod_stage(sid, false).unwrap();
+            db.stage_xtream_vod_title_batch(sid, false, g, &rows, 0, &names).unwrap();
+            db.commit_xtream_vod_stage(sid, false, g, &cats, 1).unwrap();
+        }
+        db.write_interactive().execute("UPDATE sources SET is_active = 0 WHERE id = 's3'", []).unwrap();
+        let ids = |v: Vec<VodCopy>| -> Vec<(String, String, bool)> {
+            let mut v: Vec<_> = v.into_iter().map(|c| (c.source_id, c.vod_id, c.exact)).collect();
+            v.sort();
+            v
+        };
+        assert_eq!(db.movie_row("s1", "10").unwrap(), Some(("Dune".into(), "2021".into(), "mkv".into())));
+        let dune = db.movie_copies("Dune", Some(2021)).unwrap();
+        assert_eq!(ids(dune.clone()), vec![("s1".into(), "10".into(), true), ("s2".into(), "20".into(), false)], "not 1984, Part Two or a disabled source");
+        assert_eq!(dune.iter().find(|c| c.source_id == "s2").unwrap().source_name, "Source s2");
+        assert_eq!(ids(db.movie_copies("Up", Some(2009)).unwrap()), vec![("s1".into(), "12".into(), true), ("s2".into(), "22".into(), true)], "short titles too");
+
+        let key = vod_match_key("Dune", &dune);
+        assert_eq!(db.get_vod_pin(&key).unwrap(), None);
+        db.set_vod_pin(&key, Some(("s2", "20")), 5).unwrap();
+        assert_eq!(db.get_vod_pin(&key).unwrap(), Some(("s2".into(), "20".into())));
+        db.set_vod_pin(&key, Some(("s1", "10")), 6).unwrap();
+        assert_eq!(db.get_vod_pin(&key).unwrap(), Some(("s1".into(), "10".into())), "one pin per movie");
+        db.set_vod_pin(&key, None, 7).unwrap();
+        assert_eq!(db.get_vod_pin(&key).unwrap(), None);
+        db.set_vod_pin(&key, Some(("s2", "20")), 8).unwrap();
+        db.delete_source("s2").unwrap();
+        assert_eq!(db.get_vod_pin(&key).unwrap(), None, "removing the source removes its pins");
+    }
+
+    /// P4-15: TMDB rows expire by verdict: a match after 30 days, no match after 7.
+    #[test]
+    fn tmdb_cache_rows_expire_by_verdict() {
+        let dir = std::env::temp_dir().join(format!("echostream-p415-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Database::open(&dir.join("db.sqlite")).unwrap();
+        let day = 24 * 3600 * 1000;
+        db.put_tmdb_cache("v1|movie|id:1|en-US", true, "{}", 0).unwrap();
+        db.put_tmdb_cache("v1|movie|q:x|y:|en-US", false, "", 0).unwrap();
+        assert_eq!(db.get_tmdb_cache("v1|movie|id:1|en-US", 29 * day).unwrap(), Some((true, "{}".into())));
+        assert_eq!(db.get_tmdb_cache("v1|movie|id:1|en-US", 30 * day).unwrap(), None);
+        assert_eq!(db.get_tmdb_cache("v1|movie|q:x|y:|en-US", 6 * day).unwrap(), Some((false, String::new())));
+        assert_eq!(db.get_tmdb_cache("v1|movie|q:x|y:|en-US", 7 * day).unwrap(), None);
+        db.put_tmdb_cache("v1|movie|q:x|y:|en-US", true, "11", 7 * day).unwrap();
+        assert_eq!(db.get_tmdb_cache("v1|movie|q:x|y:|en-US", 8 * day).unwrap(), Some((true, "11".into())), "replaced");
+        assert_eq!(db.tmdb_cache_stats().unwrap().0, 2);
+        assert_eq!(db.clear_tmdb_cache().unwrap(), 2);
+        assert_eq!(db.tmdb_cache_stats().unwrap(), (0, 0));
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// P4-11: the queue's state changes are single statements, and a launch pauses what ran.
+    #[test]
+    fn downloads_are_claimed_once_and_paused_at_launch() {
+        let dir = std::env::temp_dir().join(format!("echostream-p411-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Database::open(&dir.join("db.sqlite")).unwrap();
+        let item = |id: &str, key: &str, at: i64| crate::downloads::DownloadItem {
+            id: id.into(),
+            source_id: "s1".into(),
+            kind: "movie".into(),
+            item_key: key.into(),
+            ref_id: "5000".into(),
+            series_id: String::new(),
+            ext: "mkv".into(),
+            title: "A Film".into(),
+            subtitle: String::new(),
+            poster_url: String::new(),
+            start_utc_ms: 0,
+            stop_utc_ms: 0,
+            file_path: r"C:\dl\A Film.mkv".into(),
+            status: "queued".into(),
+            bytes_done: 0,
+            total_bytes: 0,
+            validator: String::new(),
+            error: String::new(),
+            created_at_ms: at,
+            updated_at_ms: at,
+            completed_at_ms: 0,
+            season: 0,
+            episode_num: 0,
+            file_present: false,
+        };
+        db.insert_download(&item("d1", "movie:s1:5000", 1)).unwrap();
+        db.insert_download(&item("d2", "movie:s1:5001", 2)).unwrap();
+        assert!(db.claim_download("d1", &["queued"], "downloading", "").unwrap());
+        assert!(!db.claim_download("d1", &["queued"], "downloading", "").unwrap(), "claimed once");
+        db.set_download_progress("d1", 700, Some(1500)).unwrap();
+        db.set_download_validator("d1", "\"v1\"").unwrap();
+        assert_eq!(db.pause_interrupted_downloads().unwrap(), 2);
+        let rows = db.list_downloads().unwrap();
+        assert_eq!(rows.iter().map(|d| d.id.as_str()).collect::<Vec<_>>(), ["d1", "d2"], "first in, first out");
+        let d1 = db.get_download("d1").unwrap().unwrap();
+        assert_eq!((d1.status.as_str(), d1.error.as_str()), ("paused", "Paused when the app closed"));
+        assert_eq!((d1.bytes_done, d1.total_bytes, d1.validator.as_str()), (700, 1500, "\"v1\""));
+        assert!(db.claim_download("d1", &["paused", "failed"], "queued", "").unwrap());
+        db.complete_download("d1", r"C:\dl\A Film (1).mkv", 1500).unwrap();
+        let done = db.find_download_for_item("movie:s1:5000").unwrap().unwrap();
+        assert_eq!((done.status.as_str(), done.file_path.as_str(), done.bytes_done), ("completed", r"C:\dl\A Film (1).mkv", 1500));
+        assert!(done.completed_at_ms > 0);
+        db.set_download_status("d2", "canceled", "").unwrap();
+        assert!(db.find_download_for_item("movie:s1:5001").unwrap().is_none(), "a canceled row is not the item's download");
+        db.delete_download("d2").unwrap();
+        assert_eq!(db.list_downloads().unwrap().len(), 1);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migration_16_adds_the_guide_url_of_each_programme() {
+        let dir = std::env::temp_dir().join(format!("echostream-p412-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("db.sqlite");
+        {
+            let db = Database::open(&path).unwrap();
+            db.upsert_source(&make_test_source("s1")).unwrap();
+            db.replace_epg_for_source("s1", &[prog("a", "alpha")]).unwrap();
+            db.writer
+                .lock()
+                .execute_batch(
+                    "ALTER TABLE epg_programs DROP COLUMN feed;
+                     DROP TABLE epg_channel_mappings; DROP TABLE epg_channels;
+                     PRAGMA user_version = 15;",
+                )
+                .unwrap();
+        }
+        let db = Database::open(&path).unwrap();
+        let v: i64 = db.writer.lock().query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(v, SCHEMA_VERSION);
+        assert_eq!(count(&db, "SELECT COUNT(*) FROM epg_programs WHERE feed = 0"), 1);
+        assert_eq!(window_titles(&db), ["alpha"]);
+        db.set_epg_mapping("m:x|t:|y", "s1", "a", 1).unwrap();
+        assert_eq!(migration_name(16), "Guide channel matching");
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     fn channel_hits(db: &Database, q: &str) -> Vec<String> {
         let mut ids: Vec<String> =
             db.unified_search(q, &[], 0, 50).unwrap().channels.into_iter().map(|h| h.channel.id).collect();
@@ -10148,6 +11195,95 @@ mod tests {
         load(&format!("#EXTM3U\n{}{}{three}", entry("New Two", "n2.tv", 8), entry("New One", "n1.tv", 9)), false);
         assert_eq!(db.get_setting::<String>("last_channel_id").unwrap().as_deref(), Some(last.as_str()));
         assert_eq!(name_of(&last).as_deref(), Some("Beta"));
+    }
+
+    #[test]
+    fn the_whole_m3u_title_keeps_a_channels_edits_and_stored_ids() {
+        // P4-14: the first refresh after the upgrade renames "Weather & Sport" to "News, Weather &
+        // Sport"; its favourite, lock, custom name, recents and last-channel entry follow it.
+        let db = Database::open_in_memory().unwrap();
+        let src = SourceSummary {
+            source_type: SourceType::M3u,
+            display_host: "list.test".into(),
+            ..make_test_source("m1")
+        };
+        db.upsert_source(&src).unwrap();
+        let text = concat!(
+            "#EXTM3U\n",
+            "#EXTINF:-1 tvg-id=\"n.tv\" tvg-name=\"A, B\" group-title=\"G\",News, Weather & Sport\n",
+            "http://list.test/live/u/p/1.ts\n",
+            "#EXTINF:-1 tvg-id=\"p.tv\" group-title=\"G\",Plain\n",
+            "http://list.test/live/u/p/2.ts\n",
+        );
+        let load = |old_rule: bool| {
+            let mut parsed = crate::parsers::m3u::parse_m3u(text);
+            if old_rule {
+                for ch in parsed.channels.iter_mut() {
+                    if let Some(old) = crate::parsers::m3u::legacy_extinf_title(&ch.name) {
+                        ch.name = old.to_string();
+                    }
+                }
+            }
+            let ids = crate::parsers::m3u::stable_channel_ids("m1", &parsed.channels);
+            let (g, c) = crate::commands::m3u_catalog_inserts("m1", &parsed.channels, "", "");
+            db.replace_catalog("m1", &g, &c, 1000).unwrap();
+            ids
+        };
+        let edits = |r: &str| -> Option<(i64, i64, Option<String>)> {
+            db.writer
+                .lock()
+                .query_row(
+                    "SELECT is_favorite, is_locked, custom_name FROM channel_edits WHERE channel_ref = ?1",
+                    params![r],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .optional()
+                .unwrap()
+        };
+        let old_ids = load(true);
+        let old_ref = make_channel_ref(&SourceType::M3u, "list.test", "1", "n.tv", "Weather & Sport");
+        let plain_ref = make_channel_ref(&SourceType::M3u, "list.test", "2", "p.tv", "Plain");
+        assert_eq!(db.get_channel_by_id(&old_ids[0]).unwrap().unwrap().provider_name, "Weather & Sport");
+        {
+            let w = db.writer.lock();
+            w.execute(
+                "INSERT INTO channel_edits (channel_ref, is_favorite, is_locked, custom_name) VALUES (?1, 1, 1, 'Mine')",
+                params![old_ref],
+            )
+            .unwrap();
+            w.execute("INSERT INTO channel_edits (channel_ref, is_favorite) VALUES (?1, 1)", params![plain_ref]).unwrap();
+        }
+        db.set_epg_mapping(&old_ref, "s1", "weather.tv", 1).unwrap();
+        db.record_recent_channel(&old_ids[0], 5).unwrap();
+        db.set_setting("last_channel_id", &old_ids[0]).unwrap();
+
+        let new_ids = load(false);
+        assert_ne!(new_ids[0], old_ids[0], "the id hashes the name");
+        assert_eq!(new_ids[1], old_ids[1]);
+        let new_ref = make_channel_ref(&SourceType::M3u, "list.test", "1", "n.tv", "News, Weather & Sport");
+        assert_eq!(db.get_channel_by_id(&new_ids[0]).unwrap().unwrap().provider_name, "News, Weather & Sport");
+        assert_eq!(edits(&new_ref), Some((1, 1, Some("Mine".into()))), "favourite, lock and custom name follow");
+        assert_eq!(edits(&old_ref), None);
+        let maps = db.list_epg_mappings().unwrap();
+        assert_eq!(maps.len(), 1);
+        assert_eq!(maps[0].channel_ref, new_ref, "a guide match follows too (P4-12)");
+        assert_eq!(edits(&plain_ref), Some((1, 0, None)), "an unchanged channel keeps its edits");
+        let recents: Vec<String> = db
+            .writer
+            .lock()
+            .prepare("SELECT channel_id FROM recents")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(recents, [new_ids[0].clone()]);
+        assert_eq!(db.get_setting::<String>("last_channel_id").unwrap(), Some(new_ids[0].clone()));
+
+        // The next refresh changes nothing.
+        load(false);
+        assert_eq!(edits(&new_ref), Some((1, 1, Some("Mine".into()))));
+        assert_eq!(db.get_setting::<String>("last_channel_id").unwrap(), Some(new_ids[0].clone()));
     }
 
     #[test]

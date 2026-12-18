@@ -166,14 +166,15 @@ pub async fn check_provider_status(
         urlencoding_component(&creds.username),
         urlencoding_component(&creds.password)
     );
-    let mut req = client.get(&url).timeout(std::time::Duration::from_secs(8));
-    if !user_agent.trim().is_empty() {
-        req = req.header("User-Agent", user_agent.trim());
-    }
-    if !referrer.trim().is_empty() {
-        req = req.header("Referer", referrer.trim());
-    }
-    match req.send().await {
+    let sent = crate::net::host_guard::get(
+        client,
+        &url,
+        user_agent,
+        referrer,
+        Some(std::time::Duration::from_secs(8)),
+    )
+    .await;
+    match sent {
         Ok(resp) => {
             let code = resp.status().as_u16() as i32;
             let body = resp.text().await.unwrap_or_default();
@@ -441,14 +442,9 @@ pub async fn test_xtream_connection_with_headers(
             urlencoding_component(&creds.username),
             urlencoding_component(&creds.password)
         );
-        let mut req = client.get(&url);
-        if !user_agent.trim().is_empty() {
-            req = req.header("User-Agent", user_agent.trim());
-        }
-        if !referrer.trim().is_empty() {
-            req = req.header("Referer", referrer.trim());
-        }
-        match req.send().await {
+        // The user asked for a real attempt: start this host from a clean record (P4-13).
+        crate::net::host_guard::reset_url(&url);
+        match crate::net::host_guard::get(client, &url, user_agent, referrer, None).await {
             Ok(resp) => {
                 let code = resp.status().as_u16() as i32;
                 let body = resp.text().await.unwrap_or_default();
@@ -886,14 +882,7 @@ async fn send_with_headers(
     user_agent: &str,
     referrer: &str,
 ) -> AppResult<reqwest::Response> {
-    let mut req = client.get(url);
-    if !user_agent.trim().is_empty() {
-        req = req.header("User-Agent", user_agent.trim());
-    }
-    if !referrer.trim().is_empty() {
-        req = req.header("Referer", referrer.trim());
-    }
-    let resp = req.send().await?;
+    let resp = crate::net::host_guard::get(client, url, user_agent, referrer, None).await?;
     if !resp.status().is_success() {
         return Err(AppError::Invalid(format!("Provider returned HTTP {}", resp.status())));
     }
@@ -1379,7 +1368,22 @@ pub fn parse_movie_detail_json(vod_id: &str, json: &Value) -> VodMovieDetail {
         country: value_as_str(info.get("country")),
         backdrop: extract_backdrop(info),
         release_date,
+        tmdb_id: tmdb_id_of(&[info, movie_data]),
     }
+}
+
+/// A provider's TMDB id (`tmdb_id` or `tmdb`, number or text), when it is a plain number.
+fn tmdb_id_of(objs: &[&Value]) -> String {
+    for o in objs {
+        for k in ["tmdb_id", "tmdb"] {
+            let v = value_as_str(o.get(k));
+            let v = v.trim();
+            if !v.is_empty() && v.len() <= 10 && v.bytes().all(|b| b.is_ascii_digit()) && v != "0" {
+                return v.to_string();
+            }
+        }
+    }
+    String::new()
 }
 
 pub async fn fetch_movie_detail(
@@ -1503,6 +1507,7 @@ pub fn parse_series_detail_json(series_id: &str, json: &Value) -> VodSeriesDetai
         backdrop: extract_backdrop(info),
         episode_run_time: value_as_i64(info.get("episode_run_time")).unwrap_or(0) as i32,
         release_date,
+        tmdb_id: tmdb_id_of(&[info]),
     }
 }
 
@@ -1687,16 +1692,14 @@ async fn get_text_with_headers_timeout(
     referrer: &str,
     timeout_secs: u64,
 ) -> AppResult<String> {
-    let mut req = client
-        .get(url)
-        .timeout(std::time::Duration::from_secs(timeout_secs));
-    if !user_agent.trim().is_empty() {
-        req = req.header("User-Agent", user_agent.trim());
-    }
-    if !referrer.trim().is_empty() {
-        req = req.header("Referer", referrer.trim());
-    }
-    let resp = req.send().await?;
+    let resp = crate::net::host_guard::get(
+        client,
+        url,
+        user_agent,
+        referrer,
+        Some(std::time::Duration::from_secs(timeout_secs)),
+    )
+    .await?;
     if !resp.status().is_success() {
         return Err(AppError::Invalid(format!(
             "Provider returned HTTP {}",

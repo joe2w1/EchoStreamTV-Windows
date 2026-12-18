@@ -138,6 +138,25 @@ pub struct EpgProgram {
     pub poster_url: String,
 }
 
+/// A channel matched by hand to a channel of a guide (P4-12).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EpgMapping {
+    pub channel_ref: String,
+    pub epg_source_id: String,
+    pub epg_channel_id: String,
+}
+
+/// A channel a source's guide lists, for the match dialog (P4-12).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EpgChannelHit {
+    pub source_id: String,
+    pub source_name: String,
+    pub xmltv_id: String,
+    pub names: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReminderItem {
@@ -289,6 +308,26 @@ pub struct VodCategory {
     pub name: String,
 }
 
+/// P4-21: one copy of a movie, in one source: the same film by title and year.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct VodCopy {
+    pub source_id: String,
+    pub source_name: String,
+    pub vod_id: String,
+    pub title: String,
+    pub year: String,
+    pub ext: String,
+    /// The same title word for word, not only once tags and a year are set aside.
+    pub exact: bool,
+    /// The copy the request was made from.
+    #[serde(default)]
+    pub current: bool,
+    /// The user's preferred copy of this movie.
+    #[serde(default)]
+    pub pinned: bool,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VodTitle {
@@ -336,6 +375,9 @@ pub struct VodMovieDetail {
     pub backdrop: String,
     #[serde(default)]
     pub release_date: String,
+    /// The TMDB id the provider gives (Xtream `tmdb_id`), digits only; a hint for P4-15.
+    #[serde(default)]
+    pub tmdb_id: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -380,6 +422,9 @@ pub struct VodSeriesDetail {
     pub episode_run_time: i32,
     #[serde(default)]
     pub release_date: String,
+    /// The TMDB id the provider gives, if any (P4-15).
+    #[serde(default)]
+    pub tmdb_id: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

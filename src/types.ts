@@ -61,6 +61,21 @@ export interface ChannelItem {
   listOrder: number;
 }
 
+/** A channel matched by hand to a guide channel (P4-12). */
+export interface EpgMapping {
+  channelRef: string;
+  epgSourceId: string;
+  epgChannelId: string;
+}
+
+/** A channel a source's guide lists (P4-12). */
+export interface EpgChannelHit {
+  sourceId: string;
+  sourceName: string;
+  xmltvId: string;
+  names: string[];
+}
+
 export interface EpgProgram {
   id: string;
   sourceId: string;
@@ -264,6 +279,8 @@ export interface VodMovieDetail {
   country: string;
   backdrop: string;
   releaseDate: string;
+  /** The provider's TMDB id, digits only (P4-15). */
+  tmdbId?: string;
 }
 
 export interface VodEpisode {
@@ -297,6 +314,114 @@ export interface VodSeriesDetail {
   episodeRunTime: number;
   releaseDate: string;
   seasons: VodSeason[];
+  tmdbId?: string;
+}
+
+// ---- One movie in several sources (P4-21) ----
+
+export interface VodCopy {
+  sourceId: string;
+  sourceName: string;
+  vodId: string;
+  title: string;
+  year: string;
+  ext: string;
+  /** The same title word for word, once tags are set aside. */
+  exact: boolean;
+  /** The copy the request was made from. */
+  current: boolean;
+  /** The user's preferred copy of this movie. */
+  pinned: boolean;
+}
+
+export interface TitleSources {
+  matchKey: string;
+  copies: VodCopy[];
+}
+
+/** The copy play_vod_movie started: the preferred one when a movie has one. */
+export interface PlayedCopy {
+  sourceId: string;
+  vodId: string;
+  sourceName: string;
+  pinned: boolean;
+  fallbacks: number;
+}
+
+/** A movie moved to another source's copy: its server said it doesn't have it. */
+export interface VodSourceFallbackEvent {
+  fromSourceId: string;
+  toSourceId: string;
+  toVodId: string;
+  httpStatus: number;
+  remaining: number;
+}
+
+// ---- TMDB details (P4-15) ----
+
+export interface TmdbPerson {
+  name: string;
+  /** The character, or "Director" / "Creator". */
+  role: string;
+  profileUrl: string;
+}
+
+export interface TmdbInfo {
+  tmdbId: number;
+  media: "movie" | "tv";
+  title: string;
+  originalTitle: string;
+  overview: string;
+  tagline: string;
+  year: number;
+  releaseDate: string;
+  runtimeMin: number;
+  genres: string[];
+  voteAverage: number;
+  voteCount: number;
+  backdropUrl: string;
+  posterUrl: string;
+  cast: TmdbPerson[];
+  directors: TmdbPerson[];
+  status: string;
+  pageUrl: string;
+}
+
+export interface TmdbEnrichRequest {
+  kind: "movie" | "series";
+  title: string;
+  originalTitle: string;
+  year: number | null;
+  tmdbId: string;
+}
+
+export interface TmdbEnrichOutcome {
+  info: TmdbInfo | null;
+  fromCache: boolean;
+  /** Why there is no info: "off", "No confident TMDB match", a pause or an outage. */
+  note: string;
+  requests: number;
+  ms: number;
+}
+
+export interface TmdbSettingsView {
+  enabled: boolean;
+  language: string;
+  hasKey: boolean;
+  pausedSec: number;
+  attribution: string;
+}
+
+export interface TmdbSettingsInput {
+  enabled: boolean;
+  language: string;
+  /** Omitted: keep the saved key; "": remove it. */
+  apiKey?: string;
+}
+
+export interface TmdbCacheStats {
+  rows: number;
+  bytes: number;
 }
 
 /** Sent after a refresh, guide import or VOD sync commits (P2-06). */
@@ -318,6 +443,95 @@ export interface JobEvent {
   total: number;
   state: "running" | "completed" | "failed" | "cancelled";
   message: string | null;
+}
+
+/** Settings › Playback › External Player (P4-10); kept apart from playback settings. */
+export interface ExternalPlayerSettings {
+  preferred: "auto" | "mpv" | "vlc";
+  mpvPath: string;
+  vlcPath: string;
+}
+
+/** The players found (configured path, PATH, install folders), with their paths. */
+export interface ExternalPlayersFound {
+  mpv: string | null;
+  vlc: string | null;
+  preferred: string;
+}
+
+export interface ExternalStatus {
+  running: boolean;
+  player: string;
+  pid: number;
+  title: string;
+  itemKey: string;
+  positionSec: number;
+  durationSec: number;
+}
+
+/** A movie, episode or catch-up programme in the download queue (P4-11). */
+export interface DownloadItem {
+  id: string;
+  sourceId: string;
+  kind: "movie" | "episode" | "catchup";
+  itemKey: string;
+  refId: string;
+  seriesId: string;
+  ext: string;
+  title: string;
+  subtitle: string;
+  posterUrl: string;
+  startUtcMs: number;
+  stopUtcMs: number;
+  filePath: string;
+  status: "queued" | "downloading" | "paused" | "completed" | "failed" | "canceled";
+  bytesDone: number;
+  totalBytes: number;
+  error: string;
+  createdAtMs: number;
+  updatedAtMs: number;
+  completedAtMs: number;
+  season: number;
+  episodeNum: number;
+  filePresent: boolean;
+}
+
+export interface DownloadProgress {
+  id: string;
+  bytesDone: number;
+  totalBytes: number;
+  bytesPerSec: number;
+  note: string;
+}
+
+export interface EnqueueDownloadInput {
+  kind: "movie" | "episode" | "catchup";
+  sourceId?: string;
+  refId: string;
+  seriesId?: string;
+  ext?: string;
+  title: string;
+  subtitle?: string;
+  posterUrl?: string;
+  startUtcMs?: number;
+  stopUtcMs?: number;
+  season?: number;
+  episodeNum?: number;
+}
+
+export interface EnqueueDownloadResult {
+  item: DownloadItem;
+  existing: boolean;
+}
+
+export interface ExternalEnded {
+  player: string;
+  title: string;
+  itemKey: string;
+  positionSec: number;
+  durationSec: number;
+  finished: boolean;
+  saved: boolean;
 }
 
 export interface VodResumeEntry {

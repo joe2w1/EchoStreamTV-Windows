@@ -11,9 +11,16 @@ import type {
   VodSeriesDetail,
   VodSortMode,
   VodTitle,
+  TmdbEnrichRequest,
+  TmdbInfo,
+  TmdbPerson,
+  PlayedCopy,
+  TitleSources,
 } from "../types";
 import { clear, el, formatDurationSec, showToast } from "../utils/dom";
 import { promptParentalPin } from "./PinModal";
+import { createDownloadButton } from "../state/downloads";
+import { TMDB_ATTRIBUTION } from "../utils/tmdb";
 
 const LANG_STORAGE_KEY = "echostream_vod_lang";
 const PAGE_LIMIT = 200;
@@ -81,6 +88,150 @@ function attachImageGuard(
     if (img.naturalWidth <= 1 || img.naturalHeight <= 1) hide();
     else markLoaded();
   }
+}
+
+function yearOf(...values: (string | undefined)[]): number | null {
+  for (const v of values) {
+    const m = /(19|20)\d{2}/.exec(v || "");
+    if (m) return Number(m[0]);
+  }
+  return null;
+}
+
+function tmdbPeopleRow(label: string, people: TmdbPerson[]): HTMLElement {
+  const row = el("div", "tmdb-people");
+  row.appendChild(el("div", "tmdb-people-label", label));
+  const list = el("div", "tmdb-people-list");
+  for (const p of people) {
+    const chip = el("div", "tmdb-person");
+    const face = el("div", "tmdb-person-face");
+    face.textContent = titleMonogram(p.name);
+    if (p.profileUrl) {
+      const img = el("img") as HTMLImageElement;
+      img.alt = "";
+      img.loading = "lazy";
+      attachImageGuard(img, { onLoad: () => face.classList.add("has-photo") });
+      img.src = p.profileUrl;
+      face.appendChild(img);
+    }
+    const text = el("div", "tmdb-person-text");
+    text.append(el("span", "tmdb-person-name", p.name));
+    if (p.role) text.append(el("span", "tmdb-person-role", p.role));
+    chip.append(face, text);
+    list.appendChild(chip);
+  }
+  row.appendChild(list);
+  return row;
+}
+
+/**
+ * P4-15: patches a detail pane the provider's data already fills. TMDB's backdrop and poster are
+ * used where the provider has none; its overview, tagline, cast, directors, genres and score
+ * are added. Stream details (quality, audio, subtitles) stay the provider's.
+ */
+function applyTmdbDetail(body: HTMLElement, info: TmdbInfo): void {
+  const hero = body.querySelector<HTMLElement>(".vod-detail-hero");
+  if (hero && info.backdropUrl && !hero.querySelector(".vod-detail-backdrop")) {
+    const bg = el("img", "vod-detail-backdrop tmdb-backdrop") as HTMLImageElement;
+    bg.alt = "";
+    attachImageGuard(bg);
+    bg.src = info.backdropUrl;
+    hero.prepend(bg);
+  }
+  const posterWrap = hero?.querySelector<HTMLElement>(".vod-detail-poster-wrap");
+  if (posterWrap && info.posterUrl && !posterWrap.querySelector(".vod-detail-poster")) {
+    const poster = el("img", "vod-detail-poster") as HTMLImageElement;
+    poster.alt = info.title;
+    attachImageGuard(poster, {
+      onLoad: () => posterWrap.classList.add("has-poster"),
+      onBroken: () => posterWrap.classList.remove("has-poster"),
+    });
+    poster.src = info.posterUrl;
+    posterWrap.appendChild(poster);
+  }
+  const textCol = hero?.querySelector<HTMLElement>(".panel-title")?.parentElement;
+  if (textCol) {
+    const badges: string[] = [];
+    if (info.voteCount > 0) badges.push(`TMDB ★ ${info.voteAverage.toFixed(1)}`);
+    badges.push(...info.genres.slice(0, 4));
+    if (info.status) badges.push(info.status);
+    if (badges.length) {
+      const row = el("div", "vod-badge-row tmdb-badges");
+      for (const b of badges) row.appendChild(el("span", "vod-meta-badge", b));
+      textCol.appendChild(row);
+    }
+  }
+  const plot = body.querySelector<HTMLElement>(".vod-detail-plot");
+  if (plot) {
+    if (info.overview) plot.textContent = info.overview;
+    if (info.tagline) plot.before(el("p", "tmdb-tagline", info.tagline));
+  }
+  if (info.directors.length || info.cast.length) {
+    const people = el("div", "tmdb-people-block");
+    if (info.directors.length) {
+      people.appendChild(tmdbPeopleRow(info.media === "tv" ? "Created by" : "Directed by", info.directors));
+    }
+    if (info.cast.length) people.appendChild(tmdbPeopleRow("Cast", info.cast));
+    const grid = body.querySelector(".vod-meta-grid");
+    if (grid) grid.replaceWith(people);
+    else plot?.after(people);
+  }
+  const credit = el("p", "tmdb-attribution", `Details and images from TMDB. ${TMDB_ATTRIBUTION}`);
+  body.appendChild(credit);
+  body.dataset.tmdb = String(info.tmdbId);
+  body.dataset.tmdbAt = performance.now().toFixed(0);
+}
+
+/** P4-21: after a play, the session follows the copy that actually started. */
+function followPlayedCopy(played: PlayedCopy | null | undefined, sourceId: string, vodId: string): void {
+  if (!played || (played.sourceId === sourceId && played.vodId === vodId)) return;
+  vodContinuity.switchMovieSource(played.sourceId, played.vodId);
+  showToast(`Playing from ${played.sourceName || "another source"}${played.pinned ? " (your preferred source)" : ""}`, "ok");
+}
+
+/**
+ * P4-21: the movie's copies in other sources, each with "Prefer" to pin it. Shown only when
+ * there is more than one; re-reads the list after each change.
+ */
+function fillSourcesBlock(box: HTMLElement, sourceId: string, vodId: string, ts: TitleSources): void {
+  clear(box);
+  box.hidden = ts.copies.length < 2;
+  if (box.hidden) return;
+  box.appendChild(el("div", "tmdb-people-label", `Available from ${ts.copies.length} sources`));
+  const list = el("div", "vod-source-list");
+  for (const c of ts.copies) {
+    const row = el("div", `vod-source-row${c.pinned ? " pinned" : ""}${c.current ? " current" : ""}`);
+    row.dataset.sourceId = c.sourceId;
+    row.dataset.vodId = c.vodId;
+    const text = el("div", "vod-source-text");
+    text.appendChild(el("span", "vod-source-name", c.sourceName || c.sourceId));
+    const meta = [c.title, c.year, (c.ext || "").toUpperCase(), c.current ? "this page" : "", c.exact ? "" : "similar title"].filter(Boolean);
+    text.appendChild(el("span", "vod-source-meta", meta.join(" · ")));
+    const pin = el("button", `btn-glass vod-source-pin${c.pinned ? " active" : ""}`, c.pinned ? "★ Preferred" : "☆ Prefer");
+    pin.title = c.pinned ? "Stop preferring this source" : "Play this movie from this source first";
+    pin.onclick = async () => {
+      pin.disabled = true;
+      try {
+        await api.setVodSourcePin(c.sourceId, c.vodId, !c.pinned);
+        fillSourcesBlock(box, sourceId, vodId, await api.vodTitleSources(sourceId, vodId));
+      } catch (err) {
+        showToast(`${err}`, "error");
+        pin.disabled = false;
+      }
+    };
+    row.append(text, pin);
+    list.appendChild(row);
+  }
+  box.appendChild(list);
+  const pinned = ts.copies.find((c) => c.pinned);
+  const first = pinned || ts.copies.find((c) => c.current);
+  box.appendChild(
+    el(
+      "p",
+      "panel-subtitle vod-source-note",
+      `Plays from ${first?.sourceName || "this source"}${pinned ? " (preferred)" : ""}. If its server doesn't have the file, the next source plays.`,
+    ),
+  );
 }
 
 function resetImagesIn(container: HTMLElement): void {
@@ -799,12 +950,10 @@ export function createVodView(): VodViewHandle {
             posterUrl: entry.posterUrl,
             resumeSec,
           });
-          await api.playVodMovie(
+          followPlayedCopy(
+            await api.playVodMovie(entry.sourceId, entry.streamId, entry.title, entry.ext || "mp4", resumeSec),
             entry.sourceId,
             entry.streamId,
-            entry.title,
-            entry.ext || "mp4",
-            resumeSec,
           );
         }
         close();
@@ -1151,7 +1300,7 @@ export function createVodView(): VodViewHandle {
     sourceId: string,
     t: VodTitle,
     close: () => void,
-  ) => {
+  ): Promise<TmdbEnrichRequest> => {
     const detail: VodMovieDetail = await api.fetchMovieDetail(sourceId, t.id);
     const resumeKey = `movie:${sourceId}:${t.id}`;
     let resume = await api.getVodResume(resumeKey);
@@ -1244,13 +1393,31 @@ export function createVodView(): VodViewHandle {
           posterUrl: poster,
           resumeSec,
         });
-        await api.playVodMovie(sourceId, movieId, title, ext, resumeSec);
+        followPlayedCopy(await api.playVodMovie(sourceId, movieId, title, ext, resumeSec), sourceId, movieId);
         close();
         store.set({ activeView: "live" });
       } catch (err) {
         showToast(`Playback failed: ${err}`, "error");
       }
     };
+
+    // P4-11: downloads the movie for offline playback; a locked movie asks for the PIN first.
+    const dlBtn = createDownloadButton(
+      movieItemKey,
+      () => ({
+        kind: "movie",
+        sourceId,
+        refId: movieId,
+        title: detail.name || t.name,
+        subtitle: detail.year || t.year || "",
+        ext: detail.ext || t.ext || "mp4",
+        posterUrl: detail.poster || t.poster || "",
+      }),
+      "btn-glass",
+      async () =>
+        !lockCtrl.isLocked() ||
+        (await promptParentalPin(`"${detail.name || t.name}" is locked.`, { channelId: movieItemKey })),
+    );
 
     const wlBtn = await createWatchlistButton({
       itemKey: `movie:${sourceId}:${t.id}`,
@@ -1281,7 +1448,7 @@ export function createVodView(): VodViewHandle {
           showToast("Removed from watch history", "ok");
           renderActionButtons();
         };
-        row.append(resBtn, startBtn, rmBtn, wlBtn, lockCtrl.btn);
+        row.append(resBtn, startBtn, rmBtn, wlBtn, dlBtn, lockCtrl.btn);
       } else if (resume && resume.finished) {
         const againBtn = el("button", "btn-primary", "▶ Watch Again");
         againBtn.onclick = () => void playMovie(0);
@@ -1292,16 +1459,33 @@ export function createVodView(): VodViewHandle {
           showToast("Removed from watch history", "ok");
           renderActionButtons();
         };
-        row.append(againBtn, rmBtn, wlBtn, lockCtrl.btn);
+        row.append(againBtn, rmBtn, wlBtn, dlBtn, lockCtrl.btn);
       } else {
         const playBtn = el("button", "btn-primary", "▶ Play Movie");
         playBtn.onclick = () => void playMovie(0);
-        row.append(playBtn, wlBtn, lockCtrl.btn);
+        row.append(playBtn, wlBtn, dlBtn, lockCtrl.btn);
       }
     };
 
     renderActionButtons();
     body.appendChild(row);
+    // P4-21: the same movie in the other sources, filled in when found.
+    const sourcesBox = el("div", "vod-sources");
+    sourcesBox.hidden = true;
+    body.appendChild(sourcesBox);
+    void api
+      .vodTitleSources(sourceId, movieId)
+      .then((ts) => {
+        if (sourcesBox.isConnected) fillSourcesBlock(sourcesBox, sourceId, movieId, ts);
+      })
+      .catch(() => {});
+    return {
+      kind: "movie",
+      title: detail.name || t.name,
+      originalTitle: t.name,
+      year: yearOf(detail.releaseDate, detail.year, t.year, t.name),
+      tmdbId: detail.tmdbId || "",
+    };
   };
 
   const renderSeriesDetail = async (
@@ -1309,7 +1493,7 @@ export function createVodView(): VodViewHandle {
     sourceId: string,
     t: VodTitle,
     close: () => void,
-  ) => {
+  ): Promise<TmdbEnrichRequest> => {
     const detail: VodSeriesDetail = await api.fetchSeriesDetail(sourceId, t.id);
     const progressList = await api.listSeriesProgress(sourceId, detail.id || t.id).catch(() => []);
 
@@ -1529,6 +1713,29 @@ export function createVodView(): VodViewHandle {
         topRow.style.gap = "8px";
 
         topRow.appendChild(el("strong", undefined, `S${seasonObj.season}E${ep.num} · ${ep.title}`));
+        // P4-11: each episode can be downloaded on its own.
+        const epSeriesTitle = detail.name || t.name;
+        const epLabel = `S${seasonObj.season}E${ep.num} · ${ep.title}`;
+        const epDl = createDownloadButton(
+          `episode:${sourceId}:${ep.id}`,
+          () => ({
+            kind: "episode",
+            sourceId,
+            refId: ep.id,
+            seriesId,
+            title: `${epSeriesTitle} ${epLabel}`,
+            subtitle: epLabel,
+            ext: ep.ext || "mp4",
+            posterUrl: detail.poster || t.poster || "",
+            season: seasonObj.season,
+            episodeNum: ep.num,
+          }),
+          "btn-glass download-btn-small",
+          async () =>
+            !lockCtrl.isLocked() ||
+            (await promptParentalPin(`"${epSeriesTitle}" is locked.`, { channelId: seriesItemKey })),
+        );
+        topRow.appendChild(epDl);
         const durLabel =
           ep.duration || (ep.durationSecs > 0 ? formatDurationSec(ep.durationSecs) : "");
         if (durLabel) {
@@ -1564,7 +1771,17 @@ export function createVodView(): VodViewHandle {
     };
 
     renderSeasonEpisodes();
+    return {
+      kind: "series",
+      title: detail.name || t.name,
+      originalTitle: t.name,
+      year: yearOf(detail.releaseDate, detail.year, t.year, t.name),
+      tmdbId: detail.tmdbId || "",
+    };
   };
+
+  /** Each detail pane opened; a TMDB answer for an older one is dropped (P4-15). */
+  let detailSeq = 0;
 
   const openDetailModal = async (t: VodTitle, explicitSourceId?: string) => {
     if (store.get().modalStack.includes("vod-detail")) {
@@ -1599,15 +1816,29 @@ export function createVodView(): VodViewHandle {
     document.body.appendChild(backdrop);
 
     const sourceId = explicitSourceId || loadedSourceId || resolveSelectedSource()?.id || "";
+    const seq = ++detailSeq;
+    let request: TmdbEnrichRequest;
     try {
       if (!t.isSeries) {
-        await renderMovieDetail(body, sourceId, t, close);
+        request = await renderMovieDetail(body, sourceId, t, close);
       } else {
-        await renderSeriesDetail(body, sourceId, t, close);
+        request = await renderSeriesDetail(body, sourceId, t, close);
       }
     } catch (err) {
       clear(body);
       body.appendChild(el("p", "panel-subtitle", `Error loading details: ${err}`));
+      return;
+    }
+    // P4-15: the provider's details are on screen; TMDB's patch them when they come (at once from
+    // the cache), unless another pane opened meanwhile. Off or failing, nothing changes here.
+    body.dataset.providerAt = performance.now().toFixed(0);
+    try {
+      const out = await api.tmdbEnrich(request);
+      if (seq !== detailSeq || !body.isConnected) return;
+      body.dataset.tmdbNote = out.note;
+      if (out.info) applyTmdbDetail(body, out.info);
+    } catch {
+      // TMDB is an extra: the provider's details stay.
     }
   };
 
@@ -1679,6 +1910,13 @@ export function createVodView(): VodViewHandle {
     mode = "watchlist";
     void loadWatchlistView();
   };
+
+  // P4-10: an external player closed; its last position is in the progress lists now.
+  void api.onExternalPlayerEnded((ev) => {
+    if (!ev.saved || store.get().activeView !== "vod") return;
+    if (mode === "continue") void loadProgressView(true);
+    else if (mode === "history") void loadProgressView(false);
+  });
 
   store.subscribe((s) => {
     const active = s.sources.filter((x) => x.isActive);

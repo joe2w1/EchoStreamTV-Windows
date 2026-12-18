@@ -3,6 +3,18 @@ import { listen, UnlistenFn } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import type {
   AudioDeviceInfo,
+  PlayedCopy,
+  TitleSources,
+  VodSourceFallbackEvent,
+  TmdbCacheStats,
+  TmdbEnrichOutcome,
+  TmdbEnrichRequest,
+  TmdbSettingsInput,
+  TmdbSettingsView,
+  DownloadItem,
+  DownloadProgress,
+  EnqueueDownloadInput,
+  EnqueueDownloadResult,
   CatalogStats,
   ChannelGroup,
   ChannelItem,
@@ -12,6 +24,8 @@ import type {
   CatalogUpdated,
   StartupStatus,
   EditSessionInfo,
+  EpgChannelHit,
+  EpgMapping,
   EpgProgram,
   MultiViewPersistedState,
   MultiViewSlotStatusInfo,
@@ -41,6 +55,10 @@ import type {
   VodTitle,
   VodTitlePage,
   VodWatchlistEntry,
+  ExternalEnded,
+  ExternalPlayerSettings,
+  ExternalPlayersFound,
+  ExternalStatus,
 } from "../types";
 
 export const api = {
@@ -65,6 +83,14 @@ export const api = {
     invoke<SourceSummary>("update_source", { sourceId, name, epgOffsetMinutes, userAgent, referrer }),
   updateSourceEpgUrl: (sourceId: string, epgUrl: string) =>
     invoke<SourceSummary>("update_source_epg_url", { sourceId, epgUrl }),
+  // P4-12: guide channels matched by hand.
+  listEpgMappings: () => invoke<EpgMapping[]>("list_epg_mappings"),
+  setEpgMapping: (channelRef: string, epgSourceId: string, epgChannelId: string) =>
+    invoke<void>("set_epg_mapping", { channelRef, epgSourceId, epgChannelId }),
+  deleteEpgMapping: (channelRef: string) => invoke<boolean>("delete_epg_mapping", { channelRef }),
+  searchEpgChannels: (query: string, limit?: number) =>
+    invoke<EpgChannelHit[]>("search_epg_channels", { query, limit }),
+  refreshSourceGuide: (sourceId: string) => invoke<void>("refresh_source_guide", { sourceId }),
   toggleSourceActive: (sourceId: string, active: boolean) =>
     invoke<void>("toggle_source_active", { sourceId, active }),
   setSourcePrimary: (sourceId: string) =>
@@ -147,8 +173,14 @@ export const api = {
   playChannel: (channelId: string) => invoke<void>("play_channel", { channelId }),
   playCatchup: (channelId: string, programTitle: string, startUtcMs: number, stopUtcMs: number) =>
     invoke<void>("play_catchup", { channelId, programTitle, startUtcMs, stopUtcMs }),
+  /** Plays the movie's preferred copy when it has one (P4-21), with its other copies to fall back to. */
   playVodMovie: (sourceId: string, vodId: string, title: string, ext: string, resumeSec?: number) =>
-    invoke<void>("play_vod_movie", { sourceId, vodId, title, ext, resumeSec: resumeSec ?? null }),
+    invoke<PlayedCopy>("play_vod_movie", { sourceId, vodId, title, ext, resumeSec: resumeSec ?? null }),
+  vodTitleSources: (sourceId: string, vodId: string) => invoke<TitleSources>("vod_title_sources", { sourceId, vodId }),
+  setVodSourcePin: (sourceId: string, vodId: string, pinned: boolean) =>
+    invoke<TitleSources>("set_vod_source_pin", { sourceId, vodId, pinned }),
+  onVodSourceFallback: (cb: (ev: VodSourceFallbackEvent) => void): Promise<UnlistenFn> =>
+    listen<VodSourceFallbackEvent>("vod-source-fallback", (ev) => cb(ev.payload)),
   playVodEpisode: (
     sourceId: string,
     episodeId: string,
@@ -175,6 +207,8 @@ export const api = {
   selectTrack: (kind: "audio" | "sub", id: number) => invoke<void>("select_track", { kind, id }),
   getTelemetry: () => invoke<PlayerTelemetry>("get_telemetry"),
   getPlayerLogs: () => invoke<string[]>("get_player_logs"),
+  /** Copyable playback report without credentials (P4-13). */
+  getPlaybackReport: () => invoke<string>("get_playback_report"),
   getPlaybackLogPath: () => invoke<string>("get_playback_log_path"),
   listAudioDevices: () => invoke<AudioDeviceInfo[]>("list_audio_devices"),
   syncVideoBounds: () => invoke<void>("sync_video_bounds"),
@@ -325,6 +359,40 @@ export const api = {
     listen<MultiViewSlotStatusInfo[]>("multiview-status", (ev) => cb(ev.payload)),
   /** P3-09: the backend stopped every tile (leaving Multi-View, Stop All, or a minimize). */
   onMultiviewStopped: (cb: () => void): Promise<UnlistenFn> => listen("multiview-stopped", () => cb()),
+
+  // P4-10: external player handoff.
+  getExternalPlayerSettings: () => invoke<ExternalPlayerSettings>("get_external_player_settings"),
+  saveExternalPlayerSettings: (settings: ExternalPlayerSettings) =>
+    invoke<ExternalPlayerSettings>("save_external_player_settings", { settings }),
+  findExternalPlayers: () => invoke<ExternalPlayersFound>("find_external_players"),
+  /** Hands what plays (or failed) to mpv or VLC; `resume` keeps a VOD title's position saved. */
+  playExternal: (player: "mpv" | "vlc" | null, resume: VodResumeEntry | null) =>
+    invoke<ExternalStatus>("play_external", { player, resume }),
+  externalPlayerStatus: () => invoke<ExternalStatus>("external_player_status"),
+  closeExternalPlayer: () => invoke<ExternalStatus>("close_external_player"),
+
+  // TMDB details (P4-15)
+  getTmdbSettings: () => invoke<TmdbSettingsView>("get_tmdb_settings"),
+  saveTmdbSettings: (input: TmdbSettingsInput) => invoke<TmdbSettingsView>("save_tmdb_settings", { input }),
+  checkTmdbKey: (apiKey: string | null) => invoke<string>("check_tmdb_key", { apiKey }),
+  tmdbCacheStats: () => invoke<TmdbCacheStats>("tmdb_cache_stats"),
+  clearTmdbCache: () => invoke<number>("clear_tmdb_cache"),
+  tmdbEnrich: (request: TmdbEnrichRequest) => invoke<TmdbEnrichOutcome>("tmdb_enrich", { request }),
+
+  // Downloads (P4-11)
+  listDownloads: () => invoke<DownloadItem[]>("list_downloads"),
+  enqueueDownload: (input: EnqueueDownloadInput) => invoke<EnqueueDownloadResult>("enqueue_download", { input }),
+  pauseDownload: (id: string) => invoke<void>("pause_download", { id }),
+  resumeDownload: (id: string) => invoke<void>("resume_download", { id }),
+  cancelDownload: (id: string) => invoke<void>("cancel_download", { id }),
+  removeDownload: (id: string, deleteFile: boolean) => invoke<void>("remove_download", { id, deleteFile }),
+  playDownload: (id: string, resumeSec: number | null) => invoke<void>("play_download", { id, resumeSec }),
+  showDownload: (id: string | null) => invoke<void>("show_download", { id }),
+  onDownloadsChanged: (cb: () => void): Promise<UnlistenFn> => listen("downloads-changed", () => cb()),
+  onDownloadProgress: (cb: (list: DownloadProgress[]) => void): Promise<UnlistenFn> =>
+    listen<DownloadProgress[]>("download-progress", (ev) => cb(ev.payload)),
+  onExternalPlayerEnded: (cb: (ev: ExternalEnded) => void): Promise<UnlistenFn> =>
+    listen<ExternalEnded>("external-player-ended", (ev) => cb(ev.payload)),
 
   win: () => getCurrentWindow(),
 };
