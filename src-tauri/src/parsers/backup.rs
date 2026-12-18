@@ -83,6 +83,19 @@ pub struct UniversalBackupV2 {
     pub platform: Value,
 }
 
+/// A channel matched by hand to a guide channel (P4-12), in `platform.windows.guideMatches`
+/// since Sprint 13: the other apps' readers keep to the shared fields.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupGuideMatch {
+    /// The channel's reference, as favourites use.
+    pub channel: String,
+    /// The guide's source by its source key; empty when that source is gone.
+    #[serde(default)]
+    pub guide_source: String,
+    pub guide_channel: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BackupImportReport {
@@ -348,12 +361,24 @@ pub fn export_backup_v2_checked(
         })
         .collect();
 
+    let guide_matches: Vec<BackupGuideMatch> = db
+        .list_epg_mappings()?
+        .into_iter()
+        .filter(|m| !is_unsafe_string(&m.epg_channel_id, &secret_list))
+        .map(|m| BackupGuideMatch {
+            channel: m.channel_ref,
+            guide_source: source_key_by_id.get(&m.epg_source_id).cloned().unwrap_or_default(),
+            guide_channel: m.epg_channel_id,
+        })
+        .collect();
+
     let playback = db.get_playback_settings()?;
     let display = db.get_display_settings()?;
     let mut platform = serde_json::json!({
         "windows": {
             "playback": playback,
-            "display": display
+            "display": display,
+            "guideMatches": guide_matches
         }
     });
     sanitize_json_value(&mut platform, &secret_list);
@@ -539,6 +564,19 @@ pub fn import_backup_v2(
                 restored_items += 1;
             }
         }
+        // Guide matches (Sprint 13). A guide source not here is stored as none, which every
+        // guide import allows, as for a match whose source was deleted.
+        if let Some(gm) = win.get("guideMatches") {
+            let matches: Vec<BackupGuideMatch> = serde_json::from_value(gm.clone()).unwrap_or_default();
+            for m in matches {
+                if m.channel.trim().is_empty() || m.guide_channel.trim().is_empty() || looks_like_login(&m.guide_channel) {
+                    continue;
+                }
+                let source_id = source_by_key.get(&m.guide_source).cloned().unwrap_or_default();
+                db.set_epg_mapping(&m.channel, &source_id, &m.guide_channel, now_ms)?;
+                restored_items += 1;
+            }
+        }
     }
 
     Ok(BackupImportReport {
@@ -557,8 +595,6 @@ mod tests {
     fn specs_dir() -> std::path::PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("..")
-            .join("..")
-            .join("EchoStreamTV")
             .join("specs")
     }
 
@@ -868,6 +904,47 @@ mod tests {
         assert_eq!(by_raw.get("10"), Some(&true));
         assert_eq!(by_raw.get("20"), Some(&true));
         assert_eq!(by_raw.get("30"), Some(&false));
+    }
+
+    #[test]
+    fn guide_matches_go_through_a_backup_by_source_key() {
+        use crate::models::EpgMapping;
+        let m = |c: &str, s: &str, g: &str| EpgMapping { channel_ref: c.into(), epg_source_id: s.into(), epg_channel_id: g.into() };
+        let db = Database::open_in_memory().unwrap();
+        db.upsert_source(&test_source("s1", SourceType::Xtream, "tv.test:8080")).unwrap();
+        let mut guide = test_source("s2", SourceType::M3u, "guide.test");
+        guide.slot = 2;
+        db.upsert_source(&guide).unwrap();
+        db.set_epg_mapping("x:tv.test:8080|s:42", "s2", "CNN.us", 1).unwrap();
+        db.set_epg_mapping("x:tv.test:8080|s:43", "deleted-source", "BBC.uk", 1).unwrap();
+        let backup = export_backup_v2(&db, 5).unwrap();
+        let json = serde_json::to_string(&backup).unwrap();
+        assert!(json.contains(r#""guideMatches":[{"channel":"#), "{json}");
+        assert_eq!(
+            serde_json::from_value::<Vec<BackupGuideMatch>>(backup.platform["windows"]["guideMatches"].clone()).unwrap(),
+            vec![
+                BackupGuideMatch { channel: "x:tv.test:8080|s:42".into(), guide_source: make_source_key(&SourceType::M3u, "guide.test"), guide_channel: "CNN.us".into() },
+                BackupGuideMatch { channel: "x:tv.test:8080|s:43".into(), guide_source: String::new(), guide_channel: "BBC.uk".into() },
+            ]
+        );
+
+        // Another profile with the same sources under other ids.
+        let db2 = Database::open_in_memory().unwrap();
+        db2.upsert_source(&test_source("t1", SourceType::Xtream, "tv.test:8080")).unwrap();
+        let mut guide2 = test_source("t2", SourceType::M3u, "guide.test");
+        guide2.slot = 2;
+        db2.upsert_source(&guide2).unwrap();
+        let report = import_backup_v2(&db2, &json, 10).unwrap();
+        assert!(report.restored_items >= 2);
+        assert_eq!(
+            db2.list_epg_mappings().unwrap(),
+            vec![m("x:tv.test:8080|s:42", "t2", "CNN.us"), m("x:tv.test:8080|s:43", "", "BBC.uk")]
+        );
+
+        // A backup from before Sprint 13 has none and changes none.
+        let old = serde_json::json!({"app": "EchoStreamTV", "version": 2, "from": "windows", "createdAt": 1, "platform": {"windows": {}}});
+        import_backup_v2(&db2, &old.to_string(), 10).unwrap();
+        assert_eq!(db2.list_epg_mappings().unwrap().len(), 2);
     }
 
     #[test]

@@ -1,0 +1,20 @@
+{
+  "specVersion": "1.0",
+  "description": "Universal backup (specs/backup_format.md): how each app names a source and a channel, so a backup made on one finds the channels on another. sourceCases: an Xtream server address (Android's xtream server, Roku's playlist URL, Samsung's server) to its key. channelCases: a channel to its reference (Android: its stream URL; Roku: its channel key 'id:<n>' with the main playlist's source key; Samsung: its stream id with the account's source key).",
+  "sourceCases": [
+    { "server": "http://Line.Example.com:8080", "playlistUrl": "http://Line.Example.com:8080/get.php?username=u&password=p&type=m3u_plus", "expected": "x:line.example.com:8080" },
+    { "server": "https://tv.example.net", "playlistUrl": "https://tv.example.net/get.php?username=u&password=p", "expected": "x:tv.example.net" },
+    { "server": "http://10.0.0.5:25461/", "playlistUrl": "http://10.0.0.5:25461/get.php?username=a&password=b", "expected": "x:10.0.0.5:25461" }
+  ],
+  "channelCases": [
+    { "source": "x:line.example.com:8080", "streamUrl": "http://line.example.com:8080/live/u/p/123.ts", "rokuKey": "id:123", "streamId": "123", "expected": "x:line.example.com:8080|s:123" },
+    { "source": "x:line.example.com:8080", "streamUrl": "http://line.example.com:8080/live/u/p/98765.m3u8", "rokuKey": "id:98765", "streamId": "98765", "expected": "x:line.example.com:8080|s:98765" },
+    { "source": "x:tv.example.net", "streamUrl": "https://tv.example.net/u/p/7", "rokuKey": "id:7", "streamId": "7", "expected": "x:tv.example.net|s:7" }
+  ],
+  "parseCases": [
+    { "ref": "x:line.example.com:8080|s:123", "source": "x:line.example.com:8080", "streamId": "123" },
+    { "ref": "x:tv.example.net|s:7", "source": "x:tv.example.net", "streamId": "7" },
+    { "ref": "m:h.example.com|t:cnn.us|CNN", "source": "m:h.example.com", "streamId": "" },
+    { "ref": "garbage", "source": "", "streamId": "" }
+  ]
+}

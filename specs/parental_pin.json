@@ -1,0 +1,18 @@
+{
+  "specVersion": "1.0",
+  "description": "Parental PIN, the same on every app (owner's choice, 2026-12-02): a new PIN is exactly 6 digits; 5 wrong tries lock it for 5 minutes. A PIN set by an older version (Android 4-8 digits, Roku and Samsung 4) still unlocks until it's changed. The hash stays each app's own (the PIN never leaves the device and backups don't carry it). Read by Android (ParentalRules), Roku (parental.brs) and Samsung (js/parental.js).",
+  "length": 6,
+  "maxTries": 5,
+  "lockoutSeconds": 300,
+  "newPinCases": [
+    { "pin": "123456", "valid": true },
+    { "pin": "000000", "valid": true },
+    { "pin": "1234", "valid": false },
+    { "pin": "12345", "valid": false },
+    { "pin": "1234567", "valid": false },
+    { "pin": "12345678", "valid": false },
+    { "pin": "12a456", "valid": false },
+    { "pin": " 12345", "valid": false },
+    { "pin": "", "valid": false }
+  ]
+}

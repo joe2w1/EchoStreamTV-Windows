@@ -51,6 +51,15 @@ const SEEK_GRACE_SEC: u64 = 20;
 /// The reconnect budget resets after this long of uninterrupted progress (P1-12).
 const HEALTHY_RESET_SEC: u64 = 30;
 const AUDIO_CHECK_DELAY_SEC: u64 = 4;
+/// In timeshift, a stall this far behind live is the player's, not the stream's: playback is
+/// sought where it was rather than given up for live.
+const TIMESHIFT_EDGE_SEC: f64 = 20.0;
+/// Seeks in place for stalls in timeshift before it gives up for live; the count restarts
+/// after `HEALTHY_RESET_SEC` of progress.
+const TIMESHIFT_SEEK_RETRIES: u32 = 2;
+/// A seek in the local buffer is quick. Kept well under `HEALTHY_RESET_SEC`: a frozen picture
+/// over audio that plays on counts as progress, and a longer wait would refill the retries.
+const TIMESHIFT_SEEK_GRACE_SEC: u64 = 5;
 const NO_AUDIO_MESSAGE: &str = "No decodable audio";
 /// Multi-View tile demuxer caps, independent of the primary buffer preset (P1-06).
 const TILE_MAX_BYTES: &str = "32MiB";
@@ -300,6 +309,11 @@ struct ActiveStreamState {
     tls_cert_error: bool,
     /// mpv's connection never reached the server (P4-13).
     host_down: bool,
+    /// A reconnect has opened its stream (`loadfile` sent): from then the watchdog's startup
+    /// limit applies in the `reconnecting` state too, measured from the open. Until Sprint 13 the
+    /// watchdog skipped that state, so a server that accepted the connection and never answered
+    /// left the player "reconnecting" for good (mpv's open has no read timeout there).
+    reconnect_opened: bool,
 }
 
 impl Default for ActiveStreamState {
@@ -327,6 +341,7 @@ impl Default for ActiveStreamState {
             vo_error_seen: false,
             tls_cert_error: false,
             host_down: false,
+            reconnect_opened: false,
         }
     }
 }
@@ -346,6 +361,8 @@ struct TileRuntimeState {
     allow_insecure_tls: bool,
     reconnect_attempt: u32,
     last_http_status: Option<u16>,
+    /// The tile's connection never reached its server: one failure for its breaker (Sprint 13).
+    host_down: bool,
 }
 
 impl Default for TileRuntimeState {
@@ -369,6 +386,7 @@ impl Default for TileRuntimeState {
             allow_insecure_tls: false,
             reconnect_attempt: 0,
             last_http_status: None,
+            host_down: false,
         }
     }
 }
@@ -419,8 +437,52 @@ fn behind_live_while_paused(shown: f64, measured: f64, elapsed: Duration) -> f64
     by_clock.min(measured + MAX_LEAD_SEC).max(measured)
 }
 
-fn watchdog_skips(state: &str) -> bool {
-    matches!(state, "idle" | "slot-wait" | "error" | "reconnecting" | "ended")
+/// What a failure while timeshift plays leads to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TimeshiftRecovery {
+    /// Seek where playback is: mpv still has the buffer open, far behind live, and the buffer
+    /// is still filling.
+    SeekInPlace,
+    /// Stop timeshift and play live again.
+    BackToLive,
+}
+
+/// `file_open`: the watchdog saw the stall, and mpv still has the buffer's playlist open (an
+/// end of file or a playback error closed it). `stalled_sec`: how long playback has not moved;
+/// "behind live" grew by that much while it was stuck, so how far behind the viewer was is
+/// `behind_live_sec - stalled_sec` (a stall at the live edge reads 20-30 s behind by the time
+/// the watchdog sees it). `attempt` counts from 1.
+fn timeshift_recovery(file_open: bool, buffer_open: bool, behind_live_sec: f64, stalled_sec: f64, attempt: u32) -> TimeshiftRecovery {
+    let behind_when_stalled = behind_live_sec - stalled_sec.max(0.0);
+    if file_open && buffer_open && behind_when_stalled > TIMESHIFT_EDGE_SEC && attempt <= TIMESHIFT_SEEK_RETRIES {
+        TimeshiftRecovery::SeekInPlace
+    } else {
+        TimeshiftRecovery::BackToLive
+    }
+}
+
+/// The final 404/410 message: a channel for live, a title for a movie or episode (P1-13; it said
+/// "channel" for a movie until Sprint 13).
+fn not_found_message(is_live: bool, http_status: u16) -> String {
+    let what = if is_live { "channel" } else { "title" };
+    format!("Server says this {what} does not exist (HTTP {http_status})")
+}
+
+/// The watchdog's startup limit passed and mpv has no demuxer open (`file-format` unset): nothing
+/// came back from the server, which counts as a server that is not answering (Sprint 13).
+fn startup_never_opened(reason: &str, file_format: Option<&str>) -> bool {
+    reason == STARTUP_TIMEOUT_REASON && file_format.is_none_or(|f| f.trim().is_empty())
+}
+
+const STARTUP_TIMEOUT_REASON: &str = "Stream startup timed out";
+
+/// `reconnect_opened`: a reconnect's stream is open, so its startup is watched (Sprint 13); while
+/// it waits for its delay, it isn't.
+fn watchdog_skips(state: &str, reconnect_opened: bool) -> bool {
+    match state {
+        "reconnecting" => !reconnect_opened,
+        s => matches!(s, "idle" | "slot-wait" | "error" | "ended"),
+    }
 }
 
 /// The state a metadata refresh (`video-params`, `audio-params`, `track-list`) should publish,
@@ -1366,6 +1428,15 @@ impl PlayerManager {
             return Ok(());
         }
         self.end_slot_wait();
+        // A reconnect's startup is timed from its open, not from when it was scheduled.
+        let reconnecting = self.telemetry.lock().state == "reconnecting";
+        {
+            let mut st = self.state.lock();
+            st.reconnect_opened = reconnecting;
+            if reconnecting {
+                st.started_at = Some(Instant::now());
+            }
+        }
         self.push_log(&format!("Opening stream: {effective_url}"));
         mpv.command_async(gen, &["loadfile", &effective_url, "replace"])?;
         let _ = mpv.set_property_flag("pause", false);
@@ -1444,8 +1515,14 @@ impl PlayerManager {
                             if is_tls_cert_error(&info.text) {
                                 mgr.state.lock().tls_cert_error = true;
                             }
-                            if crate::player::resilience::is_host_down_log(&info.text) {
-                                mgr.state.lock().host_down = true;
+                            if crate::player::resilience::is_host_down_log(&info.text)
+                                || crate::player::resilience::is_timeout_log(&info.text)
+                            {
+                                let mut st = mgr.state.lock();
+                                let played = st.last_progress_at.is_some();
+                                if crate::player::resilience::is_host_down_evidence(&info.text, played) {
+                                    st.host_down = true;
+                                }
                             }
 
                             let lower = info.text.to_ascii_lowercase();
@@ -1882,7 +1959,8 @@ impl PlayerManager {
                         tel.vo_configured,
                     )
                 };
-                if watchdog_skips(&cur_state) {
+                let reconnect_opened = mgr.state.lock().reconnect_opened;
+                if watchdog_skips(&cur_state, reconnect_opened) {
                     continue;
                 }
 
@@ -2012,7 +2090,7 @@ impl PlayerManager {
                                 STARTUP_VOD_WATCHDOG_SEC
                             };
                             if now.duration_since(started).as_secs() >= startup_limit {
-                                trigger_reconnect = Some("Stream startup timed out");
+                                trigger_reconnect = Some(STARTUP_TIMEOUT_REASON);
                             }
                         }
                     }
@@ -2050,7 +2128,14 @@ impl PlayerManager {
                 }
 
                 if let Some(reason) = trigger_reconnect {
-                    mgr.handle_stream_failure(reason, 0);
+                    // A startup that never opened its stream: the server took the connection and
+                    // sent nothing back. mpv's own timeout doesn't cover that wait, so this is the
+                    // only sign of a hung server: one failure for its breaker (Sprint 13).
+                    if startup_never_opened(reason, mpv.get_property_string("file-format").as_deref()) {
+                        mgr.push_log("Nothing came back from the server; counting it as not answering");
+                        mgr.state.lock().host_down = true;
+                    }
+                    mgr.handle_playback_stall(reason);
                     continue;
                 }
             }
@@ -2105,6 +2190,13 @@ impl PlayerManager {
         if self.start_is_stale(gen) {
             return;
         }
+        // The new core cannot take timeshift up where it was: live plays, and timeshift stops
+        // instead of running on behind it (found in Sprint 10).
+        if self.telemetry.lock().timeshift_active {
+            self.push_log("Timeshift stopped for the video output restart; playing live");
+            self.stop_timeshift_internal(true);
+            self.emit_telemetry();
+        }
         if let Ok(settings) = self.db.get_playback_settings() {
             if let Some(hwnd) = self.host_pool.ensure_primary_hwnd() {
                 let _ = self.start_mpv_playback(gen, hwnd, &target, &settings);
@@ -2112,7 +2204,82 @@ impl PlayerManager {
         }
     }
 
+    /// The watchdog saw no progress, or a frozen frame: mpv still has the stream open.
+    fn handle_playback_stall(self: &Arc<Self>, reason: &str) {
+        if self.telemetry.lock().timeshift_active {
+            self.handle_timeshift_failure(reason, true);
+        } else {
+            self.handle_stream_failure(reason, 0);
+        }
+    }
+
+    /// A failure while timeshift plays. mpv has the local buffer open, so the live reconnect
+    /// must not load the channel behind timeshift's back: that left the feeder's connection
+    /// open next to live's and the "Timeshift" badge on while live played (found in Sprint 10).
+    /// Far behind live, with the buffer still filling, playback is sought where it was;
+    /// otherwise timeshift stops and live plays again.
+    fn handle_timeshift_failure(self: &Arc<Self>, reason: &str, file_open: bool) {
+        let (vo_err, attempt, stalled_sec) = {
+            let mut st = self.state.lock();
+            // The buffer's own local server, not the provider's: no failure for a breaker.
+            st.host_down = false;
+            let moved = st.last_progress_at.or(st.started_at);
+            (st.vo_error_seen, st.reconnect_attempt + 1, moved.map_or(0.0, |t| t.elapsed().as_secs_f64()))
+        };
+        if vo_err && self.vo_fallback_level.load(Ordering::SeqCst) < 2 {
+            self.trigger_vo_fallback_restart(reason);
+            return;
+        }
+        let (time_pos, behind) = {
+            let tel = self.telemetry.lock();
+            (tel.time_pos, tel.timeshift_behind_live_sec)
+        };
+        let buffer_open = self.timeshift_buffer.lock().as_ref().is_some_and(|b| !b.is_closed());
+        let mpv = self.primary_mpv.lock().as_ref().map(Arc::clone);
+        match (timeshift_recovery(file_open, buffer_open, behind, stalled_sec, attempt), mpv) {
+            (TimeshiftRecovery::SeekInPlace, Some(mpv)) => {
+                {
+                    let mut st = self.state.lock();
+                    let now = Instant::now();
+                    st.reconnect_attempt = attempt;
+                    st.started_at = Some(now);
+                    st.last_progress_at = None;
+                    st.progress_since = None;
+                    st.frozen_since = None;
+                    st.seek_grace_until = Some(now + Duration::from_secs(TIMESHIFT_SEEK_GRACE_SEC));
+                }
+                self.push_log(&format!(
+                    "{reason} in timeshift, {behind:.0}s behind live; seeking to {time_pos:.1}s to restart playback there (attempt {attempt} of {TIMESHIFT_SEEK_RETRIES})"
+                ));
+                let _ = mpv.command_async(0, &["seek", &format!("{:.1}", time_pos.max(0.0)), "absolute"]);
+            }
+            _ => {
+                self.push_log(&format!(
+                    "{reason} in timeshift ({behind:.0}s behind live, {stalled_sec:.0}s without progress); stopping timeshift and returning to live"
+                ));
+                let saved = self.timeshift_live_target.lock().take();
+                self.stop_timeshift_internal(true);
+                match saved {
+                    Some(target) => {
+                        if let Err(e) = self.play_primary(target) {
+                            self.push_log(&format!("Could not return to live: {e}"));
+                            self.fail_retryable("streamDropped", reason);
+                        }
+                    }
+                    None => {
+                        self.emit_telemetry();
+                        self.schedule_reconnect(reason);
+                    }
+                }
+            }
+        }
+    }
+
     fn handle_stream_failure(self: &Arc<Self>, reason: &str, _err_code: i32) {
+        if self.telemetry.lock().timeshift_active {
+            self.handle_timeshift_failure(reason, false);
+            return;
+        }
         let gen = self.generation.load(Ordering::SeqCst);
         let (target_opt, http_status, vo_err, has_played, refused_count, slot_retry, slot_elapsed, tls_cert_error) = {
             let mut st = self.state.lock();
@@ -2185,11 +2352,7 @@ impl PlayerManager {
                 return;
             }
             self.push_log(&format!("{reason} (HTTP {http_status}); not retrying"));
-            self.set_problem_telemetry(
-                "error",
-                "channelRefused",
-                &format!("Server says this channel does not exist (HTTP {http_status})"),
-            );
+            self.set_problem_telemetry("error", "channelRefused", &not_found_message(target.is_live, http_status));
             self.emit_telemetry();
             return;
         }
@@ -2362,7 +2525,7 @@ impl PlayerManager {
             }
         });
         if spawned.is_err() {
-            self.set_problem_telemetry("error", "channelRefused", &format!("Server says this title does not exist (HTTP {http_status})"));
+            self.set_problem_telemetry("error", "channelRefused", &not_found_message(false, http_status));
             self.emit_telemetry();
         }
     }
@@ -2414,6 +2577,7 @@ impl PlayerManager {
             st.progress_since = None;
             st.frozen_since = None;
             st.started_at = Some(Instant::now());
+            st.reconnect_opened = false;
             if !t.is_live {
                 t.start_position_sec = st.resume_pos.or(t.start_position_sec);
             }
@@ -3028,6 +3192,7 @@ impl PlayerManager {
                 s.url.clear();
                 s.reconnect_attempt = 0;
                 s.last_http_status = None;
+                s.host_down = false;
             }
             self.emit_multiview_status();
             return Ok(());
@@ -3049,6 +3214,7 @@ impl PlayerManager {
             s.allow_insecure_tls = allow_insecure_tls;
             s.reconnect_attempt = 0;
             s.last_http_status = None;
+            s.host_down = false;
             s.gen
         };
         self.emit_multiview_status();
@@ -3195,6 +3361,15 @@ impl PlayerManager {
                             let mut slots = mgr.multiview_slots.lock();
                             slots[index].last_http_status = Some(code);
                         }
+                        if crate::player::resilience::is_host_down_log(&info.text)
+                            || crate::player::resilience::is_timeout_log(&info.text)
+                        {
+                            let mut slots = mgr.multiview_slots.lock();
+                            let played = slots[index].status == "PLAYING";
+                            if crate::player::resilience::is_host_down_evidence(&info.text, played) {
+                                slots[index].host_down = true;
+                            }
+                        }
                     }
                 }
                 MPV_EVENT_FILE_LOADED
@@ -3205,6 +3380,9 @@ impl PlayerManager {
                         let mut slots = mgr.multiview_slots.lock();
                         let s = &mut slots[index];
                         if s.channel_id.is_some() && s.status != "LOCKED" && s.status != "PLAYING" {
+                            // The server answered: its breaker closes (Sprint 13, as for the
+                            // main player in P4-13).
+                            crate::net::host_guard::record_for_url(&s.url, crate::net::host_guard::Outcome::Answered);
                             s.status = "PLAYING".into();
                             s.label.clear();
                             s.is_problem = false;
@@ -3236,6 +3414,9 @@ impl PlayerManager {
                     let retry_info = {
                         let mut slots = mgr.multiview_slots.lock();
                         let s = &mut slots[index];
+                        if std::mem::take(&mut s.host_down) && !s.url.is_empty() {
+                            crate::net::host_guard::record_for_url(&s.url, crate::net::host_guard::Outcome::HostDown);
+                        }
                         if s.channel_id.is_none() || s.status == "EMPTY" || s.status == "LOCKED" {
                             None
                         } else {
@@ -3257,6 +3438,10 @@ impl PlayerManager {
                                         _ => 15,
                                     }
                                 };
+                                // While the server's breaker is open, wait it out, as the main
+                                // player does (P4-13); the tiles retried inside it until Sprint 13.
+                                let held = crate::net::host_guard::open_for_url(&s.url).map(|w| w.as_secs_f64().ceil() as u64);
+                                let delay_sec = held.map_or(delay_sec, |w| delay_sec.max(w));
                                 s.status = "RECONNECTING".into();
                                 s.label = if code == 429 {
                                     "Rate limited; retrying...".into()
@@ -3716,13 +3901,50 @@ mod tests {
         }
     }
 
+    /// Sprint 10: a failure in timeshift seeks in place only where that can help; everything
+    /// else returns to live with timeshift stopped.
+    #[test]
+    fn a_timeshift_failure_seeks_in_place_only_far_behind_live_with_the_buffer_filling() {
+        use TimeshiftRecovery::*;
+        assert_eq!(timeshift_recovery(true, true, 600.0, 0.0, 1), SeekInPlace);
+        assert_eq!(timeshift_recovery(true, true, 600.0, 20.0, TIMESHIFT_SEEK_RETRIES), SeekInPlace);
+        assert_eq!(timeshift_recovery(true, true, 600.0, 0.0, TIMESHIFT_SEEK_RETRIES + 1), BackToLive, "retries spent");
+        assert_eq!(timeshift_recovery(true, true, 5.0, 0.0, 1), BackToLive, "at the live edge the stream stalled: live it is");
+        // The app test's case: 7 s behind when the picture stopped, 26 s by the time the 20 s
+        // startup watchdog saw it.
+        assert_eq!(timeshift_recovery(true, true, 26.0, 19.0, 1), BackToLive, "behind live grew while stuck");
+        assert_eq!(timeshift_recovery(true, true, 62.0, 10.0, 1), SeekInPlace, "a frozen picture over moving audio");
+        assert_eq!(timeshift_recovery(true, false, 600.0, 0.0, 1), BackToLive, "the buffer ended or failed");
+        assert_eq!(timeshift_recovery(false, true, 600.0, 0.0, 1), BackToLive, "mpv closed the file (end of file, error)");
+    }
+
+    #[test]
+    fn the_not_found_message_names_a_channel_or_a_title() {
+        assert_eq!(not_found_message(true, 404), "Server says this channel does not exist (HTTP 404)");
+        assert_eq!(not_found_message(false, 410), "Server says this title does not exist (HTTP 410)");
+    }
+
     #[test]
     fn watchdog_skips_terminal_and_waiting_states() {
         for state in ["idle", "slot-wait", "error", "reconnecting", "ended"] {
-            assert!(watchdog_skips(state), "{state} must be skipped");
+            assert!(watchdog_skips(state, false), "{state} must be skipped");
         }
         for state in ["loading", "playing", "paused"] {
-            assert!(!watchdog_skips(state), "{state} must be watched");
+            assert!(!watchdog_skips(state, false), "{state} must be watched");
+        }
+        // A reconnect that has opened its stream is watched like a first open (Sprint 13).
+        assert!(!watchdog_skips("reconnecting", true));
+    }
+
+    #[test]
+    fn a_startup_timeout_with_no_stream_open_counts_against_the_server() {
+        assert!(startup_never_opened(STARTUP_TIMEOUT_REASON, None));
+        assert!(startup_never_opened(STARTUP_TIMEOUT_REASON, Some("")));
+        // The stream opened: the server answered, so the slow start is something else.
+        assert!(!startup_never_opened(STARTUP_TIMEOUT_REASON, Some("hls")));
+        assert!(!startup_never_opened("Stream stalled", None));
+        for state in ["idle", "slot-wait", "error", "ended"] {
+            assert!(watchdog_skips(state, true), "{state} stays skipped");
         }
     }
 

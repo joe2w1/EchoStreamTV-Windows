@@ -1,1 +1,3 @@
 # Findings checked by hand and known not to be secrets. One fingerprint per line (gitleaks).
+# relay/pairing.rs unit test: a made-up Xtream URL on line.example.com ("alice" / "secret"), checked 2026-12-18.
+ae60cdb80bad05aaa7ff31a399694e164ecbe016:src-tauri/src/relay/pairing.rs:iptv-xtream-url-password:204

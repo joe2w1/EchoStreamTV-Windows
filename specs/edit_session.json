@@ -1,0 +1,24 @@
+{
+  "specVersion": "1.0",
+  "description": "Editing from a phone or computer (docs/design/remote-editing.md): the session code and what is derived from it. Code: 16 characters of Crockford base32 (0-9, A-Z without I, L, O, U). PRK = HMAC-SHA256(key = 'echostream-edit-v1', data = the code as ASCII). Session id = the first 16 bytes of HMAC-SHA256(PRK, 'session-id' + 0x01), base64url without padding. Key = HMAC-SHA256(PRK, 'key' + 0x01), base64url without padding. Typed codes are read case-insensitively with spaces and dashes ignored, O as 0 and I or L as 1. Checked by relay/public/edit-crypto.js (the page) and each TV app; the vectors were cross-checked with Python's hmac.",
+  "deriveCases": [
+    { "code": "0000000000000000", "sessionId": "PdBTeJv--JdaQ_jQSCQ69w", "key": "BTL1y2pyJAcd3nms-Pp4D6Cfq6wHLYSdw_8VqtT0aFE" },
+    { "code": "7KQ4M2XP9HDT3WNA", "sessionId": "dq1sJBQZ0G-AeEKV23To-w", "key": "GBdzadxqeDkxGh9cGITr4GwuzESmOJC0XOcaygAqTGA" },
+    { "code": "ZZZZZZZZZZZZZZZZ", "sessionId": "A09rZ389lWhwjOgAFpOS8A", "key": "AFdbh92ois5cXfItlPd54eepsttIA6oDUog67yEan2A" }
+  ],
+  "typedCases": [
+    { "typed": "7kq4-m2xp 9hdt-3wna", "code": "7KQ4M2XP9HDT3WNA" },
+    { "typed": "o1l1-0000-0000-0000", "code": "0111000000000000" },
+    { "typed": "7KQ4-M2XP-9HDT-3WN", "code": "" },
+    { "typed": "7KQ4-M2XP-9HDT-3WNU", "code": "" }
+  ],
+  "sealedCases": [
+    {
+      "description": "Sealed by the page (format 1, AES-GCM) for code 7KQ4M2XP9HDT3WNA; each TV must open it as 'changes' and get 'data'.",
+      "code": "7KQ4M2XP9HDT3WNA",
+      "kind": "changes",
+      "blob": { "iv": "UDHQ5b2yjFo1V4A2", "ciphertext": "-Op-tdawPvnEH0nH8yOXvg4bQPIVciER2aWfBBUFhZw-O5zAwwj09eCFsa1z89ysso6YpYiL0t-3wPumN-pPrKLKeEsEITCKXZJr5P63HXZ9GwJ0rlcD3Vi8EIns2VPywtJascbINgaWTe5DIh80DG2PCbw" },
+      "data": { "base": 2, "ops": [{ "op": "rename", "ref": "x:h|s:1", "name": "CNN News" }] }
+    }
+  ]
+}

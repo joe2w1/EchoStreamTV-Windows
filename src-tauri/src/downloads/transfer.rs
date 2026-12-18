@@ -26,6 +26,36 @@ pub const RESPONSE_TIMEOUT: Duration = Duration::from_secs(30);
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Free space kept on the drive.
 pub const FREE_FLOOR_BYTES: u64 = 1 << 30;
+/// The start of a file from byte zero, checked before anything is written (`media_head_problem`).
+pub const HEAD_CHECK_BYTES: usize = 3 * TS_PACKET;
+const TS_PACKET: usize = 188;
+
+/// Why the first bytes of a download from byte zero are not the video (Sprint 13; downloads were
+/// checked only by their overlaps and length before): a web page, a JSON or XML message, or an
+/// HLS playlist sent with HTTP 200 instead of the file, or, for an MPEG-TS URL (`expect_ts`),
+/// no packet structure (a 0x47 sync byte every 188 bytes from some offset in the first packet).
+pub fn media_head_problem(head: &[u8], expect_ts: bool) -> Option<String> {
+    let text = head.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(head);
+    let first = text.iter().position(|b| !b.is_ascii_whitespace()).map(|i| &text[i..]).unwrap_or(&[]);
+    if first.starts_with(b"#EXTM3U") {
+        return Some("the server sent an HLS playlist, which can't be downloaded as one file".into());
+    }
+    if first.starts_with(b"<") || first.starts_with(b"{") || first.starts_with(b"[{") {
+        return Some("the server sent a web page or a message instead of the video".into());
+    }
+    if expect_ts && head.len() >= HEAD_CHECK_BYTES {
+        let synced = (0..TS_PACKET).any(|o| (0..3).all(|k| head.get(o + k * TS_PACKET) == Some(&0x47)));
+        if !synced {
+            return Some("the server's data is not an MPEG-TS stream".into());
+        }
+    }
+    None
+}
+
+/// Whether `url`'s path names an MPEG-TS file.
+pub fn url_is_ts(url: &str) -> bool {
+    url.split(['?', '#']).next().unwrap_or("").to_ascii_lowercase().ends_with(".ts")
+}
 
 /// The URL and headers of a download, resolved again for every attempt.
 #[derive(Clone, Default)]
@@ -304,6 +334,9 @@ where
     let mut first_at: Option<Instant> = None;
     let mut end: Option<Outcome> = None;
     let mut eof = false;
+    // From byte zero, the first bytes are held until `media_head_problem` has seen enough.
+    let expect_ts = url_is_ts(&resolved.url);
+    let mut head: Option<Vec<u8>> = (start == 0).then(Vec::new);
     loop {
         let next = tokio::select! {
             _ = progress.stopped() => { end = Some(Outcome::Stopped); break; }
@@ -338,6 +371,17 @@ where
                 continue;
             }
         }
+        if let Some(h) = head.as_mut() {
+            h.extend_from_slice(&chunk);
+            if h.len() < HEAD_CHECK_BYTES {
+                continue;
+            }
+            if let Some(why) = media_head_problem(h, expect_ts) {
+                end = Some(Outcome::Fatal(why));
+                break;
+            }
+            chunk = Bytes::from(head.take().unwrap_or_default());
+        }
         bytes += chunk.len() as u64;
         if let Some(t) = total {
             if bytes > t {
@@ -352,6 +396,19 @@ where
         if writer.low_space() {
             end = Some(Outcome::LowSpace);
             break;
+        }
+    }
+    // A body shorter than the check: judged on what came.
+    if let (true, Some(h)) = (eof, head.take()) {
+        match media_head_problem(&h, expect_ts) {
+            Some(why) => end = Some(Outcome::Fatal(why)),
+            None if !h.is_empty() => {
+                bytes += h.len() as u64;
+                if writer.write(Bytes::from(h)).await {
+                    progress.set_bytes(bytes);
+                }
+            }
+            None => {}
         }
     }
     let write_failed = writer.failed();
@@ -608,6 +665,40 @@ mod tests {
         let seen = srv.await.unwrap();
         assert_eq!(seen[0], "");
         assert!(seen[1].contains(&format!("bytes={}-", 700_000 - OVERLAP_BYTES)) && seen[1].contains("\"v1\""), "{}", seen[1]);
+    }
+
+    #[test]
+    fn the_first_bytes_must_look_like_the_video() {
+        let mut ts = Vec::new();
+        for i in 0..4u8 {
+            ts.push(0x47);
+            ts.extend(std::iter::repeat_n(i, TS_PACKET - 1));
+        }
+        assert_eq!(media_head_problem(&ts, true), None);
+        assert_eq!(media_head_problem(&ts[5..], true), None, "a stream cut mid-packet still has the pattern");
+        let noise: Vec<u8> = (0..600u32).map(|i| (i * 7 + 1) as u8 | 1).collect();
+        assert!(media_head_problem(&noise, true).unwrap().contains("not an MPEG-TS"));
+        assert_eq!(media_head_problem(&noise, false), None, "an .mkv or .mp4 is not checked for TS packets");
+        assert!(media_head_problem(b"\xEF\xBB\xBF  <!DOCTYPE html><title>Account expired</title>", false).unwrap().contains("web page"));
+        assert!(media_head_problem(br#"{"user_info":{"auth":0}}"#, true).unwrap().contains("web page"));
+        assert!(media_head_problem(b"#EXTM3U\n#EXT-X-VERSION:3\n", false).unwrap().contains("HLS"));
+        assert_eq!(media_head_problem(&ts[..100], true), None, "too short to tell");
+        assert!(url_is_ts("http://h.test/timeshift/u/p/60/2026-12-18:09-00/42.ts?x=1"));
+        assert!(!url_is_ts("http://h.test/movie/u/p/7.mkv"));
+    }
+
+    #[tokio::test]
+    async fn a_web_page_sent_instead_of_the_file_is_not_saved() {
+        let page = b"<html><body>Your subscription has expired</body></html>".repeat(40);
+        let (url, _srv) = serve(page, None, None).await;
+        let dir = tempfile::tempdir().unwrap();
+        let part = dir.path().join("x.part");
+        let (stop, _) = tokio::sync::watch::channel(false);
+        let live = Live { stop, bytes: Default::default() };
+        let r = Resolved { url, ..Default::default() };
+        let out = transfer_once(&r, &part, "", &live, |_| {}, |_| {}).await;
+        assert!(matches!(&out, Outcome::Fatal(why) if why.contains("web page")), "{out:?}");
+        assert_eq!(std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0), 0, "nothing written");
     }
 
     #[tokio::test]

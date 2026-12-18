@@ -1,4 +1,4 @@
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -103,14 +103,234 @@ fn pes_pts(p: &[u8], pk: &TsPacket) -> Option<i64> {
     if !(0xC0..=0xEF).contains(&p[q + 3]) || p[q + 7] & 0x80 == 0 {
         return None;
     }
+    Some(read_ts33(&p[q + 9..]))
+}
+
+/// A PES time stamp (PTS or DTS): 33 bits in 5 bytes, with marker bits.
+fn read_ts33(b: &[u8]) -> i64 {
+    (((b[0] as i64) & 0x0E) << 29)
+        | ((b[1] as i64) << 22)
+        | (((b[2] as i64) & 0xFE) << 14)
+        | ((b[3] as i64) << 7)
+        | (((b[4] as i64) & 0xFE) >> 1)
+}
+
+/// Writes a PES time stamp, keeping its 4-bit prefix and marker bits.
+fn write_ts33(b: &mut [u8], v: i64) {
+    let v = v as u64;
+    b[0] = (b[0] & 0xF1) | (((v >> 29) as u8) & 0x0E);
+    b[1] = (v >> 22) as u8;
+    b[2] = (b[2] & 0x01) | (((v >> 14) as u8) & 0xFE);
+    b[3] = (v >> 7) as u8;
+    b[4] = (b[4] & 0x01) | (((v << 1) as u8) & 0xFE);
+}
+
+/// Where the PTS, and the DTS if there is one, of the PES that starts in `p` are, when its
+/// header is in this packet. Any stream with the optional PES header: audio, video and private
+/// streams (AC-3, subtitles, teletext).
+fn pes_time_fields(p: &[u8], pk: &TsPacket) -> Option<(usize, Option<usize>)> {
+    if !pk.pusi {
+        return None;
+    }
+    let q = pk.payload?;
+    if q + 9 > TS_PACKET || p[q] != 0 || p[q + 1] != 0 || p[q + 2] != 1 {
+        return None;
+    }
+    if matches!(p[q + 3], 0xBC | 0xBE | 0xBF | 0xF0 | 0xF1 | 0xF2 | 0xF8 | 0xFF) || p[q + 6] & 0xC0 != 0x80 {
+        return None;
+    }
     let x = q + 9;
-    Some(
-        (((p[x] as i64) & 0x0E) << 29)
-            | ((p[x + 1] as i64) << 22)
-            | (((p[x + 2] as i64) & 0xFE) << 14)
-            | ((p[x + 3] as i64) << 7)
-            | (((p[x + 4] as i64) & 0xFE) >> 1),
-    )
+    match p[q + 7] >> 6 {
+        0b10 if x + 5 <= TS_PACKET => Some((x, None)),
+        0b11 if x + 10 <= TS_PACKET => Some((x, Some(x + 5))),
+        _ => None,
+    }
+}
+
+/// Where the PCR base is in `p`'s adaptation field, if it carries one.
+fn pcr_field(p: &[u8]) -> Option<usize> {
+    let afc = (p[3] >> 4) & 0x03;
+    (afc & 0x02 != 0 && p[4] >= 7 && p[5] & 0x10 != 0).then_some(6)
+}
+
+/// The 33-bit PCR base (90 kHz); the 9-bit extension that follows is left alone.
+fn read_pcr_base(b: &[u8]) -> i64 {
+    ((b[0] as i64) << 25) | ((b[1] as i64) << 17) | ((b[2] as i64) << 9) | ((b[3] as i64) << 1) | ((b[4] as i64) >> 7)
+}
+
+fn write_pcr_base(b: &mut [u8], v: i64) {
+    let v = v as u64;
+    b[0] = (v >> 25) as u8;
+    b[1] = (v >> 17) as u8;
+    b[2] = (v >> 9) as u8;
+    b[3] = (v >> 1) as u8;
+    b[4] = (b[4] & 0x7F) | (((v & 1) as u8) << 7);
+}
+
+/// `d` as the nearest difference on the 33-bit clock: within half its range either way.
+fn wrap_delta(d: i64) -> i64 {
+    (d + PTS_WRAP / 2).rem_euclid(PTS_WRAP) - PTS_WRAP / 2
+}
+
+/// A stretch of the stream's own time, written with one shift for all its streams.
+#[derive(Debug, Clone, Copy)]
+struct Epoch {
+    id: u32,
+    /// A source time in the epoch (33-bit) and where it is on the buffer's time line (not
+    /// wrapped).
+    anchor: i64,
+    anchor_out: i64,
+    /// The latest time the epoch reached on the buffer's time line.
+    hi: i64,
+}
+
+impl Epoch {
+    fn out(&self, src: i64) -> i64 {
+        self.anchor_out + wrap_delta(src - self.anchor)
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PidClock {
+    epoch: u32,
+    last_src: i64,
+    last_out: i64,
+    /// The latest gap between two of its PES: about how long its last one lasts.
+    step: i64,
+}
+
+/// Rewrites PTS, DTS and PCR so the buffer's time runs on where the stream's restarts or jumps
+/// (a looped file, an encoder restart, a splice): lavf's HLS reader passes such a reset on, and
+/// mpv then stalls on it (found in Sprint 10). Each stretch of the source's time is an epoch
+/// with one shift for all its streams, so audio and video stay in step; a stream whose own time
+/// jumps moves on to the epoch the others are in, or starts one just after where everything
+/// written so far ends. The first epoch is not shifted: a stream that never jumps is written as
+/// it came.
+#[derive(Default)]
+struct Rebaser {
+    epochs: Vec<Epoch>,
+    next_id: u32,
+    pids: HashMap<u16, PidClock>,
+    /// Where the latest PES of any stream ends on the buffer's time line.
+    out_end: i64,
+}
+
+impl Rebaser {
+    /// A stream's own time runs on: at most this far back (B-frames, a muxer's jitter) ...
+    const CONT_BACK: i64 = TimeshiftBuffer::JUMP_BACK_TICKS;
+    /// ... or this far ahead (a gap).
+    const CONT_AHEAD: i64 = TimeshiftBuffer::JUMP_AHEAD_TICKS;
+    /// A stream that jumped joins an epoch when it lands this close to where the epoch is now.
+    const NEAR_BACK: i64 = 2 * 90_000;
+    const NEAR_AHEAD: i64 = 10 * 90_000;
+    /// A PCR runs up to a few seconds before the PES times of its epoch.
+    const PCR_NEAR_BACK: i64 = 10 * 90_000;
+    /// A new epoch starts this long after everything before it ends.
+    const GAP: i64 = 9_000;
+    const MAX_STEP: i64 = 90_000;
+    const MAX_EPOCHS: usize = 8;
+    /// The anchor moves along so differences stay far inside the clock's half range.
+    const ANCHOR_MOVE: i64 = 3_600 * 90_000;
+
+    fn near(e: &Epoch, src: i64) -> bool {
+        let o = e.out(src);
+        o >= e.hi - Self::NEAR_BACK && o <= e.hi + Self::NEAR_AHEAD
+    }
+
+    fn new_epoch(&mut self, src: i64) -> usize {
+        let anchor_out = if self.epochs.is_empty() && self.next_id == 0 { src } else { self.out_end + Self::GAP };
+        self.epochs.push(Epoch { id: self.next_id, anchor: src, anchor_out, hi: anchor_out });
+        self.next_id += 1;
+        if self.epochs.len() > Self::MAX_EPOCHS {
+            self.epochs.remove(0);
+        }
+        self.epochs.len() - 1
+    }
+
+    fn epoch_for(&mut self, pid: u16, src: i64) -> usize {
+        if let Some(pc) = self.pids.get(&pid) {
+            if let Some(i) = self.epochs.iter().position(|e| e.id == pc.epoch) {
+                if (-Self::CONT_BACK..=Self::CONT_AHEAD).contains(&wrap_delta(src - pc.last_src)) {
+                    return i;
+                }
+                // Its time jumped: an epoch another stream started since, or its own where the
+                // others are now (only this stream had a gap).
+                if let Some(j) = (i + 1..self.epochs.len()).find(|&j| Self::near(&self.epochs[j], src)) {
+                    return j;
+                }
+                if Self::near(&self.epochs[i], src) {
+                    return i;
+                }
+                return self.new_epoch(src);
+            }
+        }
+        // A stream not seen before: the newest epoch it fits.
+        if let Some(j) = (0..self.epochs.len()).rev().find(|&j| Self::near(&self.epochs[j], src)) {
+            return j;
+        }
+        self.new_epoch(src)
+    }
+
+    /// The shift for the PES of `pid` whose DTS (or PTS, without one) is `src`.
+    fn pes_shift(&mut self, pid: u16, src: i64) -> i64 {
+        let i = self.epoch_for(pid, src);
+        let e = &mut self.epochs[i];
+        let out = e.out(src);
+        e.hi = e.hi.max(out);
+        if out - e.anchor_out > Self::ANCHOR_MOVE {
+            e.anchor = src;
+            e.anchor_out = out;
+        }
+        let id = e.id;
+        let pc = self.pids.entry(pid).or_insert(PidClock { epoch: id, last_src: src, last_out: out, step: 0 });
+        let step = out - pc.last_out;
+        if pc.epoch != id {
+            pc.step = 0;
+        } else if step > 0 && step <= Self::MAX_STEP {
+            pc.step = step;
+        }
+        *pc = PidClock { epoch: id, last_src: src, last_out: out, step: pc.step };
+        self.out_end = self.out_end.max(out + pc.step);
+        out - src
+    }
+
+    /// The shift for a PCR: that of the newest epoch it is near, else the newest.
+    fn pcr_shift(&self, src: i64) -> i64 {
+        let fits = |e: &&Epoch| {
+            let o = e.out(src);
+            o >= e.hi - Self::PCR_NEAR_BACK && o <= e.hi + Self::NEAR_AHEAD
+        };
+        match self.epochs.iter().rev().find(fits).or(self.epochs.last()) {
+            Some(e) => e.out(src) - src,
+            None => 0,
+        }
+    }
+
+    /// Shifts the times in `p`, a packet about to be written; `out` is where to write them,
+    /// made from `make` the first time anything changes.
+    fn rebase_packet(&mut self, p: &[u8], pk: &TsPacket, out: &mut Option<Vec<u8>>, make: impl Fn() -> Vec<u8>, at: usize) {
+        // The PES first: a jump there starts the epoch a PCR in the same packet belongs to.
+        if let Some((pts_at, dts_at)) = pes_time_fields(p, pk) {
+            let pts = read_ts33(&p[pts_at..]);
+            let dts = dts_at.map(|d| read_ts33(&p[d..]));
+            let shift = self.pes_shift(pk.pid, dts.unwrap_or(pts));
+            if shift.rem_euclid(PTS_WRAP) != 0 {
+                let o = out.get_or_insert_with(&make);
+                write_ts33(&mut o[at + pts_at..], (pts + shift).rem_euclid(PTS_WRAP));
+                if let (Some(d), Some(v)) = (dts_at, dts) {
+                    write_ts33(&mut o[at + d..], (v + shift).rem_euclid(PTS_WRAP));
+                }
+            }
+        }
+        if let Some(f) = pcr_field(p) {
+            let pcr = read_pcr_base(&p[f..]);
+            let shift = self.pcr_shift(pcr);
+            if shift.rem_euclid(PTS_WRAP) != 0 {
+                let o = out.get_or_insert_with(&make);
+                write_pcr_base(&mut o[at + f..], (pcr + shift).rem_euclid(PTS_WRAP));
+            }
+        }
+    }
 }
 
 /// The PSI section (PAT or PMT) that starts in `p`, if it fits in this packet.
@@ -214,6 +434,8 @@ struct ParseState {
     /// a jump in the stream's time.
     waiting: bool,
     wait_since_pts: i64,
+    /// Keeps the written stream's time running across jumps in the source's.
+    rebaser: Rebaser,
 }
 
 impl ParseState {
@@ -242,7 +464,22 @@ impl ParseState {
             no_rai: false,
             waiting: true,
             wait_since_pts: -1,
+            rebaser: Rebaser::default(),
         }
+    }
+
+    /// Writes `data[from..to]`, whole packets found in `found`, with their times rebased.
+    fn write_range(&mut self, cmds: &mut Vec<Cmd>, data: &Bytes, found: &[TsPacket], from: usize, to: usize) {
+        if from >= to {
+            return;
+        }
+        let first = found.partition_point(|pk| pk.off < from);
+        let mut copy: Option<Vec<u8>> = None;
+        for pk in found[first..].iter().take_while(|pk| pk.off + TS_PACKET <= to) {
+            let p = &data[pk.off..pk.off + TS_PACKET];
+            self.rebaser.rebase_packet(p, pk, &mut copy, || data[from..to].to_vec(), pk.off - from);
+        }
+        self.write(cmds, copy.map_or_else(|| data.slice(from..to), Bytes::from));
     }
 
     fn write(&mut self, cmds: &mut Vec<Cmd>, data: Bytes) {
@@ -638,7 +875,7 @@ impl TimeshiftBuffer {
                 && (pts < g.last_pts - Self::JUMP_BACK_TICKS || pts > g.last_pts + Self::JUMP_AHEAD_TICKS);
             if jumped {
                 // The stream's time jumped: the segment ends here and the next starts at a keyframe.
-                g.write(cmds, data.slice(from..pk.off));
+                g.write_range(cmds, &data, &found, from, pk.off);
                 let last = g.last_pts;
                 g.finish_segment(cmds, last);
                 g.discontinuity_next = true;
@@ -658,14 +895,14 @@ impl TimeshiftBuffer {
             let due = (elapsed >= g.segment_ms * TICKS_PER_MS && g.is_cut_point(pk))
                 || elapsed >= Self::MAX_SEGMENT_FACTOR * g.segment_ms * TICKS_PER_MS;
             if due && (g.seg_open || pk.off > from) {
-                g.write(cmds, data.slice(from..pk.off));
+                g.write_range(cmds, &data, &found, from, pk.off);
                 g.finish_segment(cmds, pts);
                 from = pk.off;
                 g.seg_start_pts = pts;
             }
         }
         if !g.waiting {
-            g.write(cmds, data.slice(from..scanned));
+            g.write_range(cmds, &data, &found, from, scanned);
         }
         g.found = found;
     }
@@ -1210,6 +1447,181 @@ mod tests {
 
     fn temp_dir() -> PathBuf {
         std::env::temp_dir().join(format!("echostream_ts_test_{}", uuid::Uuid::new_v4()))
+    }
+
+    /// A PES start with a PTS, a DTS with `dts`, and a PCR in the adaptation field with `pcr`.
+    fn timed_packet(pid: u16, stream_id: u8, pts: i64, dts: Option<i64>, pcr: Option<i64>, rai: bool) -> [u8; 188] {
+        let mut pkt = [0xFFu8; 188];
+        pkt[0] = TS_SYNC;
+        pkt[1] = 0x40 | ((pid >> 8) as u8 & 0x1F);
+        pkt[2] = (pid & 0xFF) as u8;
+        let mut q = 4;
+        if rai || pcr.is_some() {
+            pkt[3] = 0x30;
+            pkt[4] = if pcr.is_some() { 7 } else { 1 };
+            pkt[5] = if rai { 0x40 } else { 0 } | if pcr.is_some() { 0x10 } else { 0 };
+            if let Some(v) = pcr {
+                write_pcr_base(&mut pkt[6..], v);
+                pkt[11] = 0;
+            }
+            q = 5 + pkt[4] as usize;
+        } else {
+            pkt[3] = 0x10;
+        }
+        let stamp = |prefix: u8, v: i64| {
+            let mut b = [(prefix << 4) | 1, 0, 1, 0, 1];
+            write_ts33(&mut b, v);
+            b
+        };
+        let flags = if dts.is_some() { 0xC0 } else { 0x80 };
+        let mut pes = vec![0x00, 0x00, 0x01, stream_id, 0x00, 0x00, 0x80, flags, if dts.is_some() { 10 } else { 5 }];
+        pes.extend_from_slice(&stamp(if dts.is_some() { 3 } else { 2 }, pts));
+        if let Some(d) = dts {
+            pes.extend_from_slice(&stamp(1, d));
+        }
+        pkt[q..q + pes.len()].copy_from_slice(&pes);
+        pkt
+    }
+
+    /// Video and audio PES times in the buffer's segments, in order.
+    fn written_times(buf: &TimeshiftBuffer) -> (Vec<i64>, Vec<i64>) {
+        let (mut video, mut audio) = (Vec::new(), Vec::new());
+        for s in buf.segments_now() {
+            for (p, pk) in packets_of(&s.file) {
+                match (pes_pts(&p, &pk), pk.pid) {
+                    (Some(t), VIDEO) => video.push(t),
+                    (Some(t), AUDIO) => audio.push(t),
+                    _ => {}
+                }
+            }
+        }
+        (video, audio)
+    }
+
+    #[test]
+    fn time_stamps_and_pcr_are_read_and_written_with_their_marker_bits() {
+        let mut b = [0x31, 0, 1, 0, 1];
+        for v in [0, 1, 90_000, PTS_WRAP - 1, 0x1_2345_6789 & (PTS_WRAP - 1)] {
+            write_ts33(&mut b, v);
+            assert_eq!(read_ts33(&b), v);
+            assert_eq!((b[0] & 0xF1, b[2] & 1, b[4] & 1), (0x31, 1, 1), "prefix and markers kept");
+        }
+        let mut c = [0u8, 0, 0, 0, 0x7E, 0x55];
+        for v in [0, 1, 27_000_000, PTS_WRAP - 1] {
+            write_pcr_base(&mut c, v);
+            assert_eq!(read_pcr_base(&c), v);
+            assert_eq!((c[4] & 0x7F, c[5]), (0x7E, 0x55), "reserved bits and extension kept");
+        }
+        assert_eq!(wrap_delta(5), 5);
+        assert_eq!(wrap_delta(-5 + PTS_WRAP), -5);
+        assert_eq!(wrap_delta(PTS_WRAP - 3_600), -3_600);
+    }
+
+    /// Sprint 10: one shift per stretch of the source's time, for every stream in it.
+    #[test]
+    fn the_rebaser_shifts_every_stream_of_a_restarted_clock_alike() {
+        let mut r = Rebaser::default();
+        let t0 = 1_000_000;
+        assert_eq!(r.pes_shift(VIDEO, t0), 0, "the first stretch is not shifted");
+        assert_eq!(r.pes_shift(AUDIO, t0 + 1_800), 0);
+        // Video runs on for 13 s while audio has a gap: audio's return is not a jump.
+        let v_end = t0 + 13 * 25 * 3_600;
+        for k in 1..=13 * 25 {
+            assert_eq!(r.pes_shift(VIDEO, t0 + k * 3_600), 0);
+        }
+        assert_eq!(r.pes_shift(AUDIO, v_end + 1_800), 0, "an audio gap is not a jump");
+        assert_eq!(r.pcr_shift(v_end - 60_000), 0);
+
+        // The source's clock restarts; audio's PES comes first.
+        let t1 = 900_000;
+        let s = r.pes_shift(AUDIO, t1 + 1_800);
+        assert_ne!(s.rem_euclid(PTS_WRAP), 0);
+        assert_eq!(r.pes_shift(VIDEO, t1), s, "video joins the stretch audio started");
+        assert!(t1 + s > v_end + 3_600, "it starts after the last frame before it ends");
+        assert!(t1 + s <= v_end + 3_600 + 2 * Rebaser::GAP, "and right after");
+        assert_eq!(r.pcr_shift(t1 - 60_000), s, "a PCR of the new stretch moves with it");
+        assert_eq!(r.pcr_shift(v_end - 30_000), 0, "a late PCR of the old one does not");
+        for k in 1..50 {
+            assert_eq!(r.pes_shift(VIDEO, t1 + k * 3_600), s);
+            assert_eq!(r.pes_shift(AUDIO, t1 + k * 3_600 + 1_800), s);
+        }
+
+        // A clock that wraps at 2^33 runs on: no shift beyond the wrap itself.
+        let mut w = Rebaser::default();
+        assert_eq!(w.pes_shift(VIDEO, PTS_WRAP - 3_600), 0);
+        assert_eq!(w.pes_shift(VIDEO, 0).rem_euclid(PTS_WRAP), 0);
+        assert_eq!(w.pes_shift(VIDEO, 3_600).rem_euclid(PTS_WRAP), 0);
+    }
+
+    /// Sprint 10: where the stream's clock restarts (a looped file), the buffer's time runs on,
+    /// so mpv does not stall on lavf passing the reset on; the jump still starts a segment.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_restart_of_the_streams_clock_is_rebased_so_the_buffer_runs_on() {
+        let dir = temp_dir();
+        let buf = TimeshiftBuffer::with_config(dir.clone(), 2_000, 600_000).unwrap();
+        let a = sample_stream_from(150, Some(12), &AV, 600 * 90_000);
+        let b = sample_stream_from(150, Some(12), &AV, 90_000);
+        feed_in_pieces(&buf, &[a, b].concat()).await;
+        buf.append(Bytes::from_static(&[TS_SYNC])).await;
+        buf.close().await;
+        buf.settle().await;
+
+        let m3u8 = buf.playlist();
+        assert_eq!(m3u8.matches("#EXT-X-DISCONTINUITY").count(), 1, "{m3u8}");
+        let (video, audio) = written_times(&buf);
+        assert_eq!(video.len(), 2 * 144, "both stretches from their first keyframe");
+        assert_eq!(video[0], 600 * 90_000 + 6 * 3_600, "before the restart nothing is shifted");
+        for w in video.windows(2) {
+            assert!(w[1] > w[0] && w[1] - w[0] <= 3_600 + 2 * Rebaser::GAP + 3_600, "video runs on: {w:?}");
+        }
+        for w in audio.windows(2) {
+            assert!(w[1] > w[0] && w[1] - w[0] <= 7_200 + 2 * Rebaser::GAP + 3_600, "audio runs on: {w:?}");
+        }
+        assert_eq!(audio.last().unwrap() - video.last().unwrap(), -1_800, "audio keeps its place next to video");
+        buf.delete();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Sprint 10: DTS and PCR move with the PTS, so their distances stay as they came.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn dts_and_pcr_are_shifted_with_the_pts() {
+        let dir = temp_dir();
+        let buf = TimeshiftBuffer::with_config(dir.clone(), 2_000, 600_000).unwrap();
+        let mut data = Vec::new();
+        for base in [5_000 * 90_000i64, 40 * 90_000] {
+            for k in 0..100i64 {
+                if k % 10 == 0 {
+                    data.extend_from_slice(&tables(&AV));
+                }
+                let dts = base + k * 3_600;
+                data.extend_from_slice(&timed_packet(VIDEO, 0xE0, dts + 7_200, Some(dts), Some(dts - 9_000), k % 12 == 0));
+                data.extend_from_slice(&cont_packet(VIDEO, k as u8));
+                data.extend_from_slice(&timed_packet(AUDIO, 0xC0, dts + 1_800, None, None, false));
+            }
+        }
+        feed_in_pieces(&buf, &data).await;
+        buf.append(Bytes::from_static(&[TS_SYNC])).await;
+        buf.close().await;
+        buf.settle().await;
+
+        let mut dts_seen = Vec::new();
+        for s in buf.segments_now() {
+            for (p, pk) in packets_of(&s.file) {
+                if pk.pid != VIDEO || !pk.pusi {
+                    continue;
+                }
+                let (pts_at, dts_at) = pes_time_fields(&p, &pk).unwrap();
+                let (pts, dts) = (read_ts33(&p[pts_at..]), read_ts33(&p[dts_at.unwrap()..]));
+                let pcr = read_pcr_base(&p[pcr_field(&p).unwrap()..]);
+                assert_eq!((pts - dts, dts - pcr), (7_200, 9_000), "at DTS {dts}");
+                dts_seen.push(dts);
+            }
+        }
+        assert_eq!(dts_seen[0], 5_000 * 90_000, "the first stretch is as it came");
+        assert!(dts_seen.len() > 150, "{} frames", dts_seen.len());
+        assert!(dts_seen.windows(2).all(|w| w[1] > w[0] && w[1] - w[0] < 30_000), "DTS runs on: {dts_seen:?}");
+        buf.delete();
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// P4-08: a 0x47 at the start of junk, or inside a payload, is not taken for a packet start.
