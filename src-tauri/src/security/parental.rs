@@ -39,6 +39,35 @@ struct ParentalSessionState {
 
 static SESSION: OnceLock<Mutex<ParentalSessionState>> = OnceLock::new();
 
+thread_local! {
+    static DOWNLOAD_GRANT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with the channel, title and "vod" locks taken as passed, on this thread only. The
+/// download queue uses it for a download that passed them when it was queued in this session,
+/// so it still starts when its turn comes after the session relocked (Sprint 12 finding: it
+/// failed with a PIN error and Retry asked again). Nothing else is granted: no settings scope,
+/// no unlock that playback would see.
+pub fn with_download_grant<T>(f: impl FnOnce() -> T) -> T {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            DOWNLOAD_GRANT.with(|g| g.set(false));
+        }
+    }
+    DOWNLOAD_GRANT.with(|g| g.set(true));
+    let _reset = Reset;
+    f()
+}
+
+fn download_granted() -> bool {
+    DOWNLOAD_GRANT.with(|g| g.get())
+}
+
+fn download_grant_covers(scope: &str) -> bool {
+    scope == "vod" && download_granted()
+}
+
 fn session() -> parking_lot::MutexGuard<'static, ParentalSessionState> {
     SESSION
         .get_or_init(|| Mutex::new(ParentalSessionState::default()))
@@ -91,6 +120,9 @@ pub fn reset_session_unlocks() {
 }
 
 pub fn require_channel_access(channel_id: &str, is_locked: bool) -> AppResult<()> {
+    if download_granted() {
+        return Ok(());
+    }
     if is_locked && is_pin_set()? && !is_channel_unlocked(channel_id) {
         return Err(AppError::Security(
             "PIN_REQUIRED: Channel is locked behind Parental PIN.".into(),
@@ -100,6 +132,9 @@ pub fn require_channel_access(channel_id: &str, is_locked: bool) -> AppResult<()
 }
 
 pub fn require_vod_access(item_key: &str, is_locked: bool) -> AppResult<()> {
+    if download_granted() {
+        return Ok(());
+    }
     if is_locked && is_pin_set()? && !is_channel_unlocked(item_key) {
         return Err(AppError::Security(
             "PIN_REQUIRED: Title is locked behind Parental PIN.".into(),
@@ -118,6 +153,9 @@ pub fn require_settings_access(db: &crate::db::sqlite::Database) -> AppResult<()
 }
 
 pub fn require_scope_access(scope: &str) -> AppResult<()> {
+    if download_grant_covers(scope) {
+        return Ok(());
+    }
     if is_pin_set()? && !is_scope_unlocked(scope) {
         return Err(AppError::Security(
             "PIN_REQUIRED: Parental PIN verification required.".into(),
@@ -412,6 +450,20 @@ mod tests {
             AppError::Invalid(msg) => assert!(msg.contains("match"), "unexpected msg: {msg}"),
             other => panic!("expected Invalid error, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_download_grant_covers_its_own_locks_on_its_own_thread_only() {
+        assert!(!download_granted());
+        // Granted: passes before the PIN record is read.
+        assert!(with_download_grant(|| require_vod_access("movie:s1:7", true)).is_ok());
+        assert!(with_download_grant(|| require_channel_access("s1:42", true)).is_ok());
+        assert!(with_download_grant(|| download_grant_covers("vod")));
+        assert!(!with_download_grant(|| download_grant_covers("settings")), "never the settings scope");
+        assert!(!download_granted(), "ends with the call");
+        let other = with_download_grant(|| std::thread::spawn(download_granted).join().unwrap());
+        assert!(!other, "another thread is not granted");
+        assert!(!is_channel_unlocked("movie:s1:7"), "playback sees no unlock");
     }
 
     #[test]

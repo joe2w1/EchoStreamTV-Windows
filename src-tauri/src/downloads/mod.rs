@@ -134,6 +134,11 @@ pub struct DownloadManager {
     pump_lock: tokio::sync::Mutex<()>,
     closing: AtomicBool,
     progress_running: AtomicBool,
+    /// Downloads queued in this session after passing the parental locks: their transfers
+    /// resolve with `parental::with_download_grant`, so a session relock before their turn
+    /// doesn't fail them (Sprint 13). Dropped once one ends (finished, failed, canceled,
+    /// removed); a paused one keeps it.
+    authorized: Mutex<HashSet<String>>,
 }
 
 pub type LogSink = Arc<dyn Fn(&str) + Send + Sync>;
@@ -156,6 +161,7 @@ impl DownloadManager {
             pump_lock: tokio::sync::Mutex::new(()),
             closing: AtomicBool::new(false),
             progress_running: AtomicBool::new(false),
+            authorized: Mutex::new(HashSet::new()),
         })
     }
 
@@ -201,11 +207,14 @@ impl DownloadManager {
         Ok(items)
     }
 
-    /// Adds a download to the queue, or returns the one already there for the same title.
+    /// Adds a download to the queue, or returns the one already there for the same title. The
+    /// caller has just checked the title's locks (`enqueue_download` resolves it first): the
+    /// download is `authorized` for this session.
     pub fn enqueue(self: &Arc<Self>, mut item: DownloadItem) -> AppResult<(DownloadItem, bool)> {
         if let Some(existing) = self.db.find_download_for_item(&item.item_key)? {
             let gone = existing.status == "completed" && !Path::new(&existing.file_path).is_file();
             if !gone {
+                self.authorized.lock().insert(existing.id.clone());
                 return Ok((existing, true));
             }
             self.db.delete_download(&existing.id)?;
@@ -218,6 +227,7 @@ impl DownloadManager {
         item.created_at_ms = now_ms();
         item.updated_at_ms = item.created_at_ms;
         self.db.insert_download(&item)?;
+        self.authorized.lock().insert(item.id.clone());
         self.changed();
         self.pump();
         Ok((item, false))
@@ -273,6 +283,7 @@ impl DownloadManager {
             }
         }
         self.db.delete_download(id)?;
+        self.authorized.lock().remove(id);
         self.changed();
         Ok(())
     }
@@ -431,7 +442,16 @@ impl DownloadManager {
             }
             let it = item.clone();
             let r = Arc::clone(&resolver);
-            let resolved = match tokio::task::spawn_blocking(move || r.resolve(&it)).await {
+            let granted = self.authorized.lock().contains(&id);
+            let resolved = match tokio::task::spawn_blocking(move || {
+                if granted {
+                    crate::security::parental::with_download_grant(|| r.resolve(&it))
+                } else {
+                    r.resolve(&it)
+                }
+            })
+            .await
+            {
                 Ok(Ok(r)) => r,
                 Ok(Err(e)) => break ("failed".to_string(), e.to_string()),
                 Err(e) => break ("failed".to_string(), e.to_string()),
@@ -514,6 +534,9 @@ impl DownloadManager {
             }
         };
         let bytes = std::fs::metadata(&part).map(|m| m.len()).unwrap_or_else(|_| ctl.bytes.load(Ordering::Relaxed));
+        if status != "paused" {
+            self.authorized.lock().remove(&id);
+        }
         if status != "completed" {
             let _ = self.db.set_download_progress(&id, if status == "canceled" { 0 } else { bytes }, None);
             let _ = self.db.set_download_status(&id, &status, &error);
