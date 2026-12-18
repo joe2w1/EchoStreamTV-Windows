@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use common::{gen, SID};
-use criterion::{criterion_group, criterion_main, Criterion, Throughput};
+use criterion::{criterion_group, criterion_main, BatchSize, Criterion, Throughput};
 use echostream_tv_lib::db::sqlite::Database;
 use echostream_tv_lib::models::VodWatchlistEntry;
 
@@ -18,12 +18,17 @@ fn replace_catalog(c: &mut Criterion) {
     for size in [gen::S, gen::M] {
         let b = common::build_db(size, false);
         let cat = common::catalog(size);
+        let wal = b.wal();
         g.throughput(Throughput::Elements((size.channels + size.vod) as u64));
         g.bench_function(size.name, |bn| {
-            bn.iter(|| {
-                b.db.replace_m3u_catalog_and_vod(SID, &cat.groups, &cat.channels, &cat.vod, gen::T0_MS, true)
-                    .expect("replace")
-            })
+            bn.iter_batched(
+                || wal.settle(),
+                |()| {
+                    b.db.replace_m3u_catalog_and_vod(SID, &cat.groups, &cat.channels, &cat.vod, gen::T0_MS, true)
+                        .expect("replace")
+                },
+                BatchSize::PerIteration,
+            )
         });
     }
     g.finish();
@@ -35,15 +40,22 @@ fn epg_import(c: &mut Criterion) {
     for size in [gen::S, gen::M] {
         let b = common::build_db(size, false);
         let xml = common::xmltv_file(&b.dir.path().to_path_buf(), size);
+        let wal = b.wal();
         g.throughput(Throughput::Elements(size.epg as u64));
-        g.bench_function(size.name, |bn| bn.iter(|| common::import_epg(&b.db, &xml, size)));
+        g.bench_function(size.name, |bn| {
+            bn.iter_batched(|| wal.settle(), |()| common::import_epg(&b.db, &xml, size), BatchSize::PerIteration)
+        });
         if size.name == gen::M.name {
             // The matching before P2-23: a programme also stored under each matching display name.
             let keys = b.db.epg_channel_keys_for_source(common::SID).expect("keys");
             let before = echostream_tv_lib::parsers::xmltv::ChannelKeys::from_allowed(keys.allowed);
-            g.bench_function("M_name_copies", |bn| bn.iter(|| common::import_epg_with(&b.db, &xml, size, &before)));
+            g.bench_function("M_name_copies", |bn| {
+                bn.iter_batched(|| wal.settle(), |()| common::import_epg_with(&b.db, &xml, size, &before), BatchSize::PerIteration)
+            });
             // P4-12: the app's path, with the guide's channels listed and saved.
-            g.bench_function("M_listed", |bn| bn.iter(|| common::import_epg_listed(&b.db, &xml)));
+            g.bench_function("M_listed", |bn| {
+                bn.iter_batched(|| wal.settle(), |()| common::import_epg_listed(&b.db, &xml), BatchSize::PerIteration)
+            });
         }
     }
     g.finish();
@@ -113,11 +125,12 @@ fn toggle_during_import(c: &mut Criterion) {
     let db: Arc<Database> = Arc::new(Database::open(&b.dir.path().join("bench.db")).expect("second handle"));
     let stop = Arc::new(AtomicBool::new(false));
     let importer = {
-        let (db, stop, xml) = (Arc::clone(&db), Arc::clone(&stop), xml.clone());
+        let (db, stop, xml, wal) = (Arc::clone(&db), Arc::clone(&stop), xml.clone(), b.wal());
         std::thread::spawn(move || {
             let mut runs = 0u32;
             while !stop.load(Ordering::Relaxed) {
                 common::import_epg(&db, &xml, gen::S);
+                wal.settle_if_large();
                 runs += 1;
             }
             runs

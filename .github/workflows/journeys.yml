@@ -21,6 +21,12 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      # What the journeys and benches depend on, in the log: a failure on the runner can't be
+      # reproduced elsewhere.
+      - name: Runner facts
+        shell: pwsh
+        run: ./scripts/runner-facts.ps1
+
       - uses: actions/setup-node@v7
         with:
           node-version: 22
@@ -57,10 +63,19 @@ jobs:
       - name: Journeys
         run: node e2e/journeys.mjs
 
+      # The benches' temporary databases go to the drive with the most free space: a runner ran
+      # out of disk in the db bench before its WAL was capped (WalCap in benches/common).
       - name: Criterion benches
         if: always()
         shell: pwsh
-        run: ./scripts/bench.ps1
+        run: |
+          ./scripts/runner-facts.ps1 -DiskOnly
+          $drive = Get-PSDrive -PSProvider FileSystem | Where-Object { $_.Free } | Sort-Object Free -Descending | Select-Object -First 1
+          $tmp = Join-Path "$($drive.Name):\" "bench-tmp"
+          New-Item -ItemType Directory -Force -Path $tmp | Out-Null
+          $env:TMP = $tmp; $env:TEMP = $tmp
+          Write-Output "bench temp folder: $tmp ($([math]::Round($drive.Free / 1GB, 1)) GB free)"
+          ./scripts/bench.ps1
 
       - name: Upload results
         if: always()

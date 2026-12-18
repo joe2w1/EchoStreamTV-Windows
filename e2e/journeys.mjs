@@ -20,7 +20,12 @@
 // --update-baseline (record this machine's values; they only tighten unless --reset, which
 // records this run's values afresh),
 // --keep-profile, --cdp-port <n> (default 9340), --fixture-port <n> (default 8791),
-// --baseline <file> (default e2e/journey-baselines.json).
+// --connect-timeout <s> (default 90), --baseline <file> (default e2e/journey-baselines.json).
+//
+// The app's console output goes to e2e/.results/app-output.log. When its WebView never offers a
+// DevTools target, e2e/.results/launch-diagnostics.txt and launch-failure.png say why: whether the
+// app was still running, its window title, the DevTools endpoint's answer, the tails of its logs
+// and, on CI or with --screenshot, a screenshot of the desktop (a runner has no other way to show it).
 //
 // Exit code 1 when a journey fails, a budget is exceeded or a metric regresses beyond its
 // tolerance against this machine's baseline. A metric listed under "knownBudgetBreaches" in
@@ -50,6 +55,8 @@ const CDP_PORT = Number(opt("cdp-port", "9340"));
 const FIXTURE_PORT = Number(opt("fixture-port", "8791"));
 const BASELINE_PATH = path.resolve(opt("baseline", path.join(repo, "e2e", "journey-baselines.json")));
 const RESULTS_DIR = path.join(repo, "e2e", ".results");
+const APP_OUTPUT = path.join(RESULTS_DIR, "app-output.log");
+const CONNECT_TIMEOUT_MS = Number(opt("connect-timeout", "90")) * 1000;
 const SIZES = { S: { channels: 5_000, vod: 10_000 }, M: { channels: 50_000, vod: 100_000 } };
 if (!SIZES[SIZE]) throw new Error(`--size must be one of ${Object.keys(SIZES).join(", ")}`);
 
@@ -157,15 +164,25 @@ class App {
       ECHOSTREAM_EPHEMERAL_DB_KEY: this.key,
     };
     this.t0 = Date.now();
-    this.proc = spawn(EXE, [], { env, stdio: "ignore" });
-    this.exited = new Promise((r) => this.proc.once("exit", (code) => r(code)));
-    this.proc.once("error", (e) => log("app failed to start:", e.message));
-    await this.connect(60_000);
+    fs.mkdirSync(RESULTS_DIR, { recursive: true });
+    const out = fs.openSync(APP_OUTPUT, "a");
+    fs.writeSync(out, `--- ${new Date().toISOString()} ${EXE}\n`);
+    this.proc = spawn(EXE, [], { env, stdio: ["ignore", out, out] });
+    fs.closeSync(out);
+    this.exitCode = undefined;
+    this.exited = new Promise((r) => this.proc.once("exit", (code, signal) => { this.exitCode = code ?? signal; r(code); }));
+    this.proc.once("error", (e) => { this.startError = e.message; log("app failed to start:", e.message); });
+    try {
+      await this.connect(CONNECT_TIMEOUT_MS);
+    } catch (e) {
+      const report = await this.diagnose(e.message);
+      throw new Error(`${e.message} (${report})`);
+    }
   }
   async connect(timeoutMs) {
     const until = Date.now() + timeoutMs;
     let target;
-    while (Date.now() < until && !target) {
+    while (Date.now() < until && !target && this.exitCode === undefined && !this.startError) {
       try {
         const list = await (await fetch(`http://127.0.0.1:${CDP_PORT}/json/list`)).json();
         target = list.find((t) => t.type === "page");
@@ -194,6 +211,59 @@ class App {
       await sleep(100);
     }
     throw new Error("the page never became ready");
+  }
+  /** Why the app offered no DevTools target, written to launch-diagnostics.txt; returns a summary. */
+  async diagnose(what) {
+    const secs = ((Date.now() - this.t0) / 1000).toFixed(1);
+    const lines = [`${new Date().toISOString()} ${what}`, `exe: ${EXE}`, `profile: ${this.profile}`];
+    let summary;
+    if (this.startError) summary = `the app did not start: ${this.startError}`;
+    else if (this.exitCode !== undefined) summary = `the app exited with code ${this.exitCode} after ${secs} s`;
+    else summary = `the app was still running after ${secs} s`;
+    lines.push(summary);
+    if (this.exitCode === undefined && this.proc?.pid) {
+      const ps = spawnSync("powershell", ["-NoProfile", "-Command",
+        `Get-Process -Id ${this.proc.pid} -ErrorAction SilentlyContinue | ForEach-Object { "window title: '$($_.MainWindowTitle)', responding: $($_.Responding), memory: $([int]($_.WorkingSet64/1MB)) MB" }; ` +
+        `Get-CimInstance Win32_Process | Where-Object { $_.Name -match '^msedgewebview2' -or $_.ParentProcessId -eq ${this.proc.pid} } | ForEach-Object { "process: $($_.Name) $($_.ProcessId) parent $($_.ParentProcessId)" }`], { encoding: "utf8" });
+      lines.push((ps.stdout || "").trim() || "(no process details)");
+    }
+    for (const p of ["json/version", "json/list"]) {
+      try {
+        const r = await fetch(`http://127.0.0.1:${CDP_PORT}/${p}`, { signal: AbortSignal.timeout(3000) });
+        lines.push(`DevTools /${p}: HTTP ${r.status} ${(await r.text()).replace(/\s+/g, " ").slice(0, 400)}`);
+      } catch (e) {
+        lines.push(`DevTools /${p}: no answer (${e.cause?.code || e.name})`);
+      }
+    }
+    const tail = (file, n = 25) => {
+      try {
+        const label = file.startsWith(this.profile) ? path.relative(this.profile, file) : path.relative(repo, file);
+        lines.push(`--- ${label} (last ${n} lines)`, ...fs.readFileSync(file, "utf8").split(/\r?\n/).filter(Boolean).slice(-n));
+      } catch {}
+    };
+    tail(APP_OUTPUT, 40);
+    const walk = (dir, depth) => {
+      let names = [];
+      try { names = fs.readdirSync(dir, { withFileTypes: true }); } catch { return []; }
+      return names.flatMap((d) => {
+        const p = path.join(dir, d.name);
+        return d.isDirectory() ? (depth > 0 && d.name !== "EBWebView" ? walk(p, depth - 1) : [p + path.sep]) : [p];
+      });
+    };
+    const files = walk(this.profile, 3);
+    lines.push(`--- profile: ${files.length} entries`, ...files.slice(0, 60).map((f) => "  " + path.relative(this.profile, f)));
+    for (const f of files.filter((f) => /\.(log|txt|jsonl)$/i.test(f) && !/perf-/.test(f))) tail(f);
+    // The desktop only on CI (or with --screenshot): locally it would capture the user's screen.
+    const png = path.join(RESULTS_DIR, "launch-failure.png");
+    const shot = !(process.env.CI || flag("screenshot")) ? { stdout: "screenshot: skipped (not on CI; pass --screenshot)" } : spawnSync("powershell", ["-NoProfile", "-Command",
+      "Add-Type -AssemblyName System.Windows.Forms, System.Drawing; $b = [System.Windows.Forms.SystemInformation]::VirtualScreen; " +
+      "$bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height; $g = [System.Drawing.Graphics]::FromImage($bmp); " +
+      `$g.CopyFromScreen($b.Left, $b.Top, 0, 0, $bmp.Size); $bmp.Save('${png.replace(/'/g, "''")}'); "screenshot: $($b.Width)x$($b.Height)"`], { encoding: "utf8" });
+    lines.push((shot.stdout || "").trim() || `screenshot failed: ${(shot.stderr || "").trim().slice(0, 200)}`);
+    fs.mkdirSync(RESULTS_DIR, { recursive: true });
+    fs.writeFileSync(path.join(RESULTS_DIR, "launch-diagnostics.txt"), lines.join("\n") + "\n");
+    for (const l of lines.slice(3, 12)) log("  " + l);
+    return `${summary}; details in e2e/.results/launch-diagnostics.txt`;
   }
   send(method, params = {}) {
     const id = this.nextId++;

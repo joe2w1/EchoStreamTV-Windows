@@ -29,7 +29,9 @@ fn report(out: &mut serde_json::Map<String, serde_json::Value>, name: &str, mut 
 
 /// Runs `bg` in a loop on its own thread while `fg` is timed `n` times (or for `max_time`),
 /// pausing `pace` between calls so a fast operation spans the whole load, not just its start.
+/// The load pauses for a moment about every gigabyte of WAL (`WalCap::settle_if_large`).
 fn under_load(
+    wal: common::WalCap,
     bg: impl Fn() + Send + 'static,
     n: usize,
     max_time: Duration,
@@ -43,6 +45,7 @@ fn under_load(
             let mut runs = 0u32;
             while !stop.load(Ordering::Relaxed) {
                 bg();
+                wal.settle_if_large();
                 runs += 1;
             }
             runs
@@ -81,6 +84,7 @@ fn main() {
         let (db_bg, cat) = (Arc::clone(&db), Arc::clone(&cat));
         let (db, book) = (Arc::clone(&db), Arc::clone(&book));
         under_load(
+            b.wal(),
             move || {
                 db_bg.replace_m3u_catalog_and_vod(SID, &cat.groups, &cat.channels, &cat.vod, gen::T0_MS, true).expect("replace");
             },
@@ -106,11 +110,12 @@ fn main() {
     let xml = common::xmltv_file(&b.dir.path().to_path_buf(), gen::S);
     let stop = Arc::new(AtomicBool::new(false));
     let importer = {
-        let (db, stop, xml) = (Arc::clone(&db), Arc::clone(&stop), xml.clone());
+        let (db, stop, xml, wal) = (Arc::clone(&db), Arc::clone(&stop), xml.clone(), b.wal());
         std::thread::spawn(move || {
             let mut runs = 0u32;
             while !stop.load(Ordering::Relaxed) {
                 common::import_epg(&db, &xml, gen::S);
+                wal.settle_if_large();
                 runs += 1;
             }
             runs
@@ -151,7 +156,7 @@ fn main() {
     // writer lanes bound (P2-11). The commit's single transaction is P2-08's.
     let stop = Arc::new(AtomicBool::new(false));
     let stager = {
-        let (db, stop, xml) = (Arc::clone(&db), Arc::clone(&stop), xml.clone());
+        let (db, stop, xml, wal) = (Arc::clone(&db), Arc::clone(&stop), xml.clone(), b.wal());
         std::thread::spawn(move || {
             let mut batches = 0u32;
             let allowed: std::collections::HashSet<String> = gen::tvg_ids(gen::S).into_iter().collect();
@@ -174,6 +179,7 @@ fn main() {
                     },
                 );
                 db.discard_epg_stage(SID, g).expect("discard");
+                wal.settle_if_large();
             }
             batches
         })
@@ -214,13 +220,14 @@ fn main() {
     // generation in short transactions, switches it in one, then removes the old one.
     let stop = Arc::new(AtomicBool::new(false));
     let replacer = {
-        let (db, stop, cat) = (Arc::clone(&db), Arc::clone(&stop), Arc::clone(&cat));
+        let (db, stop, cat, wal) = (Arc::clone(&db), Arc::clone(&stop), Arc::clone(&cat), b.wal());
         std::thread::spawn(move || {
             let (mut runs, mut longest, mut txs, mut shown, mut total) = (0u32, 0f64, 0u32, 0f64, 0f64);
             while !stop.load(Ordering::Relaxed) {
                 let s = db
                     .replace_m3u_catalog_and_vod(SID, &cat.groups, &cat.channels, &cat.vod, gen::T0_MS, true)
                     .expect("replace");
+                wal.settle_if_large();
                 longest = longest.max(s.longest_tx_ms);
                 txs += s.transactions;
                 shown += s.shown_after_ms;
@@ -276,6 +283,7 @@ fn main() {
         let db_bg = Arc::clone(&db);
         let db = Arc::clone(&db);
         under_load(
+            b.wal(),
             move || {
                 for q in ["a", "news", "zzqxv"] {
                     db_bg.unified_search(q, &[], now, 40).expect("search");
@@ -307,6 +315,7 @@ fn main() {
         let (db_bg, cat) = (Arc::clone(&db), Arc::clone(&cat));
         let db = Arc::clone(&db);
         under_load(
+            b.wal(),
             move || {
                 db_bg.replace_m3u_catalog_and_vod(SID, &cat.groups, &cat.channels, &cat.vod, gen::T0_MS, true).expect("replace");
             },
@@ -324,6 +333,7 @@ fn main() {
         let (db_bg, cat) = (Arc::clone(&db), Arc::clone(&cat));
         let (db, rbook, last_i) = (Arc::clone(&db), Arc::clone(&rbook), Arc::clone(&last_i));
         under_load(
+            b.wal(),
             move || {
                 db_bg.replace_m3u_catalog_and_vod(SID, &cat.groups, &cat.channels, &cat.vod, gen::T0_MS, true).expect("replace");
             },
