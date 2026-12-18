@@ -10,7 +10,7 @@ name: journeys
 
 on:
   push:
-    branches: [master]
+    branches: [main]
   pull_request:
   workflow_dispatch:
 
@@ -19,9 +19,9 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 120
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: npm
@@ -34,6 +34,9 @@ jobs:
 
       - name: Install frontend dependencies
         run: npm ci
+
+      - name: Check the version copies match VERSION
+        run: node scripts/version.mjs check
 
       - name: Fetch libmpv (pinned SHA-256)
         shell: pwsh
@@ -61,7 +64,7 @@ jobs:
 
       - name: Upload results
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: journeys-and-benches
           path: |

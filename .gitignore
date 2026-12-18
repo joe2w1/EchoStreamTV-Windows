@@ -1,9 +1,45 @@
+# Dependencies and build outputs
 node_modules/
 dist/
 src-tauri/target/
 installer/*.exe
+# Fetched and checked by scripts/fetch-libmpv.ps1 (pinned SHA-256); never committed
 src-tauri/resources/libmpv-2.dll
-.DS_Store
-Thumbs.db
+
+# Journey fixtures and results (e2e/journeys.mjs)
 e2e/.fixtures/
 e2e/.results/
+
+# Local credentials and settings (NEVER commit)
+.env
+.env.*
+*.local.json
+
+# Signing keys and certificates (scripts/sign-file.ps1 reads them from outside the repo)
+*.pfx
+*.p12
+*.pem
+*.key
+*.cer
+*.crt
+*.jks
+*.keystore
+
+# Logs and app databases from local runs
+*.log
+*.db
+*.db-shm
+*.db-wal
+
+# Python (scripts/*.py)
+__pycache__/
+*.py[cod]
+.venv/
+
+# Editors
+.vscode/
+.idea/
+
+# OS files
+.DS_Store
+Thumbs.db
