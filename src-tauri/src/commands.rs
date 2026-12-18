@@ -469,15 +469,20 @@ pub async fn add_m3u_source(
     make_primary: bool,
 ) -> AppResult<SourceSummary> {
     require_settings_access_async(&state).await?;
-    add_m3u_source_inner(&state, name, playlist_url, epg_url, make_primary).await
+    add_m3u_source_inner(&state, name, playlist_url, epg_url, make_primary, true).await
 }
 
+/// With `strict` (the Add dialogs), a new source whose playlist cannot be loaded is removed again
+/// and the error returned, so a wrong address is reported instead of leaving an empty source
+/// (Sprint 12 finding). A source that was already there keeps its catalogue and stays, as does
+/// one whose first load the user cancelled.
 async fn add_m3u_source_inner(
     state: &AppState,
     name: String,
     playlist_url: String,
     epg_url: String,
     make_primary: bool,
+    strict: bool,
 ) -> AppResult<SourceSummary> {
     let url = playlist_url.trim().to_string();
     if !url.starts_with("http://") && !url.starts_with("https://") {
@@ -510,6 +515,7 @@ async fn add_m3u_source_inner(
         }
         None => (format!("src_{}", Uuid::new_v4().simple()), None, String::new()),
     };
+    let is_new = existing_opt.is_none();
     if epg.is_empty() && !existing_epg.is_empty() {
         epg = existing_epg;
     }
@@ -583,7 +589,19 @@ async fn add_m3u_source_inner(
     state.cache_credentials(&id, &SourceCredentials::M3u(m3u_creds));
 
     if !state.installer_setup_mode {
-        let _ = refresh_source_catalog_inner(state, &id).await;
+        let refreshed = refresh_source_catalog_inner(state, &id).await;
+        if let Err(e) = refreshed {
+            if strict && is_new && should_drop_new_source(&e) {
+                state.player.push_log(&format!("M3U add: the playlist could not be loaded; the new source is removed: {e}"));
+                remove_source(state, &id).await?;
+                // The reason without its own "Invalid input:" prefix, which the outer error adds.
+                let why = match &e {
+                    AppError::Invalid(m) => m.clone(),
+                    other => other.to_string(),
+                };
+                return Err(AppError::Invalid(format!("The playlist could not be loaded: {why}")));
+            }
+        }
     }
 
     let db = Arc::clone(&state.db);
@@ -660,14 +678,24 @@ pub async fn set_source_insecure_tls(
 #[tauri::command]
 pub async fn delete_source(state: State<'_, AppState>, source_id: String) -> AppResult<()> {
     require_settings_access_async(&state).await?;
-    state.invalidate_credentials(&source_id);
+    remove_source(&state, &source_id).await
+}
+
+async fn remove_source(state: &AppState, source_id: &str) -> AppResult<()> {
+    state.invalidate_credentials(source_id);
     let db = Arc::clone(&state.db);
+    let source_id = source_id.to_string();
     run_blocking(move || {
         db.delete_source(&source_id)?;
         vault::delete_source_credentials(&source_id)?;
         Ok(())
     })
     .await
+}
+
+/// Whether a failed first load removes a new source: any failure but the user's Cancel.
+fn should_drop_new_source(e: &AppError) -> bool {
+    !matches!(e, AppError::Cancelled)
 }
 
 #[tauri::command]
@@ -4408,7 +4436,7 @@ pub async fn apply_remote_edit_batch(
     for op in typed {
         match op {
             ValidOp::AddM3uSource { name, url } => {
-                let _ = add_m3u_source_inner(&state, name, url, String::new(), false).await;
+                let _ = add_m3u_source_inner(&state, name, url, String::new(), false, false).await;
                 applied += 1;
                 continue;
             }
@@ -5299,6 +5327,18 @@ mod export_tests {
         for bad in ["", "   ", "..", ".", "C:\\", "/"] {
             assert_eq!(export_file_name(bad, fb), fb, "{bad:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod source_add_tests {
+    use super::*;
+
+    #[test]
+    fn a_new_source_stays_only_when_its_first_load_was_cancelled() {
+        assert!(!should_drop_new_source(&AppError::Cancelled));
+        assert!(should_drop_new_source(&AppError::Invalid("The playlist has no channels or videos (is the address a playlist?)".into())));
+        assert!(should_drop_new_source(&AppError::Http("dead.test:8080 is not answering; trying it again in 30 s".into())));
     }
 }
 
