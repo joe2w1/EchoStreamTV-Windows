@@ -17,7 +17,9 @@ Everything since the first Windows build: a full audit of the app against IPTVna
 ### Playback that doesn't hang or give up
 - **No more freezes** when stopping playback, changing channel, closing Multi-View or closing the app. Stopping, restarting and teardown now run without blocking the window, and two deadlocks were removed.
 - **Reconnects** are bounded and resume where the stream stopped, for live TV and movies.
-- **Final errors stop retrying.** A channel that no longer exists (HTTP 404/410) stops retrying and says so.
+- **Final errors stop retrying.** A channel or title that no longer exists (HTTP 404/410) stops retrying and says so.
+- **Timeshift keeps going** where a stream's timestamps restart, as some providers' streams do at programme or ad breaks.
+- **A stall in timeshift** retries where you are, then returns to live with timeshift stopped. Before, it reconnected live while timeshift kept running behind it.
 - **Provider hints.** When a provider refuses a login or hits its connection limit, the app says which. One-connection plans release the old stream before opening the next.
 - **Stray false alarms fixed.**
   - Audio-only channels are no longer treated as frozen.
@@ -49,9 +51,11 @@ Everything since the first Windows build: a full audit of the app against IPTVna
   - HLS recordings that finish at the stream's end.
 - **Open in mpv or VLC** at the same position (Continue Watching keeps the position), with no stream address or login on their command line.
 - **Downloads** of movies, episodes and catch-up programmes: a queue, resume, and a pause when free space drops under 1 GiB.
-- **Guides:** several XMLTV guides per playlist, and manual matching of a channel to a guide channel.
+  - A web page or error message sent instead of the video fails the download with the reason, instead of being saved.
+  - A locked title queued after entering the PIN still downloads when its turn comes, even if the app has locked again.
+- **Guides:** several XMLTV guides per playlist, and manual matching of a channel to a guide channel. Backups keep the matches.
 - **Compressed guides and playlists:** gzip, xz and bzip2 files are unpacked as they download. M3U titles are read correctly.
-- **Diagnostics report** for playback problems, with logins, passwords and tokens removed. A per-host circuit breaker stops repeated waits on a server that is down.
+- **Diagnostics report** for playback problems, with logins, passwords and tokens removed. A per-host circuit breaker stops repeated waits on a server that is down. It covers the player, Multi-View tiles, the provider's API, and playlist and guide downloads, and a server that never answers counts as down.
 - **Movie details from TMDB**, opt-in with your own API key, with back-off when TMDB limits requests.
 - **Movies in more than one source:** choose a preferred copy. If it's gone (HTTP 404/410), playback moves to another copy at the same position.
 
@@ -59,7 +63,7 @@ Everything since the first Windows build: a full audit of the app against IPTVna
 - **Database key protected.** It is never overwritten, even when it can't be read; a reset needs your confirmation and keeps a copy of the old key.
 - **Recording addresses protected.** Stream addresses of recordings are encrypted and never sent to the interface.
 - **No addresses in errors.** Errors no longer carry stream addresses.
-- **Logs scrubbed.** Logs and crash logs have logins, passwords and tokens removed.
+- **Logs scrubbed.** Logs and crash logs have logins, passwords and tokens removed. The log that Settings shows, copies and exports also removes every saved source's login and any token in a stream address.
 - **Remote edits validated.** Edits from a phone run only as validated, typed operations.
 - **Parental PIN and settings lock.**
   - PIN checks run one at a time.
@@ -70,6 +74,7 @@ Everything since the first Windows build: a full audit of the app against IPTVna
 - **libmpv checked.** The installer build stops if the bundled libmpv doesn't match its pinned SHA-256.
 
 ### Interface
+- **Adding a playlist that won't load** says why and adds nothing. Before, an address that wasn't a playlist added an empty source.
 - **Dialogs.** Accessible dialogs, with focus kept inside, replace the browser's prompt and confirm boxes.
 - **Fixes:**
   - Keyboard shortcuts respect modifier keys.
