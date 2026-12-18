@@ -81,6 +81,92 @@ pub fn url_secrets(raw: &str) -> Vec<String> {
     out
 }
 
+/// The full player log as Settings › About & Diagnostics shows, copies and exports it (Sprint
+/// 13): every URL masked (`mask_urls`), then `redact` with every saved source's secrets. The
+/// log was only regex-scrubbed before, which kept a token under an unknown query key or in a
+/// path.
+pub fn redact_diagnostics(lines: &[String], secrets: &[String]) -> Vec<String> {
+    lines.iter().map(|l| redact(&mask_urls(l), secrets)).collect()
+}
+
+/// Masks the parts of every URL in `text` that can carry a credential: the user info, every
+/// query value, and the token-like path segments after the first (`token_like`). The scheme,
+/// host, port and file name stay, so the line still says which server and stream it was.
+pub fn mask_urls(text: &str) -> String {
+    static URL: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r#"(?i)\b(?:https?|rtmps?|rtsp|udp|rtp)://[^\s"'<>]+"#).unwrap()
+    });
+    URL.replace_all(text, |c: &regex::Captures| mask_url(&c[0])).into_owned()
+}
+
+fn mask_url(url: &str) -> String {
+    let Some((scheme, rest)) = url.split_once("://") else { return url.to_string() };
+    let (rest, fragment) = match rest.split_once('#') {
+        Some((r, f)) => (r, Some(f)),
+        None => (rest, None),
+    };
+    let (rest, query) = match rest.split_once('?') {
+        Some((r, q)) => (r, Some(q)),
+        None => (rest, None),
+    };
+    let (authority, path) = match rest.find('/') {
+        Some(i) => rest.split_at(i),
+        None => (rest, ""),
+    };
+    let mut out = format!("{scheme}://");
+    match authority.rsplit_once('@') {
+        Some((_, host)) => {
+            out.push_str(REDACTED);
+            out.push('@');
+            out.push_str(host);
+        }
+        None => out.push_str(authority),
+    }
+    let mut seen_first = false;
+    for (i, seg) in path.split('/').enumerate() {
+        if i > 0 {
+            out.push('/');
+        }
+        if seg.is_empty() {
+            continue;
+        }
+        if seen_first && token_like(seg) {
+            out.push_str(REDACTED);
+        } else {
+            out.push_str(seg);
+        }
+        seen_first = true;
+    }
+    if let Some(q) = query {
+        out.push('?');
+        let parts: Vec<String> = q
+            .split('&')
+            .map(|p| match p.split_once('=') {
+                Some((k, v)) if !v.is_empty() => format!("{k}={REDACTED}"),
+                Some(_) => p.to_string(),
+                None if p.chars().count() >= 3 => REDACTED.to_string(),
+                None => p.to_string(),
+            })
+            .collect();
+        out.push_str(&parts.join("&"));
+    }
+    if let Some(f) = fragment {
+        out.push('#');
+        out.push_str(f);
+    }
+    out
+}
+
+/// A path segment that looks like a key rather than a name: no file extension, and either 20+
+/// characters or 8+ mixing letters and digits (`a8f3c9e1b2`, not `live`, `hls`, `ch1` or `12345`).
+fn token_like(seg: &str) -> bool {
+    if seg.contains('.') {
+        return false;
+    }
+    let n = seg.chars().count();
+    n >= 20 || (n >= 8 && seg.chars().any(|c| c.is_ascii_digit()) && seg.chars().any(|c| c.is_alphabetic()))
+}
+
 /// One line saying what to try next, from the problem, the HTTP status, the server's breaker
 /// and the decoder.
 pub fn recommendation(t: &PlayerTelemetry, http_status: Option<u16>, host: Option<&HostStatus>, vo_fallback_level: u32) -> String {
@@ -218,6 +304,35 @@ pub fn build_report(input: &ReportInput<'_>) -> String {
 mod tests {
     use super::*;
     use crate::models::{M3uCredentials, SourceCredentials, XtreamCredentials};
+
+    #[test]
+    fn urls_in_the_diagnostics_lose_every_part_that_can_carry_a_credential() {
+        let m = |s: &str| mask_urls(s);
+        // A token under a key the scrubber doesn't know, and one in the path (Sprint 12 finding).
+        assert_eq!(
+            m("Opening stream: http://cdn.test:8080/live/stream.ts?k=Zx81Qq&ch=7"),
+            "Opening stream: http://cdn.test:8080/live/stream.ts?k=<redacted>&ch=<redacted>"
+        );
+        assert_eq!(m("GET https://cdn.test/play/a8f3c9e1b2d4/index.m3u8 failed"), "GET https://cdn.test/play/<redacted>/index.m3u8 failed");
+        assert_eq!(m("rtmp://joe:hunter2@media.test/app/feed"), "rtmp://<redacted>@media.test/app/feed");
+        // Names, ids and file names stay, so the line still says what played.
+        assert_eq!(m("http://127.0.0.1:8765/hls/ch1/12345/live.m3u8"), "http://127.0.0.1:8765/hls/ch1/12345/live.m3u8");
+        assert_eq!(m("no url here, a/b?c=d"), "no url here, a/b?c=d");
+        assert_eq!(m("http://h.test/x?flag&=&a="), "http://h.test/x?<redacted>&=&a=");
+        // A 20+ character segment is a key whatever it holds.
+        assert_eq!(m("http://h.test/tok/abcdefghijklmnopqrstu/s.ts"), "http://h.test/tok/<redacted>/s.ts");
+    }
+
+    #[test]
+    fn the_diagnostics_also_lose_every_saved_sources_secrets() {
+        let lines = vec![
+            "Xtream sync failed for 'Home': login p4ssw0rd-x rejected".to_string(),
+            "Opening stream: http://m.test/get?token=t0k3n".to_string(),
+        ];
+        let out = redact_diagnostics(&lines, &["p4ssw0rd-x".to_string()]);
+        assert_eq!(out[0], "Xtream sync failed for 'Home': login <redacted> rejected");
+        assert_eq!(out[1], "Opening stream: http://m.test/get?token=<redacted>");
+    }
 
     fn telemetry(state: &str, kind: &str) -> PlayerTelemetry {
         PlayerTelemetry {

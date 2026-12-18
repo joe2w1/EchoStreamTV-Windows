@@ -207,6 +207,8 @@ export const api = {
   selectTrack: (kind: "audio" | "sub", id: number) => invoke<void>("select_track", { kind, id }),
   getTelemetry: () => invoke<PlayerTelemetry>("get_telemetry"),
   getPlayerLogs: () => invoke<string[]>("get_player_logs"),
+  /** The log with every saved source's credentials and URL tokens removed (Sprint 13). */
+  getDiagnosticLogs: () => invoke<string[]>("get_diagnostic_logs"),
   /** Copyable playback report without credentials (P4-13). */
   getPlaybackReport: () => invoke<string>("get_playback_report"),
   getPlaybackLogPath: () => invoke<string>("get_playback_log_path"),

@@ -208,7 +208,7 @@ export function createSettingsDrawer(): HTMLElement {
 
   const buildDiagnosticsText = async (): Promise<string> => {
     const [lines, stats, logPath, report] = await Promise.all([
-      api.getPlayerLogs().catch(() => [] as string[]),
+      api.getDiagnosticLogs().catch(() => [] as string[]),
       api.getCatalogStats().catch(() => null),
       api.getPlaybackLogPath().catch(() => ""),
       api.getPlaybackReport().catch(() => ""),
@@ -931,7 +931,7 @@ export function createSettingsDrawer(): HTMLElement {
     logBox.classList.add("hidden");
 
     logsBtn.onclick = async () => {
-      const lines = await api.getPlayerLogs();
+      const lines = await api.getDiagnosticLogs();
       logBox.textContent = lines.length ? lines.join("\n") : "No logs recorded yet.";
       logBox.classList.toggle("hidden");
     };

@@ -434,6 +434,7 @@ pub fn run() {
             commands::select_track,
             commands::get_telemetry,
             commands::get_player_logs,
+            commands::get_diagnostic_logs,
             commands::get_playback_report,
             commands::debug_force_vo_fallback,
             commands::debug_video_windows,

@@ -3873,6 +3873,24 @@ pub async fn get_player_logs(state: State<'_, AppState>) -> AppResult<Vec<String
     run_blocking_infallible(move || player.get_logs()).await
 }
 
+/// The player log as Settings › About & Diagnostics shows, copies and exports it (Sprint 13):
+/// every saved source's credentials and every URL's query values, user info and token-like path
+/// parts removed (`report::redact_diagnostics`). It was only regex-scrubbed before.
+#[tauri::command]
+pub async fn get_diagnostic_logs(state: State<'_, AppState>) -> AppResult<Vec<String>> {
+    let player = Arc::clone(&state.player);
+    let lines = run_blocking_infallible(move || player.get_logs()).await?;
+    let db = Arc::clone(&state.db);
+    let sources = run_blocking(move || db.list_sources()).await?;
+    let mut secrets = Vec::new();
+    for s in &sources {
+        if let Ok(c) = state.get_credentials_async(&s.id).await {
+            secrets.extend(crate::player::report::source_secrets(&c));
+        }
+    }
+    Ok(crate::player::report::redact_diagnostics(&lines, &secrets))
+}
+
 /// P4-17 test hook, debug builds only: `start` and `stop` the underlay sync probe (`stop`
 /// reports it); `early` (the default), `batched` or `sequential` picks how the video windows
 /// follow the main window.
