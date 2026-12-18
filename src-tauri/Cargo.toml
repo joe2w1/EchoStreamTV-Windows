@@ -1,6 +1,6 @@
 [package]
 name = "echostream-tv"
-version = "1.7.0"
+version = "1.8.0"
 description = "EchoStreamTV Native Windows Desktop Application"
 authors = ["EchoStreamTV"]
 edition = "2021"

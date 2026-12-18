@@ -407,7 +407,7 @@ fn quick_client() -> &'static Client {
         Client::builder()
             .connect_timeout(QUICK_CONNECT_TIMEOUT)
             .read_timeout(Duration::from_secs(90))
-            .user_agent("EchoStreamTV/1.7.0")
+            .user_agent(crate::USER_AGENT)
             .build()
             .unwrap_or_default()
     });

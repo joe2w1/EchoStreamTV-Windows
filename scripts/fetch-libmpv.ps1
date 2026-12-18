@@ -106,7 +106,7 @@ try {
     $archiveName = [System.IO.Path]::GetFileName(([System.Uri]$Url).AbsolutePath)
     if (-not $archiveName) { $archiveName = "mpv-dev.7z" }
     $localArchive = Join-Path $tmpDir $archiveName
-    $headers = @{ "User-Agent" = "EchoStreamTV-Build/1.7.0" }
+    $headers = @{ "User-Agent" = "EchoStreamTV-Build/$((Get-Content -Raw (Join-Path $PSScriptRoot "..\VERSION")).Trim())" }
     Write-Output "Downloading $Url..."
     Invoke-WebRequest -Uri $Url -OutFile $localArchive -Headers $headers -UseBasicParsing
   }

@@ -985,7 +985,7 @@ impl TimeshiftFeeder {
 
                 let mut headers = HeaderMap::new();
                 let ua = if user_agent.trim().is_empty() {
-                    "EchoStreamTV/1.7.0"
+                    crate::USER_AGENT
                 } else {
                     user_agent.trim()
                 };

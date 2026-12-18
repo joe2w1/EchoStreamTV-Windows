@@ -17,6 +17,10 @@ if (-not $AppVersion) {
 
 Set-Location $Root
 
+# VERSION is the app version; package.json, Cargo.toml and tauri.conf.json carry copies.
+& node (Join-Path $PSScriptRoot "version.mjs") check
+if ($LASTEXITCODE -ne 0) { throw "The version copies don't match VERSION (scripts/version.mjs); the installer was not built." }
+
 # P4-19: an installer is built only from code that passes its checks. A failing step stops the
 # script (non-zero exit) before anything is bundled.
 Write-Output "Checking the frontend (tsc and vite build)..."

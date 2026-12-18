@@ -1641,7 +1641,7 @@ export function createSettingsDrawer(): HTMLElement {
 
     brandCard.append(
       logo,
-      el("strong", undefined, "EchoStreamTV for Windows · v1.7.0"),
+      el("strong", undefined, `EchoStreamTV for Windows · v${__APP_VERSION__}`),
       el("p", "panel-subtitle", "Native Tauri v2 + libmpv Hardware IPTV & On-Demand Player"),
       el("p", "ch-sub", "Licensed under the Apache License, Version 2.0")
     );

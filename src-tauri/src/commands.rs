@@ -2245,7 +2245,7 @@ fn catchup_probe_client(origin: String, user_agent: &str, allow_insecure_tls: bo
             attempt.stop()
         }
     });
-    let ua = if user_agent.trim().is_empty() { "EchoStreamTV/1.7.0" } else { user_agent.trim() };
+    let ua = if user_agent.trim().is_empty() { crate::USER_AGENT } else { user_agent.trim() };
     Ok(Client::builder()
         .redirect(policy)
         .connect_timeout(CATCHUP_PROBE_TIMEOUT)
