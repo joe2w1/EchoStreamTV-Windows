@@ -424,8 +424,6 @@ mod tests {
     fn catchup_spec_file_100_percent() {
         let spec_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("..")
-            .join("..")
-            .join("EchoStreamTV")
             .join("specs")
             .join("catchup_urls.json");
         let raw = std::fs::read_to_string(&spec_path)

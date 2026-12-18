@@ -22,9 +22,10 @@ regexes = [
 [allowlist]
 description = "Made-up credentials in tests and local fixtures"
 # Integration tests, the journey harness and the local fixture server use generated
-# fixture accounts that only exist on 127.0.0.1.
+# fixture accounts that only exist on 127.0.0.1; specs/ holds the apps' shared test vectors.
 paths = [
     '''src-tauri/tests/.*''',
+    '''specs/.*''',
     '''e2e/.*''',
     '''scripts/fixture-server\.mjs''',
 ]

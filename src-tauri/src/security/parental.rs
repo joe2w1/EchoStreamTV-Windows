@@ -419,8 +419,6 @@ mod tests {
     fn parental_pin_spec_cases() {
         let spec_path = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("..")
-            .join("..")
-            .join("EchoStreamTV")
             .join("specs")
             .join("parental_pin.json");
         let raw = std::fs::read_to_string(&spec_path)

@@ -1,0 +1,55 @@
+{
+  "specVersion": "1.0",
+  "description": "Catch-up (archive) URLs. Times are UTC seconds: start 2026-11-25 20:00:00, stop 21:30:00 (90 min), now 23:40:00. fillCases and buildCases: Android (CatchupUrlBuilder) and Roku (CatchupFillTemplate / CatchupBuildUrl); Samsung plays Xtream archives only. xtreamCases: all three (Android names the provider's time zone, Roku and Samsung use its clock offset). serverOffsetCases and archiveDaysCases: Roku and Samsung. An expected \"\" means no URL.",
+  "start": 1795636800,
+  "stop": 1795642200,
+  "now": 1795650000,
+  "fillCases": [
+    { "template": "http://h/arch?utc={utc}&end={utcend}&now={lutc}", "expected": "http://h/arch?utc=1795636800&end=1795642200&now=1795650000" },
+    { "template": "{Y}-{m}-{d} {H}:{M}:{S}", "expected": "2026-11-25 20:00:00" },
+    { "template": "${start}-${end}-${duration}-${offset}", "expected": "1795636800-1795642200-5400-13200" },
+    { "template": "{start}|{end}|{now}|{timestamp}|${now}|${timestamp}", "expected": "1795636800|1795642200|1795650000|1795650000|1795650000|1795650000" },
+    { "template": "{duration:60}min", "expected": "90min" },
+    { "template": "${duration:60}", "expected": "90" },
+    { "template": "{utc:Y/m/d-H:M}", "expected": "2026/11/25-20:00" },
+    { "template": "{end:H-M}", "expected": "21-30" },
+    { "template": "{lutc:YmdHMS}", "expected": "20261125234000" },
+    { "template": "no placeholders", "expected": "no placeholders" }
+  ],
+  "buildCases": [
+    { "type": "default", "liveUrl": "http://h/live/ch1.m3u8", "source": "http://h/arch/{utc}/{duration}.m3u8", "expected": "http://h/arch/1795636800/5400.m3u8" },
+    { "type": "default", "liveUrl": "http://h/live/ch1.m3u8", "source": "utc={utc}", "expected": "http://h/live/ch1.m3u8?utc=1795636800" },
+    { "type": "default", "liveUrl": "http://h/live/ch1.m3u8", "source": "", "expected": "" },
+    { "type": "append", "liveUrl": "http://h/ch.ts?token=abc", "source": "?utc={utc}&lutc={lutc}", "expected": "http://h/ch.ts?token=abc&utc=1795636800&lutc=1795650000" },
+    { "type": "append", "liveUrl": "http://h/ch.ts", "source": "&utc={utc}", "expected": "http://h/ch.ts?utc=1795636800" },
+    { "type": "append", "liveUrl": "http://h/ch.ts", "source": "", "expected": "" },
+    { "type": "shift", "liveUrl": "http://h/ch.m3u8", "source": "", "expected": "http://h/ch.m3u8?utc=1795636800&lutc=1795650000" },
+    { "type": "flussonic", "liveUrl": "http://f/ch1/index.m3u8?token=x", "source": "", "expected": "http://f/ch1/index-1795636800-5400.m3u8?token=x" },
+    { "type": "flussonic", "liveUrl": "http://f/ch1/mpegts", "source": "", "expected": "http://f/ch1/timeshift_abs-1795636800.ts" },
+    { "type": "flussonic", "liveUrl": "http://f/ch1/video.mp4", "source": "", "expected": "" },
+    { "type": "unknown", "liveUrl": "http://h/ch.m3u8", "source": "", "expected": "" }
+  ],
+  "xtreamCases": [
+    { "liveUrl": "http://srv:8080/live/user/pass/123.ts", "streamId": "123", "stop": 1795642200, "offsetSec": 0, "timeZone": "", "expected": "http://srv:8080/timeshift/user/pass/90/2026-11-25:20-00/123.ts" },
+    { "liveUrl": "http://srv:8080/live/user/pass/123.m3u8", "streamId": "123", "stop": 1795642200, "offsetSec": 3600, "timeZone": "GMT+01:00", "expected": "http://srv:8080/timeshift/user/pass/90/2026-11-25:21-00/123.ts" },
+    { "liveUrl": "http://srv:8080/live/user/pass/123.ts", "streamId": "123", "stop": 1795642200, "offsetSec": -18000, "timeZone": "GMT-05:00", "expected": "http://srv:8080/timeshift/user/pass/90/2026-11-25:15-00/123.ts" },
+    { "liveUrl": "http://srv:8080/live/user/pass/123.ts", "streamId": "123", "stop": 1795636830, "offsetSec": 0, "timeZone": "", "expected": "http://srv:8080/timeshift/user/pass/1/2026-11-25:20-00/123.ts" }
+  ],
+  "xtreamAccount": { "server": "http://srv:8080", "username": "user", "password": "pass" },
+  "serverOffsetCases": [
+    { "timeNow": "2026-11-25 21:00:07", "timestampNow": 1795636800, "expected": 3600 },
+    { "timeNow": "2026-11-25 15:00:00", "timestampNow": 1795636800, "expected": -18000 },
+    { "timeNow": "2026-11-25 20:07:00", "timestampNow": 1795636800, "expected": 0 },
+    { "timeNow": "2026-11-25 20:07:30", "timestampNow": 1795636800, "expected": 900 },
+    { "timeNow": "2026-11-25 19:52:30", "timestampNow": 1795636800, "expected": -900 },
+    { "timeNow": "", "timestampNow": 1795636800, "expected": 0 },
+    { "timeNow": "2026-11-25 21:00:00", "timestampNow": 0, "expected": 0 }
+  ],
+  "archiveDaysCases": [
+    { "tvArchive": 1, "duration": 7, "expected": 7 },
+    { "tvArchive": "1", "duration": "5", "expected": 5 },
+    { "tvArchive": 1, "duration": 0, "expected": 3 },
+    { "tvArchive": 0, "duration": 7, "expected": 0 },
+    { "tvArchive": "0", "duration": "7", "expected": 0 }
+  ]
+}

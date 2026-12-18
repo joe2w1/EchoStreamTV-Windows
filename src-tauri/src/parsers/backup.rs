@@ -595,8 +595,6 @@ mod tests {
     fn specs_dir() -> std::path::PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("..")
-            .join("..")
-            .join("EchoStreamTV")
             .join("specs")
     }
 

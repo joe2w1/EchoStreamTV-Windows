@@ -1,0 +1,18 @@
+{
+  "specVersion": "1.0",
+  "description": "Backup values that look like they hold a login are never written to or read from a backup. Read by Roku (BackupLooksLikeLogin) and Samsung (Backup.looksLikeLogin). Android's backup is typed and checks each source's own username and password instead (BackupRules).",
+  "cases": [
+    { "value": "http://h:80/get.php?username=u&password=p", "expected": true },
+    { "value": "x?USERNAME=a", "expected": true },
+    { "value": "x?Password=a", "expected": true },
+    { "value": "http://h/live/u/p/1.ts", "expected": true },
+    { "value": "http://h/movie/u/p/7.mkv", "expected": true },
+    { "value": "http://h/series/u/p/9.mp4", "expected": true },
+    { "value": "http://h/timeshift/u/p/60/2026-12-01:20-00/5.ts", "expected": true },
+    { "value": "m:1=754/5100", "expected": false },
+    { "value": "Sports|News|Movies", "expected": false },
+    { "value": "http://h/logo.png", "expected": false },
+    { "value": "Live Sports", "expected": false },
+    { "value": "", "expected": false }
+  ]
+}

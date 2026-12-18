@@ -1,0 +1,37 @@
+{
+  "specVersion": "1.0",
+  "description": "Editing from a phone or computer (docs/design/remote-editing.md): the change lists the page sends and what the TV says before applying them. summaryCases: the ops and the sentence both the page (relay/public/edit-ops.js summarize) and each TV app show. parseCases: change lists as received; 'valid' is how many ops a TV keeps (unknown or malformed ops are dropped, never applied); 'needsPin' is true when the list locks or unlocks a channel, or touches the sources (the TV then asks for its PIN when one is set).",
+  "summaryCases": [
+    { "ops": [], "expected": "No changes" },
+    { "ops": [{ "op": "rename", "ref": "x:h|s:1", "name": "CNN News" }, { "op": "favourite", "ref": "x:h|s:1", "on": true }], "expected": "Rename 1 channel, add 1 channel to Favourites" },
+    { "ops": [{ "op": "hide", "ref": "a", "on": true }, { "op": "hide", "ref": "b", "on": true }, { "op": "hide", "ref": "c", "on": false }], "expected": "Hide 2 channels, show 1 channel again" },
+    { "ops": [{ "op": "favourite", "ref": "a", "on": false }, { "op": "lock", "ref": "b", "on": true }, { "op": "lock", "ref": "c", "on": false }], "expected": "Remove 1 channel from Favourites, lock 1 channel, unlock 1 channel" },
+    {
+      "ops": [
+        { "op": "hide", "ref": "x:h|s:1", "on": true }, { "op": "lock", "ref": "x:h|s:2", "on": true },
+        { "op": "move", "ref": "x:h|s:1", "to": "top" }, { "op": "favouriteOrder", "refs": ["x:h|s:2", "x:h|s:1"] },
+        { "op": "groups", "source": "x:h", "shown": [{ "name": "US| NEWS", "id": "3" }] },
+        { "op": "nameCleanup", "countryPrefixes": true, "prefixes": ["VIP |"] },
+        { "op": "addSource", "type": "M3U", "name": "Kids", "url": "http://lists.example/kids.m3u" }
+      ],
+      "expected": "Reorder Favourites, move 1 channel, hide 1 channel, lock 1 channel, change the groups shown, change the name clean-up, add a source"
+    },
+    {
+      "ops": [
+        { "op": "sourceOn", "key": "x:h", "on": false }, { "op": "removeSource", "key": "m:1" }, { "op": "removeSource", "key": "m:2" },
+        { "op": "guideAddress", "key": "x:h", "url": "http://guide.example/xmltv.xml" }, { "op": "guideTime", "key": "x:h", "minutes": -60 },
+        { "op": "headers", "key": "m:3", "userAgent": "VLC", "referrer": "" }
+      ],
+      "expected": "Switch a source on or off, remove 2 sources, change a guide address, change the guide time, change User-Agent / Referrer"
+    }
+  ],
+  "parseCases": [
+    { "list": { "base": 3, "ops": [{ "op": "rename", "ref": "x:h|s:1", "name": "CNN" }, { "op": "favourite", "ref": "x:h|s:1", "on": true }] }, "base": 3, "valid": 2, "needsPin": false },
+    { "list": { "base": 1, "ops": [{ "op": "teleport", "ref": "x:h|s:1" }, { "op": "rename", "name": "no ref" }, { "op": "hide", "ref": "x:h|s:1" }] }, "base": 1, "valid": 0, "needsPin": false },
+    { "list": { "base": 2, "ops": [{ "op": "lock", "ref": "x:h|s:1", "on": true }] }, "base": 2, "valid": 1, "needsPin": true },
+    { "list": { "base": 2, "ops": [{ "op": "move", "ref": "x:h|s:1", "to": "sideways" }, { "op": "move", "ref": "x:h|s:1", "to": "up" }] }, "base": 2, "valid": 1, "needsPin": false },
+    { "list": { "base": 5, "ops": [{ "op": "addSource", "type": "XTREAM", "name": "Line", "server": "http://h:8080", "username": "u", "password": "p" }] }, "base": 5, "valid": 1, "needsPin": true },
+    { "list": { "base": 5, "ops": [{ "op": "addSource", "type": "M3U", "name": "Bad", "url": "ftp://lists.example/a.m3u" }, { "op": "guideTime", "key": "x:h", "minutes": 2000 }] }, "base": 5, "valid": 0, "needsPin": false },
+    { "list": { "base": 4, "ops": [{ "op": "guideAddress", "key": "x:h", "url": "" }, { "op": "headers", "key": "x:h", "userAgent": "", "referrer": "" }] }, "base": 4, "valid": 2, "needsPin": true }
+  ]
+}
