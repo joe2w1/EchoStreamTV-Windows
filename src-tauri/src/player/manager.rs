@@ -309,6 +309,11 @@ struct ActiveStreamState {
     tls_cert_error: bool,
     /// mpv's connection never reached the server (P4-13).
     host_down: bool,
+    /// A reconnect has opened its stream (`loadfile` sent): from then the watchdog's startup
+    /// limit applies in the `reconnecting` state too, measured from the open. Until Sprint 13 the
+    /// watchdog skipped that state, so a server that accepted the connection and never answered
+    /// left the player "reconnecting" for good (mpv's open has no read timeout there).
+    reconnect_opened: bool,
 }
 
 impl Default for ActiveStreamState {
@@ -336,6 +341,7 @@ impl Default for ActiveStreamState {
             vo_error_seen: false,
             tls_cert_error: false,
             host_down: false,
+            reconnect_opened: false,
         }
     }
 }
@@ -355,6 +361,8 @@ struct TileRuntimeState {
     allow_insecure_tls: bool,
     reconnect_attempt: u32,
     last_http_status: Option<u16>,
+    /// The tile's connection never reached its server: one failure for its breaker (Sprint 13).
+    host_down: bool,
 }
 
 impl Default for TileRuntimeState {
@@ -378,6 +386,7 @@ impl Default for TileRuntimeState {
             allow_insecure_tls: false,
             reconnect_attempt: 0,
             last_http_status: None,
+            host_down: false,
         }
     }
 }
@@ -459,8 +468,21 @@ fn not_found_message(is_live: bool, http_status: u16) -> String {
     format!("Server says this {what} does not exist (HTTP {http_status})")
 }
 
-fn watchdog_skips(state: &str) -> bool {
-    matches!(state, "idle" | "slot-wait" | "error" | "reconnecting" | "ended")
+/// The watchdog's startup limit passed and mpv has no demuxer open (`file-format` unset): nothing
+/// came back from the server, which counts as a server that is not answering (Sprint 13).
+fn startup_never_opened(reason: &str, file_format: Option<&str>) -> bool {
+    reason == STARTUP_TIMEOUT_REASON && file_format.is_none_or(|f| f.trim().is_empty())
+}
+
+const STARTUP_TIMEOUT_REASON: &str = "Stream startup timed out";
+
+/// `reconnect_opened`: a reconnect's stream is open, so its startup is watched (Sprint 13); while
+/// it waits for its delay, it isn't.
+fn watchdog_skips(state: &str, reconnect_opened: bool) -> bool {
+    match state {
+        "reconnecting" => !reconnect_opened,
+        s => matches!(s, "idle" | "slot-wait" | "error" | "ended"),
+    }
 }
 
 /// The state a metadata refresh (`video-params`, `audio-params`, `track-list`) should publish,
@@ -1406,6 +1428,15 @@ impl PlayerManager {
             return Ok(());
         }
         self.end_slot_wait();
+        // A reconnect's startup is timed from its open, not from when it was scheduled.
+        let reconnecting = self.telemetry.lock().state == "reconnecting";
+        {
+            let mut st = self.state.lock();
+            st.reconnect_opened = reconnecting;
+            if reconnecting {
+                st.started_at = Some(Instant::now());
+            }
+        }
         self.push_log(&format!("Opening stream: {effective_url}"));
         mpv.command_async(gen, &["loadfile", &effective_url, "replace"])?;
         let _ = mpv.set_property_flag("pause", false);
@@ -1484,8 +1515,14 @@ impl PlayerManager {
                             if is_tls_cert_error(&info.text) {
                                 mgr.state.lock().tls_cert_error = true;
                             }
-                            if crate::player::resilience::is_host_down_log(&info.text) {
-                                mgr.state.lock().host_down = true;
+                            if crate::player::resilience::is_host_down_log(&info.text)
+                                || crate::player::resilience::is_timeout_log(&info.text)
+                            {
+                                let mut st = mgr.state.lock();
+                                let played = st.last_progress_at.is_some();
+                                if crate::player::resilience::is_host_down_evidence(&info.text, played) {
+                                    st.host_down = true;
+                                }
                             }
 
                             let lower = info.text.to_ascii_lowercase();
@@ -1922,7 +1959,8 @@ impl PlayerManager {
                         tel.vo_configured,
                     )
                 };
-                if watchdog_skips(&cur_state) {
+                let reconnect_opened = mgr.state.lock().reconnect_opened;
+                if watchdog_skips(&cur_state, reconnect_opened) {
                     continue;
                 }
 
@@ -2052,7 +2090,7 @@ impl PlayerManager {
                                 STARTUP_VOD_WATCHDOG_SEC
                             };
                             if now.duration_since(started).as_secs() >= startup_limit {
-                                trigger_reconnect = Some("Stream startup timed out");
+                                trigger_reconnect = Some(STARTUP_TIMEOUT_REASON);
                             }
                         }
                     }
@@ -2090,6 +2128,13 @@ impl PlayerManager {
                 }
 
                 if let Some(reason) = trigger_reconnect {
+                    // A startup that never opened its stream: the server took the connection and
+                    // sent nothing back. mpv's own timeout doesn't cover that wait, so this is the
+                    // only sign of a hung server: one failure for its breaker (Sprint 13).
+                    if startup_never_opened(reason, mpv.get_property_string("file-format").as_deref()) {
+                        mgr.push_log("Nothing came back from the server; counting it as not answering");
+                        mgr.state.lock().host_down = true;
+                    }
                     mgr.handle_playback_stall(reason);
                     continue;
                 }
@@ -2532,6 +2577,7 @@ impl PlayerManager {
             st.progress_since = None;
             st.frozen_since = None;
             st.started_at = Some(Instant::now());
+            st.reconnect_opened = false;
             if !t.is_live {
                 t.start_position_sec = st.resume_pos.or(t.start_position_sec);
             }
@@ -3146,6 +3192,7 @@ impl PlayerManager {
                 s.url.clear();
                 s.reconnect_attempt = 0;
                 s.last_http_status = None;
+                s.host_down = false;
             }
             self.emit_multiview_status();
             return Ok(());
@@ -3167,6 +3214,7 @@ impl PlayerManager {
             s.allow_insecure_tls = allow_insecure_tls;
             s.reconnect_attempt = 0;
             s.last_http_status = None;
+            s.host_down = false;
             s.gen
         };
         self.emit_multiview_status();
@@ -3313,6 +3361,15 @@ impl PlayerManager {
                             let mut slots = mgr.multiview_slots.lock();
                             slots[index].last_http_status = Some(code);
                         }
+                        if crate::player::resilience::is_host_down_log(&info.text)
+                            || crate::player::resilience::is_timeout_log(&info.text)
+                        {
+                            let mut slots = mgr.multiview_slots.lock();
+                            let played = slots[index].status == "PLAYING";
+                            if crate::player::resilience::is_host_down_evidence(&info.text, played) {
+                                slots[index].host_down = true;
+                            }
+                        }
                     }
                 }
                 MPV_EVENT_FILE_LOADED
@@ -3323,6 +3380,9 @@ impl PlayerManager {
                         let mut slots = mgr.multiview_slots.lock();
                         let s = &mut slots[index];
                         if s.channel_id.is_some() && s.status != "LOCKED" && s.status != "PLAYING" {
+                            // The server answered: its breaker closes (Sprint 13, as for the
+                            // main player in P4-13).
+                            crate::net::host_guard::record_for_url(&s.url, crate::net::host_guard::Outcome::Answered);
                             s.status = "PLAYING".into();
                             s.label.clear();
                             s.is_problem = false;
@@ -3354,6 +3414,9 @@ impl PlayerManager {
                     let retry_info = {
                         let mut slots = mgr.multiview_slots.lock();
                         let s = &mut slots[index];
+                        if std::mem::take(&mut s.host_down) && !s.url.is_empty() {
+                            crate::net::host_guard::record_for_url(&s.url, crate::net::host_guard::Outcome::HostDown);
+                        }
                         if s.channel_id.is_none() || s.status == "EMPTY" || s.status == "LOCKED" {
                             None
                         } else {
@@ -3375,6 +3438,10 @@ impl PlayerManager {
                                         _ => 15,
                                     }
                                 };
+                                // While the server's breaker is open, wait it out, as the main
+                                // player does (P4-13); the tiles retried inside it until Sprint 13.
+                                let held = crate::net::host_guard::open_for_url(&s.url).map(|w| w.as_secs_f64().ceil() as u64);
+                                let delay_sec = held.map_or(delay_sec, |w| delay_sec.max(w));
                                 s.status = "RECONNECTING".into();
                                 s.label = if code == 429 {
                                     "Rate limited; retrying...".into()
@@ -3860,10 +3927,24 @@ mod tests {
     #[test]
     fn watchdog_skips_terminal_and_waiting_states() {
         for state in ["idle", "slot-wait", "error", "reconnecting", "ended"] {
-            assert!(watchdog_skips(state), "{state} must be skipped");
+            assert!(watchdog_skips(state, false), "{state} must be skipped");
         }
         for state in ["loading", "playing", "paused"] {
-            assert!(!watchdog_skips(state), "{state} must be watched");
+            assert!(!watchdog_skips(state, false), "{state} must be watched");
+        }
+        // A reconnect that has opened its stream is watched like a first open (Sprint 13).
+        assert!(!watchdog_skips("reconnecting", true));
+    }
+
+    #[test]
+    fn a_startup_timeout_with_no_stream_open_counts_against_the_server() {
+        assert!(startup_never_opened(STARTUP_TIMEOUT_REASON, None));
+        assert!(startup_never_opened(STARTUP_TIMEOUT_REASON, Some("")));
+        // The stream opened: the server answered, so the slow start is something else.
+        assert!(!startup_never_opened(STARTUP_TIMEOUT_REASON, Some("hls")));
+        assert!(!startup_never_opened("Stream stalled", None));
+        for state in ["idle", "slot-wait", "error", "ended"] {
+            assert!(watchdog_skips(state, true), "{state} stays skipped");
         }
     }
 

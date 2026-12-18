@@ -785,6 +785,10 @@ async fn import_guide_url(
         keys.allowed.len()
     ));
 
+    // Through the host's breaker (P4-13) since Sprint 13.
+    let permit = crate::net::host_guard::admit(xmltv_url.trim()).inspect_err(|e| {
+        player.push_log(&format!("EPG fetch held for '{source_name}': {e}"));
+    })?;
     let mut req = http.get(xmltv_url.trim());
     if !user_agent.trim().is_empty() {
         req = req.header("User-Agent", user_agent.trim());
@@ -793,7 +797,15 @@ async fn import_guide_url(
         req = req.header("Referer", referrer.trim());
     }
 
-    let sent = crate::jobs::cancellable(async { Ok(req.send().await) }).await?;
+    let sent = crate::jobs::cancellable(async {
+        let sent = req.send().await;
+        match &sent {
+            Ok(_) => permit.settle(crate::net::host_guard::Outcome::Answered),
+            Err(e) => permit.settle(crate::net::host_guard::classify(e)),
+        }
+        Ok(sent)
+    })
+    .await?;
     let resp = match sent {
         Ok(r) if r.status().is_success() => r,
         Ok(r) => {
@@ -1539,6 +1551,11 @@ async fn refresh_catalog_job(
         }
         SourceCredentials::M3u(mc) => {
             let derived_xc = xtream::parse_xtream_from_url(&mc.playlist_url);
+            // Through the host's breaker (P4-13), as the Xtream calls are since Sprint 13: a dead
+            // server fails at once, and this download's own failure counts toward it.
+            let permit = crate::net::host_guard::admit(&mc.playlist_url).inspect_err(|e| {
+                state.player.push_log(&format!("M3U fetch held for '{}': {}", src.name, e));
+            })?;
             let mut req = state.http.get(&mc.playlist_url);
             if !src.user_agent.is_empty() {
                 req = req.header("User-Agent", &src.user_agent);
@@ -1547,7 +1564,12 @@ async fn refresh_catalog_job(
                 req = req.header("Referer", &src.referrer);
             }
             let resp = crate::jobs::cancellable(async {
-                req.send().await.map_err(|e| {
+                let sent = req.send().await;
+                match &sent {
+                    Ok(_) => permit.settle(crate::net::host_guard::Outcome::Answered),
+                    Err(e) => permit.settle(crate::net::host_guard::classify(e)),
+                }
+                sent.map_err(|e| {
                     // without_url: playlist URLs often carry the username and password.
                     let e = e.without_url();
                     state

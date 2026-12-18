@@ -6,8 +6,10 @@
 //! request goes through as a trial while the others keep failing fast; any HTTP answer, whatever
 //! its status, closes the breaker, and a failed trial opens it for another 30 s.
 //!
-//! Shared by the Xtream API calls, the guide fallback (short EPG) and the player, which reports
-//! its own connection failures and waits out an open breaker before an automatic reconnect.
+//! Shared by the Xtream API calls, the guide fallback (short EPG), the M3U playlist and XMLTV
+//! downloads (Sprint 13) and the player and its Multi-View tiles, which report their own
+//! connection failures and wait out an open breaker before an automatic reconnect. Downloads
+//! (P4-11) stay outside it: each has its own reconnect budget and a user who started it.
 //! Keyed by origin (`scheme://host:port`). `ECHOSTREAM_DISABLE_HOST_GUARD=1` turns it off.
 
 use std::collections::HashMap;

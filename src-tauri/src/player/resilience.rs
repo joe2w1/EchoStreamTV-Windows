@@ -28,6 +28,20 @@ pub fn is_host_down_log(text: &str) -> bool {
         || lower.contains("failed to resolve hostname")
 }
 
+/// Whether a log line is evidence that the stream's server is down: a failed connection
+/// (`is_host_down_log`), or curl's "Timeout was reached" before anything played since the stream
+/// was opened. After playback starts the same text is a stall, not a dead server; before it, the
+/// connection or the server's answer never came, as from a blackholed host, which counted for
+/// nothing until Sprint 13.
+pub fn is_host_down_evidence(text: &str, played_since_open: bool) -> bool {
+    is_host_down_log(text) || (!played_since_open && is_timeout_log(text))
+}
+
+/// curl's CURLE_OPERATION_TIMEDOUT text, the same before and after the connection.
+pub fn is_timeout_log(text: &str) -> bool {
+    text.to_ascii_lowercase().contains("timeout was reached")
+}
+
 /// Delay before reconnect attempt `attempt` (1-based), or `None` once the budget is spent.
 pub fn reconnect_delay_sec(attempt: u32) -> Option<u64> {
     if attempt == 0 || attempt > RECONNECT_MAX_ATTEMPTS {
@@ -500,6 +514,14 @@ mod tests {
         ] {
             assert!(!is_host_down_log(line), "{line}");
         }
+    }
+
+    #[test]
+    fn a_timeout_is_a_down_host_only_before_anything_played() {
+        assert!(is_host_down_evidence("error: Timeout was reached", false), "a blackholed host");
+        assert!(!is_host_down_evidence("error: Timeout was reached", true), "a stall after playing");
+        assert!(is_host_down_evidence("error: Could not connect to server", true));
+        assert!(!is_host_down_evidence("HTTP error 404 Not Found", false));
     }
 
     #[test]
