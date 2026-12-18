@@ -7,7 +7,8 @@
 pub mod gen;
 
 use std::io::BufReader;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use echostream_tv_lib::commands::m3u_catalog_inserts;
 use echostream_tv_lib::db::sqlite::{ChannelInsert, Database, GroupInsert};
@@ -61,6 +62,59 @@ pub struct BenchDb {
     pub db: Database,
     pub dir: tempfile::TempDir,
     pub channel_ids: Vec<String>,
+}
+
+impl BenchDb {
+    pub fn wal(&self) -> WalCap {
+        WalCap::new(&self.dir.path().join("bench.db"))
+    }
+}
+
+/// WAL size past which a background load pauses until the checkpoints catch up (`settle_if_large`).
+pub const LOAD_WAL_LIMIT: u64 = 1 << 30;
+
+/// Keeps a benchmark's WAL from growing without bound. The app's checkpointer copies the WAL into
+/// the database every 250 ms, and the next write starts the WAL again from the beginning once
+/// it has all been copied, which needs a moment with no write going on. The app's writes always
+/// leave one; a benchmark's back-to-back bulk writes never do, so its WAL grew by every write: past
+/// 5 GB within a minute of `replace_catalog/M`, and a CI runner's disk filled up in `epg_import`.
+/// `settle` waits, on its own connection, until the WAL has all been copied in: a PASSIVE
+/// checkpoint, like the app's, which never blocks the writer or the readers.
+#[derive(Clone)]
+pub struct WalCap {
+    path: PathBuf,
+}
+
+impl WalCap {
+    pub fn new(db_path: &Path) -> Self {
+        Self { path: db_path.to_path_buf() }
+    }
+
+    /// Before a timed iteration (untimed): the WAL as the app's idle time leaves it.
+    pub fn settle(&self) {
+        let conn = rusqlite::Connection::open(&self.path).expect("checkpoint connection");
+        let until = Instant::now() + Duration::from_secs(30);
+        loop {
+            // (busy, frames in the WAL, frames copied in); another checkpoint running makes it busy.
+            let r = conn.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))
+            });
+            if matches!(r, Ok((0, log, done)) if log >= 0 && log == done) || Instant::now() > until {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// In a background load: `settle` once the WAL file is over `LOAD_WAL_LIMIT`, so the load
+    /// pauses for a moment about every gigabyte it writes.
+    pub fn settle_if_large(&self) {
+        let mut wal = self.path.clone().into_os_string();
+        wal.push("-wal");
+        if std::fs::metadata(&wal).map(|m| m.len()).unwrap_or(0) > LOAD_WAL_LIMIT {
+            self.settle();
+        }
+    }
 }
 
 /// A database with the size's catalogue, and its guide if `with_epg`.

@@ -21,6 +21,12 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      # What the journeys and benches depend on, in the log: a failure on the runner can't be
+      # reproduced elsewhere.
+      - name: Runner facts
+        shell: pwsh
+        run: ./scripts/runner-facts.ps1
+
       - uses: actions/setup-node@v7
         with:
           node-version: 22
@@ -54,19 +60,42 @@ jobs:
       - name: Generate the M fixtures
         run: cargo run --profile bench --features perf-fixtures --manifest-path src-tauri/Cargo.toml --example gen_fixtures -- M e2e/.fixtures
 
-      - name: Journeys
-        run: node e2e/journeys.mjs
+      # The runner runs the app elevated, and an elevated app's WebView ignores the
+      # WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS the harness sets: it never opened a DevTools port here.
+      # WebView2 still honours the machine's (HKLM) policy, so the flag goes there, on this
+      # throwaway runner only. The value repeats the app's own defaults in case it replaces them.
+      - name: Let the journeys' WebView open a DevTools port
+        shell: pwsh
+        run: |
+          $key = 'HKLM:\SOFTWARE\Policies\Microsoft\Edge\WebView2\AdditionalBrowserArguments'
+          New-Item -Path $key -Force | Out-Null
+          New-ItemProperty -Path $key -Name 'echostream-tv.exe' -PropertyType String -Force -Value '--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --autoplay-policy=no-user-gesture-required --remote-debugging-port=0' | Out-Null
+          Get-ItemProperty -Path $key | Select-Object 'echostream-tv.exe' | Format-List
 
+      - name: Journeys
+        run: node e2e/journeys.mjs --cdp-from-policy
+
+      # The benches' temporary databases go to the drive with the most free space: a runner ran
+      # out of disk in the db bench before its WAL was capped (WalCap in benches/common).
       - name: Criterion benches
         if: always()
         shell: pwsh
-        run: ./scripts/bench.ps1
+        run: |
+          ./scripts/runner-facts.ps1 -DiskOnly
+          $drive = Get-PSDrive -PSProvider FileSystem | Where-Object { $_.Free } | Sort-Object Free -Descending | Select-Object -First 1
+          $tmp = Join-Path "$($drive.Name):\" "bench-tmp"
+          New-Item -ItemType Directory -Force -Path $tmp | Out-Null
+          $env:TMP = $tmp; $env:TEMP = $tmp
+          Write-Output "bench temp folder: $tmp ($([math]::Round($drive.Free / 1GB, 1)) GB free)"
+          ./scripts/bench.ps1
 
       - name: Upload results
         if: always()
         uses: actions/upload-artifact@v7
         with:
           name: journeys-and-benches
+          # e2e/.results is a dot-folder, which upload-artifact skips unless told otherwise.
+          include-hidden-files: true
           path: |
             e2e/.results/
             src-tauri/target/bench-latest.json
