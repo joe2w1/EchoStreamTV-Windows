@@ -1,11 +1,13 @@
 # P4-20: unit tests, the performance journeys and the Criterion benches on Windows.
 #
-# The job fails when a journey breaks, a budget from Audit section 2.6 is exceeded, or a counter
-# or timing regresses against this runner's baseline in e2e/journey-baselines.json (baselines
-# are per machine: a runner type with no baseline is checked against the budgets only; record one
-# with `node e2e/journeys.mjs --update-baseline` on that machine and commit the file). The
-# benches compare against src-tauri/benches/bench-baseline.json only on the machine that
-# recorded it; elsewhere they are recorded in the uploaded results.
+# The job fails when a journey breaks or a functional check fails: a counter, the catalogue and
+# search-hit counts, or an empty guide window. On this hosted runner the time budgets from Audit
+# section 2.6 are warnings (`--timings-warn`), shown as annotations on the run: each run gets a
+# new machine, with 4 CPUs and no GPU, so it never has a baseline, and the budgets were set for
+# the reference PC. Locally, without the flag, a time budget or a timing regression against
+# that machine's baseline in e2e/journey-baselines.json still fails. The benches compare against
+# src-tauri/benches/bench-baseline.json only on the machine that recorded it; elsewhere they are
+# recorded in the uploaded results.
 name: journeys
 
 on:
@@ -20,6 +22,12 @@ jobs:
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v7
+
+      # What the journeys and benches depend on, in the log: a failure on the runner can't be
+      # reproduced elsewhere.
+      - name: Runner facts
+        shell: pwsh
+        run: ./scripts/runner-facts.ps1
 
       - uses: actions/setup-node@v7
         with:
@@ -54,19 +62,53 @@ jobs:
       - name: Generate the M fixtures
         run: cargo run --profile bench --features perf-fixtures --manifest-path src-tauri/Cargo.toml --example gen_fixtures -- M e2e/.fixtures
 
-      - name: Journeys
-        run: node e2e/journeys.mjs
+      # Temporary files, the journeys' app profile and the benches' databases among them, go to the
+      # drive with the most free space: the runner's local D: drive. C:, which holds TEMP, had only
+      # 25 GB free, and the db bench ran out of disk there before its WAL was capped (WalCap in
+      # benches/common). C: is also slow to write: the journeys' guide import took 178 s on it,
+      # against 17 s for the same import in the db bench on D:.
+      - name: Put temporary files on the largest drive
+        shell: pwsh
+        run: |
+          ./scripts/runner-facts.ps1 -DiskOnly
+          $drive = Get-PSDrive -PSProvider FileSystem | Where-Object { $_.Free } | Sort-Object Free -Descending | Select-Object -First 1
+          $tmp = Join-Path "$($drive.Name):\" "tmp"
+          New-Item -ItemType Directory -Force -Path $tmp | Out-Null
+          "TMP=$tmp" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "TEMP=$tmp" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Output "temp folder for the later steps: $tmp ($([math]::Round($drive.Free / 1GB, 1)) GB free)"
 
+      # The runner runs the app elevated, and an elevated app's WebView ignores the
+      # WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS the harness sets: it never opened a DevTools port here.
+      # WebView2 still honours the machine's (HKLM) policy, so the flag goes there, on this
+      # throwaway runner only. The value repeats the app's own defaults in case it replaces them.
+      - name: Let the journeys' WebView open a DevTools port
+        shell: pwsh
+        run: |
+          $key = 'HKLM:\SOFTWARE\Policies\Microsoft\Edge\WebView2\AdditionalBrowserArguments'
+          New-Item -Path $key -Force | Out-Null
+          New-ItemProperty -Path $key -Name 'echostream-tv.exe' -PropertyType String -Force -Value '--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --autoplay-policy=no-user-gesture-required --remote-debugging-port=0' | Out-Null
+          Get-ItemProperty -Path $key | Select-Object 'echostream-tv.exe' | Format-List
+
+      - name: Journeys
+        run: node e2e/journeys.mjs --cdp-from-policy --timings-warn
+
+      # The benches' temporary databases go to the temp folder chosen above.
       - name: Criterion benches
         if: always()
         shell: pwsh
-        run: ./scripts/bench.ps1
+        run: |
+          ./scripts/runner-facts.ps1 -DiskOnly
+          Write-Output "temp folder: $env:TEMP"
+          ./scripts/bench.ps1
 
       - name: Upload results
         if: always()
         uses: actions/upload-artifact@v7
         with:
           name: journeys-and-benches
+          # e2e/.results is a dot-folder, which upload-artifact skips unless told otherwise.
+          include-hidden-files: true
           path: |
             e2e/.results/
             src-tauri/target/bench-latest.json
