@@ -1,11 +1,13 @@
 # P4-20: unit tests, the performance journeys and the Criterion benches on Windows.
 #
-# The job fails when a journey breaks, a budget from Audit section 2.6 is exceeded, or a counter
-# or timing regresses against this runner's baseline in e2e/journey-baselines.json (baselines
-# are per machine: a runner type with no baseline is checked against the budgets only; record one
-# with `node e2e/journeys.mjs --update-baseline` on that machine and commit the file). The
-# benches compare against src-tauri/benches/bench-baseline.json only on the machine that
-# recorded it; elsewhere they are recorded in the uploaded results.
+# The job fails when a journey breaks or a functional check fails: a counter, the catalogue and
+# search-hit counts, or an empty guide window. On this hosted runner the time budgets from Audit
+# section 2.6 are warnings (`--timings-warn`), shown as annotations on the run: each run gets a
+# new machine, with 4 CPUs and no GPU, so it never has a baseline, and the budgets were set for
+# the reference PC. Locally, without the flag, a time budget or a timing regression against
+# that machine's baseline in e2e/journey-baselines.json still fails. The benches compare against
+# src-tauri/benches/bench-baseline.json only on the machine that recorded it; elsewhere they are
+# recorded in the uploaded results.
 name: journeys
 
 on:
@@ -89,7 +91,7 @@ jobs:
           Get-ItemProperty -Path $key | Select-Object 'echostream-tv.exe' | Format-List
 
       - name: Journeys
-        run: node e2e/journeys.mjs --cdp-from-policy
+        run: node e2e/journeys.mjs --cdp-from-policy --timings-warn
 
       # The benches' temporary databases go to the temp folder chosen above.
       - name: Criterion benches

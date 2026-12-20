@@ -24,6 +24,9 @@
 // --cdp-from-policy (the DevTools flag comes from the machine's WebView2 policy, not from
 // WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS, which WebView2 ignores when the app runs elevated, as
 // it does on a GitHub runner; the journeys workflow sets that policy),
+// --timings-warn (time budgets and timing regressions are reported as warnings, not failures: for
+// a machine the budgets weren't set for, such as GitHub's runner, which the journeys workflow
+// passes it on; broken journeys, counters and the empty-guide check still fail),
 // --fixture-port <n> (default 8791),
 // --connect-timeout <s> (default 90), --baseline <file> (default e2e/journey-baselines.json).
 //
@@ -35,7 +38,9 @@
 // Exit code 1 when a journey fails, a budget is exceeded or a metric regresses beyond its
 // tolerance against this machine's baseline. A metric listed under "knownBudgetBreaches" in
 // e2e/journey-baselines.json (an open defect, with its reference) is reported, not failed, both
-// over its budget and against its baseline. Results go to e2e/.results/latest.json.
+// over its budget and against its baseline; with --timings-warn, so is every time budget and
+// timing regression. On GitHub Actions the warnings are also annotations on the run. Results go to
+// e2e/.results/latest.json.
 
 import { spawn, spawnSync } from "node:child_process";
 import crypto from "node:crypto";
@@ -58,6 +63,7 @@ const SIZE = opt("size", "M");
 const ONLY = opt("only", "") ? new Set(opt("only", "").split(",")) : null;
 const CDP_PORT = Number(opt("cdp-port", "0"));
 const CDP_FROM_POLICY = flag("cdp-from-policy");
+const TIMINGS_WARN = flag("timings-warn");
 const FIXTURE_PORT = Number(opt("fixture-port", "8791"));
 const BASELINE_PATH = path.resolve(opt("baseline", path.join(repo, "e2e", "journey-baselines.json")));
 const RESULTS_DIR = path.join(repo, "e2e", ".results");
@@ -575,6 +581,9 @@ function machineKey() {
 }
 const isCounter = (name) => !/_ms$/.test(name);
 const comparedTiming = (name) => /_p50_ms$|^epg-refresh\.import_ms$/.test(name);
+// Budgets that measure the machine's speed rather than what the app does: the timings and the
+// count of frames over 50 ms. --timings-warn reports these as warnings.
+const isTimingBudget = (name) => /_ms$|^group-open\.long_tasks_over_50ms$/.test(name);
 
 function compare(baselineAll) {
   const key = machineKey();
@@ -586,6 +595,7 @@ function compare(baselineAll) {
     const budget = BUDGETS[name];
     if (budget !== undefined && !(value <= budget)) {
       if (known[name]) warnings.push(`${name} = ${value} is over its budget ${budget} (known: ${known[name]})`);
+      else if (TIMINGS_WARN && isTimingBudget(name)) warnings.push(`${name} = ${value} is over its budget ${budget} (a timing: --timings-warn)`);
       else failures.push(`${name} = ${value} is over its budget ${budget}`);
     }
     if (!base || base[name] === undefined) continue;
@@ -600,7 +610,9 @@ function compare(baselineAll) {
     } else if (comparedTiming(name) && value > b * (1 + TIME_TOLERANCE) && value - b > floorMs(name)) {
       const msg = `${name} = ${value} ms, baseline ${b} ms (+${((value / b - 1) * 100).toFixed(0)}%, tolerance ${TIME_TOLERANCE * 100}% and ${floorMs(name)} ms)`;
       // A metric an open defect governs swings with it: reported, not failed, until it is fixed.
-      (known[name] ? warnings : failures).push(known[name] ? `${msg} (known: see its budget entry)` : msg);
+      if (known[name]) warnings.push(`${msg} (known: see its budget entry)`);
+      else if (TIMINGS_WARN) warnings.push(`${msg} (a timing: --timings-warn)`);
+      else failures.push(msg);
     }
   }
   return { key, hasBaseline: !!base, failures, warnings };
@@ -686,9 +698,13 @@ if (flag("update-baseline") && failures.length === 0) {
 } else if (!cmp.hasBaseline) {
   log(`no baseline for machine ${cmp.key}: only the budgets were checked (record one with --update-baseline)`);
 }
-if (cmp.warnings.length) console.log(`\n${cmp.warnings.length} known breach(es), not failing the run:\n  ${cmp.warnings.join("\n  ")}`);
+if (cmp.warnings.length) {
+  console.log(`\n${cmp.warnings.length} warning(s), not failing the run:\n  ${cmp.warnings.join("\n  ")}`);
+  // On GitHub Actions, also as annotations, so they show on the run's summary page.
+  if (process.env.GITHUB_ACTIONS) for (const w of cmp.warnings) console.log(`::warning title=Journey budget::${w.replace(/%/g, "%25").replace(/\r?\n/g, " ")}`);
+}
 if (failures.length) {
   console.log(`\n${failures.length} failure(s):\n  ${failures.join("\n  ")}`);
   process.exit(1);
 }
-console.log("\nAll journeys passed.");
+console.log(cmp.warnings.length ? `\nAll journeys passed, with ${cmp.warnings.length} warning(s).` : "\nAll journeys passed.");
