@@ -60,6 +60,22 @@ jobs:
       - name: Generate the M fixtures
         run: cargo run --profile bench --features perf-fixtures --manifest-path src-tauri/Cargo.toml --example gen_fixtures -- M e2e/.fixtures
 
+      # Temporary files, the journeys' app profile and the benches' databases among them, go to the
+      # drive with the most free space: the runner's local D: drive. C:, which holds TEMP, had only
+      # 25 GB free, and the db bench ran out of disk there before its WAL was capped (WalCap in
+      # benches/common). C: is also slow to write: the journeys' guide import took 178 s on it,
+      # against 17 s for the same import in the db bench on D:.
+      - name: Put temporary files on the largest drive
+        shell: pwsh
+        run: |
+          ./scripts/runner-facts.ps1 -DiskOnly
+          $drive = Get-PSDrive -PSProvider FileSystem | Where-Object { $_.Free } | Sort-Object Free -Descending | Select-Object -First 1
+          $tmp = Join-Path "$($drive.Name):\" "tmp"
+          New-Item -ItemType Directory -Force -Path $tmp | Out-Null
+          "TMP=$tmp" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "TEMP=$tmp" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Output "temp folder for the later steps: $tmp ($([math]::Round($drive.Free / 1GB, 1)) GB free)"
+
       # The runner runs the app elevated, and an elevated app's WebView ignores the
       # WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS the harness sets: it never opened a DevTools port here.
       # WebView2 still honours the machine's (HKLM) policy, so the flag goes there, on this
@@ -75,18 +91,13 @@ jobs:
       - name: Journeys
         run: node e2e/journeys.mjs --cdp-from-policy
 
-      # The benches' temporary databases go to the drive with the most free space: a runner ran
-      # out of disk in the db bench before its WAL was capped (WalCap in benches/common).
+      # The benches' temporary databases go to the temp folder chosen above.
       - name: Criterion benches
         if: always()
         shell: pwsh
         run: |
           ./scripts/runner-facts.ps1 -DiskOnly
-          $drive = Get-PSDrive -PSProvider FileSystem | Where-Object { $_.Free } | Sort-Object Free -Descending | Select-Object -First 1
-          $tmp = Join-Path "$($drive.Name):\" "bench-tmp"
-          New-Item -ItemType Directory -Force -Path $tmp | Out-Null
-          $env:TMP = $tmp; $env:TEMP = $tmp
-          Write-Output "bench temp folder: $tmp ($([math]::Round($drive.Free / 1GB, 1)) GB free)"
+          Write-Output "temp folder: $env:TEMP"
           ./scripts/bench.ps1
 
       - name: Upload results
